@@ -1,0 +1,11 @@
+fetch_data 第一条原始字段：
+   'id' = '0039MnYb0qxYhV'
+   'name' = '晴天'
+   'artists' = '周杰伦'
+   'duration' = '269000'
+   'album' = '叶惠美'
+   'songmid' = '0039MnYb0qxYhV'
+
+选中: 晴天 / Lucky小爱  url=http://122.246.25.41/amobile.music.tc.qq.com/M5000042rlGx2WHBrG.mp3?guid=990d8554647f47d5a59746596aa
+[裸下（与 _download_audio 一致）] status=200 ctype=audio/mpeg bytes=3210528 head=b'ID3\x03\x00\x00\x00\x00'
+[带 UA+Referer] status=200 ctype=audio/mpeg bytes=3165120 head=b'ID3\x03\x00\x00\x00\x00'

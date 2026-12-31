@@ -1,0 +1,6 @@
+name: astrbot_plugin_mobile
+desc: 手机 WebUI 的 AstrBot 后端（学习版）
+version: 0.2.0
+author: "Study edition"
+repo: ""
+astrbot_version: ">=4.29.4,<5"

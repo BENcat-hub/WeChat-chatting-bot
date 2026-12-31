@@ -1,0 +1,10 @@
+[小幸运] search -> 3
+   小幸运 / 田馥甄 mid=001zgoLn3UZwoX
+     url=(空)
+   小幸运 / 周深 mid=0049NahD3o9hOP
+     url=http://ws6.stream.qqmusic.qq.com/M500000XST6l0UT2om.mp3?guid=ccd6051f4a0e4b2c9de4c3dc28c014c2&vkey=9A0BD4B5939
+[晴天] search -> 3
+   晴天 / 周杰伦 mid=0039MnYb0qxYhV
+     url=(空)
+   晴天 / Lucky小爱 mid=0042rlGx2WHBrG
+     url=http://122.246.12.209/amobile.music.tc.qq.com/M5000042rlGx2WHBrG.mp3?guid=906b5f4c056c4fe3a0cfe862429ae14c&vke

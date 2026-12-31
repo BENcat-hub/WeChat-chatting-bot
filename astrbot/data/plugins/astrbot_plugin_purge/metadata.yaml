@@ -1,0 +1,6 @@
+name: astrbot_plugin_purge
+display_name: Purge for AstrBot
+author: "Purge AstrBot Port"
+version: 1.3.8
+desc: "dsh-purge 的 AstrBot 移植版：提示词预设、写作请求改写、拒答重试、隔离写作和本机 ComfyUI 出图。"
+astrbot_version: ">=4.29.4,<5"

@@ -1,4 +1,4 @@
-# WeFlow -101 diagnosis, attempt 4 (elevated):
+﻿# WeFlow -101 diagnosis, attempt 4 (elevated):
 #   1) stop the two driver groups the user asked for (MuMu virtualization driver + Tencent ACE anti-cheat drivers) and probe
 #   2) test the community hypothesis from hicccc77/WeFlow issue #1227 ("确实是时间的问题") by sweeping the system clock back
 #   3) restore drivers and system time, always

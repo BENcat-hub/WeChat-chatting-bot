@@ -2164,18 +2164,6 @@ class PrivateImageMixin:
             _safe_float(self._private_image_setting("private_image_vision_wait_seconds", 30.0), 30.0, 0.0),
         )
 
-    def _private_image_reply_hold_seconds(self) -> float:
-        """用户发图后，本轮回复最多为「等识图」让出多久（0=不做二次等待）。"""
-        return max(
-            0.0,
-            _safe_float(
-                self._private_image_setting("private_image_reply_hold_seconds", 45.0),
-                45.0,
-                0.0,
-                300.0,
-            ),
-        )
-
     def _private_image_model_image_items(self, image_sources: list[str]) -> list[tuple[str, str]]:
         items, _source_count, _has_gif_frames = self._private_image_model_image_items_with_meta(image_sources)
         return items
@@ -5351,7 +5339,7 @@ class PrivateImageMixin:
         if not cleaned:
             return ""
         stale_patterns = (
-            r"\s*<(?:pc_)?tts\b[^>]*>[^<]*(?:午後|付き合う)[^<]*</tts>\s*[^。！？!?]*?(?:下午|五点|放学|陪你)[^。！？!?\n]*[。！？!?]?",
+            r"\s*<tts\b[^>]*>[^<]*(?:午後|付き合う)[^<]*</tts>\s*[^。！？!?]*?(?:下午|五点|放学|陪你)[^。！？!?\n]*[。！？!?]?",
             r"\s*(?:另外|还有|それと|顺便)[，,、\s]*[^。！？!?\n]*(?:下午|五点|放学|到时候|陪你)[^。！？!?\n]*[。！？!?]?",
             r"\s*[^。！？!?\n]*(?:下午我会|下午陪你|五点放学|放学就行|到时候叫我|到时候喊我)[^。！？!?\n]*[。！？!?]?",
         )
@@ -5498,11 +5486,11 @@ class PrivateImageMixin:
                 normalized = str(normalizer(normalized) or normalized).strip()
             except Exception:
                 pass
-        has_tts_block = bool(re.search(r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>", normalized, flags=re.IGNORECASE | re.DOTALL))
+        has_tts_block = bool(re.search(r"<tts\b[^>]*>.*?</tts>", normalized, flags=re.IGNORECASE | re.DOTALL))
         if has_tts_block and bool(self._private_image_setting("enable_tts_enhancement", False)):
             processor = getattr(self, "_process_tts_tags", None)
             if callable(processor):
-                fallback_plain = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", normalized, flags=re.IGNORECASE).strip()
+                fallback_plain = re.sub(r"</?t{2,}s\b[^>]*>", "", normalized, flags=re.IGNORECASE).strip()
                 try:
                     chain = await processor(normalized, event, fallback_plain=fallback_plain)
                 except Exception as exc:
@@ -5513,7 +5501,7 @@ class PrivateImageMixin:
                     return cleaned_chain
                 if fallback_plain:
                     return [Plain(fallback_plain)]
-        visible_text = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", normalized, flags=re.IGNORECASE).strip() if has_tts_block else normalized
+        visible_text = re.sub(r"</?t{2,}s\b[^>]*>", "", normalized, flags=re.IGNORECASE).strip() if has_tts_block else normalized
         return [Plain(visible_text)] if visible_text else []
 
     @staticmethod
@@ -6341,31 +6329,6 @@ class PrivateImageMixin:
                 logger.warning("私聊单图延迟处理时视觉转述仍未完成: user=%s timeout=%.1fs", user_id, timeout)
             except Exception as exc:
                 logger.warning("私聊单图延迟视觉转述失败: user=%s error=%s", user_id, _single_line(exc, 120))
-        if not vision_text and isinstance(vision_task, asyncio.Task) and not vision_task.done():
-            hold = self._private_image_reply_hold_seconds()
-            if hold > 0:
-                logger.info(
-                    "私聊单图识图未完成,按暂缓策略继续等待识图后再回复: user=%s hold=%.1fs",
-                    user_id,
-                    hold,
-                )
-                try:
-                    vision_text = _single_line(
-                        await asyncio.wait_for(asyncio.shield(vision_task), timeout=hold),
-                        image_limit,
-                    )
-                except asyncio.TimeoutError:
-                    logger.warning(
-                        "私聊单图暂缓等待识图超时,按无视觉摘要兜底回复: user=%s hold=%.1fs",
-                        user_id,
-                        hold,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "私聊单图暂缓等待识图失败: user=%s error=%s",
-                        user_id,
-                        _single_line(exc, 120),
-                    )
         ownership_line = self._private_image_ownership_line(vision_text)
         intent_line = self._private_image_intent_line(vision_text)
         reply_objective = self._private_image_reply_objective(ownership_line, vision_text=vision_text)
@@ -6413,17 +6376,11 @@ class PrivateImageMixin:
                         sender_name = _single_line(event.get_sender_name(), 60)
                     except Exception:
                         sender_name = ""
-                    original_self_id = ""
-                    try:
-                        original_self_id = _single_line(self._event_self_id(event), 80)
-                    except Exception:
-                        original_self_id = ""
                     framework_event = SyntheticPrivateWakeEvent(
                         context=framework_context,
                         session=session,
                         message="[图片]",
                         sender_name=sender_name or "PrivateCompanion",
-                        self_id=original_self_id,
                     )
                     try:
                         selected_provider = event.get_extra("selected_provider")

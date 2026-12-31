@@ -286,9 +286,6 @@ def initialize_plugin_config(self: Any, config: Any) -> None:
         "enable_p4_b_legacy_score_isolation",
         False,
     )
-    # 2026-10-30 用户要求：文字回复不再做「日程重合度」过滤（会把正常分句当成
-    # 复述行程整段丢弃）。enable_schedule_recital_filter 这个开关已连同实现一起删掉，
-    # 旧配置里留着也无害（_cfg_bool 只读已知键）。
 
 def _initialize_core_and_relationship_config(self: Any, c: Any) -> None:
     self.data_dir = StarTools.get_data_dir(PLUGIN_NAME)
@@ -2002,9 +1999,6 @@ def _initialize_group_and_provider_config(self: Any, c: Any) -> None:
     elif self.group_high_intensity_merge_scope not in {"group", "same_user"}:
         self.group_high_intensity_merge_scope = "group"
     self.enable_group_interjection = self._cfg_bool(c, "enable_group_interjection", False)
-    # 插话触发概率（百分比）：命中一个插话口后先过这道闸，再交给模型判断要不要说话。
-    # 原先写死 0.8%-5.5%，用户要求提到 60%，于是做成可配置项，默认 60。
-    self.group_interject_probability = self._cfg_int(c, "group_interject_probability_percent", 60, 0, 100) / 100
     self.enable_group_repeat_follow = self._cfg_bool(c, "enable_group_repeat_follow", True)
     self.group_repeat_trigger_threshold = self._cfg_int(c, "group_repeat_trigger_threshold", 4, 3, 20)
     self.group_repeat_count_distinct_users_only = self._cfg_bool(c, "group_repeat_count_distinct_users_only", False)
@@ -2024,11 +2018,6 @@ def _initialize_group_and_provider_config(self: Any, c: Any) -> None:
     self.enable_group_slang_web_search = self._cfg_bool(c, "enable_group_slang_web_search", False)
     self.group_slang_web_search_terms = self._cfg_int(c, "group_slang_web_search_terms", 4, 1, 12)
     self.group_slang_web_search_results = self._cfg_int(c, "group_slang_web_search_results", 2, 1, 5)
-    self.enable_meme_web_lookup = self._cfg_bool(c, "enable_meme_web_lookup", True)
-    self.meme_lookup_sites = self._cfg_str(c, "meme_lookup_sites", "bilibili,cnmeme,gengbaike")
-    self.meme_lookup_summary_chars = self._cfg_int(c, "meme_lookup_summary_chars", 260, 80, 800)
-    self.enable_meme_reply_repair = self._cfg_bool(c, "enable_meme_reply_repair", True)
-    self.meme_reply_repair_max_terms = self._cfg_int(c, "meme_reply_repair_max_terms", 2, 1, 3)
     self.enable_group_relationship_graph = self._cfg_bool(c, "enable_group_relationship_graph", True)
     self.enable_group_privacy_guard = self._cfg_bool(c, "enable_group_privacy_guard", True)
     self.enable_group_third_party_portrait_guard = self._cfg_bool(

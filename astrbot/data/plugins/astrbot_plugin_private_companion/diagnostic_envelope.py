@@ -108,14 +108,6 @@ def classify_diagnostic_error(value: Any) -> str:
         return "configuration"
     if any(token in text for token in ("不可用", "未检测到", "未安装", "not available", "connection refused", "服务未启动")):
         return "unavailable"
-    # 上游风控/封禁（生图扩展的 provider_access_denied）本质是账号或能力被拒，
-    # 归到 authorization 才能把排障方向指到凭据/资质，而不是“上游临时抖动”。
-    if "provider_access_denied" in text:
-        return "authorization"
-    # 真·参考图缺失（含凭据/人设参考图未配置）归到 configuration，
-    # 之前落到 unknown，排障页只给“用测试编号查日志”，操作性差。
-    if "reference_unavailable" in text:
-        return "configuration"
     if any(token in text for token in ("provider", "模型", "tts", "调用失败", "generation", "rate limit", "429")):
         return "provider"
     return "unknown"
@@ -248,36 +240,24 @@ def normalize_diagnostic_result(
     kind = _safe_test_kind(test_type or source.get("type"))
     ok = bool(source.get("ok"))
     unsupported = bool(source.get("unsupported"))
-    pending = bool(source.get("pending")) and not ok
+    pending = bool(source.get("pending"))
     raw_error = source.get("error") or source.get("detail")
     category = "none" if (ok or pending or unsupported) else classify_diagnostic_error(raw_error)
-    phase = "completed" if ok or unsupported else ("scheduled" if pending else "failed")
+    phase = "scheduled" if pending else ("completed" if ok or unsupported else "failed")
     supplied_phase = _safe_identifier(source.get("phase"), 20)
     if supplied_phase in _VALID_PHASES and ((supplied_phase == "running" and pending) or supplied_phase == phase):
         phase = supplied_phase
     retryable = category in {"timeout", "unavailable"} and not unsupported
     if category == "provider":
-        retryable = any(
-            token in str(raw_error or "").lower()
-            for token in (
-                "429",
-                "rate limit",
-                "临时",
-                "network",
-                "connection",
-                # 生图扩展的细分码：上游临时不可用/限流可以稍后重试，
-                # provider_access_denied 不在此列（重试没用，要去查资质）。
-                "provider_unavailable",
-                "provider_rate_limited",
-            )
-        )
+        retryable = any(token in str(raw_error or "").lower() for token in ("429", "rate limit", "临时", "network", "connection"))
     supplied_id = test_id or source.get("test_id")
     public_id = _safe_test_id(supplied_id, kind)
     if not supplied_id:
         public_id = f"diag_{kind}_legacy"
     duration = _as_int(duration_ms) or _as_int(source.get("duration_ms")) or _as_int(source.get("elapsed_ms"))
     title = _PUBLIC_TITLES[kind]
-    detail = "The test completed." if ok else ("The test is scheduled or running." if pending else _PUBLIC_ERROR_LABELS[category])
+    detail = ("The test is scheduled or running." if pending else
+              "The test completed." if ok else _PUBLIC_ERROR_LABELS[category])
 
     envelope = {
         "diagnostic_version": _safe_label(contract_version, 60) or DIAGNOSTIC_ENVELOPE_VERSION,

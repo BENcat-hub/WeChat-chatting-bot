@@ -195,7 +195,7 @@ _SEGMENTED_PROTECTED_FILE_SUFFIX_PATTERN = re.compile(
 _SEGMENTED_PROTECTED_LITERAL_PATTERN = re.compile(
     r"(?is)"
     r"<(?:image|img|video|record|audio|file)\b[^>]*(?:>.*?</(?:image|img|video|record|audio|file)>|/?>)"
-    r"|<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>"
+    r"|<tts\b[^>]*>.*?</tts>"
     r"|<[^>\n]{1,240}\bpath=\"[^\"]{1,500}\"[^>\n]*>"
     r"|<[^>\n]{1,240}\b(?:url|src)=\"[^\"]{1,500}\"[^>\n]*>"
     r"|(?i:\b(?:https?://|www\.)[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)"
@@ -4291,26 +4291,6 @@ class EventDispatchMixin:
             return "说话起手式"
         return ""
 
-    _SMART_DEBOUNCE_VOCATIVE_CHARS = "宝喂欸诶嗨嘿哎嗷嗳"
-
-    def _smart_message_debounce_vocative_reason(self, text: str) -> str:
-        """纯呼唤/称呼（宝、宝宝、喂、欸…）不算说完：先等一会儿，看有没有后续。
-
-        2026-10-19：用户先发「宝」，8 秒后又发「早上好呀」，两次都被本地快判以
-        「短句完整」0 秒放行，同一个联系人被拆成两个独立回合、两套情绪，看起来
-        像两个人格互相打架。纯呼唤一律进等待缓冲，后续消息会并成一轮。
-        """
-        cleaned = _single_line(text, 60)
-        if not cleaned:
-            return ""
-        compact = re.sub(r"\s+", "", cleaned)
-        compact = re.sub(r"[?？。.!！~～…，,、;；]+$", "", compact)
-        if not compact or len(compact) > 4:
-            return ""
-        if not all(ch in self._SMART_DEBOUNCE_VOCATIVE_CHARS for ch in compact):
-            return ""
-        return "纯呼唤未说完"
-
     def _smart_message_debounce_fast_complete_reason(self, text: str) -> str:
         cleaned = _single_line(text, 260)
         if not cleaned:
@@ -4318,17 +4298,11 @@ class EventDispatchMixin:
         compact = re.sub(r"\s+", "", cleaned)
         if self._smart_message_debounce_suspense_intro_reason(compact):
             return ""
-        if self._smart_message_debounce_vocative_reason(compact):
-            return ""
         if re.search(r"[?？。.!！]$", compact):
             return "句末完整标点"
         if re.search(r"^(其实)?我(是|叫|就是).{1,24}$", compact):
             return "完整身份陈述"
-        if re.search(r"(吗|么|嘛|呢|谁|什么|怎么|咋|为何|为什么|哪[个里儿]?|多少|几|是不是|能不能|可不可以|行不行)[?？]?$", compact):
-            return "完整疑问句"
-        # 2026-10-19：「早上好呀」「好呀」是招呼不是问句，必须带问号才算疑问。
-        # 旧的 |呀|啊 分支会把 08 秒后的第二句招呼也判成「完整疑问句」直接放行。
-        if re.search(r"(呀|啊)[?？]$", compact):
+        if re.search(r"(吗|么|嘛|呢|呀|啊|谁|什么|怎么|咋|为何|为什么|哪[个里儿]?|多少|几|是不是|能不能|可不可以|行不行)[?？]?$", compact):
             return "完整疑问句"
         if re.search(r"(摸摸|贴贴|抱抱|亲亲|捏捏|早安|晚安|早上好|晚上好|你好|在吗|谢谢|好呀|好的|嗯嗯|哈哈|草|笑死)[~～。.!！]?$", compact):
             return "短互动完整"
@@ -4463,39 +4437,6 @@ class EventDispatchMixin:
             },
         )
 
-    def _smart_debounce_recent_release_map(self) -> dict[str, float]:
-        store = getattr(self, "_smart_debounce_recent_release", None)
-        if not isinstance(store, dict):
-            store = {}
-            self._smart_debounce_recent_release = store
-        now = time.monotonic()
-        for stale_key, ts in list(store.items()):
-            if now - float(ts or 0.0) > 300.0:
-                store.pop(stale_key, None)
-        return store
-
-    def _smart_debounce_mark_release(self, scope: str, sender_id: str) -> None:
-        try:
-            self._smart_debounce_recent_release_map()[f"{scope}:{sender_id}"] = time.monotonic()
-        except Exception:
-            pass
-
-    def _smart_debounce_recent_release_wait(self, scope: str, sender_id: str) -> float:
-        """上一轮刚放行、还在生成时，让新消息先等一下，避免两轮并发抢着发。"""
-        try:
-            window = float(
-                getattr(self, "smart_message_debounce_previous_turn_window_seconds", 12.0) or 0.0
-            )
-            if window <= 0:
-                return 0.0
-            last = float(self._smart_debounce_recent_release_map().get(f"{scope}:{sender_id}") or 0.0)
-            if last <= 0:
-                return 0.0
-            remaining = window - (time.monotonic() - last)
-            return round(remaining, 2) if remaining > 0.25 else 0.0
-        except Exception:
-            return 0.0
-
     async def _smart_message_debounce_wait_seconds_for_event(
         self,
         event: AstrMessageEvent,
@@ -4612,87 +4553,6 @@ class EventDispatchMixin:
                 _single_line(cleaned, 80),
             )
             return wait
-        vocative_reason = self._smart_message_debounce_vocative_reason(cleaned)
-        # 配置项只用于「显式覆盖」；读不到（插件 schema 里没有这个键）也必须保持 8 秒兜底，
-        # 否则这个补丁会静默失效。
-        vocative_override = _safe_float(
-            _persona_value(self, "smart_message_debounce_vocative_wait_seconds", 0.0), 0.0, 0.0
-        )
-        vocative_wait = min(15.0, vocative_override) if vocative_override > 0 else 8.0
-        if vocative_reason and vocative_wait > 0:
-            self._remember_smart_message_debounce_decision(
-                scope=scope,
-                sender_id=sender_id,
-                text=cleaned,
-                decision="incomplete",
-                confidence=0.9,
-                reason=vocative_reason,
-            )
-            self._record_smart_message_debounce_log(
-                scope=scope,
-                sender_id=sender_id,
-                text=cleaned,
-                decision="incomplete",
-                confidence=0.9,
-                reason=vocative_reason,
-                wait_seconds=vocative_wait,
-                outcome="wait",
-                note="只是叫了一声,先等一会儿看有没有下一句,避免拆成两个独立回合。",
-                source="fast_rule",
-                private_chat=private_chat,
-            )
-            elapsed_ms = int((time.perf_counter() - started_at) * 1000)
-            _set_smart_result(
-                "incomplete",
-                wait_seconds=vocative_wait,
-                original_wait_seconds=vocative_wait,
-                elapsed_ms=elapsed_ms,
-                source="fast_rule",
-                reason=vocative_reason,
-            )
-            logger.info(
-                "智能防抖纯呼唤等待: scope=%s sender=%s elapsed=%sms reason=%s wait=%.1fs text=%s",
-                scope,
-                sender_id,
-                elapsed_ms,
-                _single_line(vocative_reason, 80),
-                vocative_wait,
-                _single_line(cleaned, 80),
-            )
-            return vocative_wait
-        recent_turn_wait = self._smart_debounce_recent_release_wait(scope, sender_id)
-        if recent_turn_wait > 0:
-            self._record_smart_message_debounce_log(
-                scope=scope,
-                sender_id=sender_id,
-                text=cleaned,
-                decision="incomplete",
-                confidence=0.85,
-                reason="previous_turn_inflight",
-                wait_seconds=recent_turn_wait,
-                outcome="wait",
-                note="上一轮回复还在生成，先并入本轮，避免两轮的回复在微信里交错。",
-                source="fast_rule",
-                private_chat=private_chat,
-            )
-            elapsed_ms = int((time.perf_counter() - started_at) * 1000)
-            _set_smart_result(
-                "incomplete",
-                wait_seconds=recent_turn_wait,
-                original_wait_seconds=wait,
-                elapsed_ms=elapsed_ms,
-                source="fast_rule",
-                reason="previous_turn_inflight",
-            )
-            logger.info(
-                "智能防抖等待上一轮收尾: scope=%s sender=%s elapsed=%sms wait=%.1fs text=%s",
-                scope,
-                sender_id,
-                elapsed_ms,
-                recent_turn_wait,
-                _single_line(cleaned, 80),
-            )
-            return recent_turn_wait
         fast_complete_reason = self._smart_message_debounce_fast_complete_reason(cleaned)
         if fast_complete_reason:
             self._remember_smart_message_debounce_decision(
@@ -4733,7 +4593,6 @@ class EventDispatchMixin:
                 _single_line(fast_complete_reason, 80),
                 _single_line(cleaned, 80),
             )
-            self._smart_debounce_mark_release(scope, sender_id)
             return 0.0
         examples = self._smart_message_debounce_examples()
         example_lines = []
@@ -4861,7 +4720,6 @@ class EventDispatchMixin:
                 _single_line(reason, 80),
                 _single_line(cleaned, 80),
             )
-            self._smart_debounce_mark_release(scope, sender_id)
             return 0.0
         self._remember_smart_message_debounce_decision(
             scope=scope,
@@ -6018,9 +5876,6 @@ class EventDispatchMixin:
         # Segment limits only apply to text, so image_path/extra_components are
         # intentionally ignored here and kept only for compatibility.
         normalized = str(text or "").strip()
-        if re.search(r"(?:pip |python |python3 |py -|npm |sudo |cd |git |bash |powershell |\.py|/|\.exe|--?\w{2,}|ModuleNotFoundError|SyntaxError|Traceback|No module named)", normalized):
-            # 技术内容整段直出：不切条、不改写、不合并，避免命令被拆散
-            return [normalized]
         if not normalized:
             return []
         tts_normalizer = getattr(self, "_normalize_tts_tags", None)
@@ -6444,13 +6299,6 @@ class EventDispatchMixin:
                 "",
             )
 
-        def _strip_soft_trailing_punctuation(value: str) -> str:
-            """去掉气泡末尾因「按逗号切分」残留的软标点，保留 。！？…~ 这类收尾。"""
-            text = str(value or "").rstrip()
-            while text and text[-1] in "，,、；;：:":
-                text = text[:-1].rstrip()
-            return text
-
         def _is_atomic_creative_excerpt(value: str) -> bool:
             stripped = str(value or "").strip()
             return bool(
@@ -6586,100 +6434,6 @@ class EventDispatchMixin:
                 for item in merged
             ]
 
-        def _humanize_shorten(
-            items: list[str],
-            max_chars: int = 16,
-            max_bubbles: int = 4,
-        ) -> list[str]:
-            """把偏长的气泡切短，贴近真人「一条一句、短句连发」的节奏。
-
-            只做切分，不改写、不删字：切点优先逗号/顿号/分号/空格，
-            其次在句末标点处；带引号书名号或换行的创作摘录不动。
-            """
-            if max_chars < 8:
-                max_chars = 8
-            if max_bubbles < 1:
-                max_bubbles = 1
-
-            def _protected(text: str) -> bool:
-                if "\n" in text:
-                    return True
-                return any(mark in text for mark in ("「", "」", "《", "》", "『", "』"))
-
-            def _particle_break(text: str, min_len: int = 14, tail_min: int = 6) -> str:
-                """语气词后接新小句时补逗号，解决"那就这么定了我这会儿就…"这种黏连。"""
-                if not text or len(text) < min_len:
-                    return text
-                particles = "了吧啊呢嘛呀哦"
-                stops = "，。！？、；：…~～\n 「」《》『』"
-                out: list[str] = []
-                n = len(text)
-                for idx, ch in enumerate(text):
-                    out.append(ch)
-                    if ch not in particles:
-                        continue
-                    nxt = text[idx + 1] if idx + 1 < n else ""
-                    if not nxt or nxt in stops or nxt in "吗呢吧啊呀哦嘛了的":
-                        continue
-                    if n - (idx + 1) < tail_min:
-                        continue
-                    out.append("，")
-                return "".join(out)
-
-            def _pieces(text: str) -> list[str]:
-                text = _particle_break(text)
-                raw = re.split(r"([，,、；;：:]+|\s+|[。！？!?…~～]+)", text)
-                out: list[str] = []
-                buf = ""
-                for part in raw:
-                    if not part:
-                        continue
-                    if re.fullmatch(r"[，,、；;：:\s。！？!?…~～]+", part):
-                        if buf:
-                            out.append(buf)
-                            buf = ""
-                        continue
-                    buf += part
-                if buf:
-                    out.append(buf)
-                return [piece for piece in out if piece.strip()]
-
-            produced: list[str] = []
-            for item in items:
-                text = str(item or "").strip()
-                if not text:
-                    continue
-                if len(text) <= max_chars or _protected(text):
-                    produced.append(text)
-                    continue
-                buf = ""
-                for piece in _pieces(text):
-                    if len(piece) < 4 and produced:
-                        produced[-1] = (produced[-1] + " " + piece).strip()
-                        continue
-                    candidate = piece if not buf else (buf + " " + piece)
-                    if len(candidate) <= max_chars:
-                        buf = candidate
-                    else:
-                        if buf:
-                            produced.append(buf)
-                        buf = piece
-                if buf:
-                    produced.append(buf)
-
-            while len(produced) > max_bubbles:
-                best = -1
-                best_len = 10 ** 9
-                for pos in range(len(produced) - 1):
-                    size = len(produced[pos]) + len(produced[pos + 1])
-                    if size < best_len:
-                        best_len = size
-                        best = pos
-                if best < 0:
-                    break
-                produced[best] = (produced[best] + " " + produced[best + 1]).strip()
-                del produced[best + 1]
-            return produced
         if split_mode == "words":
             configured_split_words = setting(
                 "split_words",
@@ -6704,12 +6458,6 @@ class EventDispatchMixin:
                         segments.append(cleaned)
             segments = _merge_segments(segments)
             segments = [restore_markdown(segment) for segment in segments]
-            if segments and bool(setting("humanize_short_bubbles", True)) and len(segments) > 0:
-                segments = _humanize_shorten(
-                    segments,
-                    getattr(self, "_last_budget_cap", 0) or _safe_int(setting("humanize_max_chars", 16), 16, 8, 40),
-                    max_segments,
-                )
             return segments if segments and (len(segments) > 1 or cleanup_enabled) else [restore_markdown(normalized)]
 
         try:
@@ -6733,16 +6481,17 @@ class EventDispatchMixin:
                 if cleaned:
                     segments.append(cleaned)
         segments = _merge_segments(segments)
-        segments = [
-            _strip_soft_trailing_punctuation(restore_markdown(segment))
-            for segment in segments
-        ]
-        if segments and bool(setting("humanize_short_bubbles", True)) and len(segments) > 0:
-            segments = _humanize_shorten(
-                segments,
-                getattr(self, "_last_budget_cap", 0) or _safe_int(setting("humanize_max_chars", 16), 16, 8, 40),
-                max_segments,
-            )
+        segments = [restore_markdown(segment) for segment in segments]
+        # 2026-11-26：分条后去掉每段结尾标点（真人发消息不打句末标点）。
+        # 配置项 enable_segmented_proactive_content_cleanup 是 legacy invisible 字段，
+        # 每次加载都会被 schema 默认值重置，改 config.json 无效，故在此直接处理。
+        _TAIL_PUNCT = "，。！？、；：~…,.!?;:"
+        _trimmed = []
+        for _seg in segments:
+            _t = _seg.rstrip(_TAIL_PUNCT + " \t")
+            if _t.strip():
+                _trimmed.append(_t)
+        segments = _trimmed or segments
         return segments if segments and (len(segments) > 1 or cleanup_enabled) else [restore_markdown(normalized)]
 
     async def _calc_segmented_proactive_interval(

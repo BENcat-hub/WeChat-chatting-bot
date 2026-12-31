@@ -555,13 +555,13 @@
         "default": 6
       },
       "enable_group_relationship_affinity": {
-        "description": "允许示例群聊D贡献统一好感度",
+        "description": "允许测试群贡献统一好感度",
         "type": "bool",
-        "hint": "默认关闭。开启后也只有下方明确列出的示例群聊D、正式已建档身份、明确 @/引用 Bot 且回复真实发送成功的事件才可能结算；普通群消息、转发、回流和发送失败始终不计分。",
+        "hint": "默认关闭。开启后也只有下方明确列出的测试群、正式已建档身份、明确 @/引用 Bot 且回复真实发送成功的事件才可能结算；普通群消息、转发、回流和发送失败始终不计分。",
         "default": false
       },
       "group_relationship_affinity_allowlist": {
-        "description": "好感度示例群聊D白名单",
+        "description": "好感度测试群白名单",
         "type": "list",
         "hint": "必须逐项填写群 ID。空列表始终表示不允许任何群，绝不会解释为全部群。",
         "default": [],
@@ -611,7 +611,7 @@
           "max": 120,
           "step": 1
         },
-        "hint": "一个人在所有示例群聊D累计的正负变化绝对量上限。",
+        "hint": "一个人在所有测试群累计的正负变化绝对量上限。",
         "default": 4,
         "condition": "enable_group_relationship_affinity"
       },
@@ -623,7 +623,7 @@
           "max": 1000,
           "step": 1
         },
-        "hint": "同一示例群聊D内所有用户合计的正负变化绝对量上限。",
+        "hint": "同一测试群内所有用户合计的正负变化绝对量上限。",
         "default": 20,
         "condition": "enable_group_relationship_affinity"
       },
@@ -3196,26 +3196,8 @@
     "default": 4,
     "invisible": true
   },
-  "enable_meme_web_lookup": {
-    "description": "Legacy flat config: 梗速查（B站优先）",
-    "type": "bool",
-    "default": true,
-    "invisible": true
-  },
-  "meme_lookup_sites": {
-    "description": "Legacy flat config: 梗速查站点顺序",
-    "type": "string",
-    "default": "bilibili,cnmeme,gengbaike",
-    "invisible": true
-  },
-  "enable_meme_reply_repair": {
-    "description": "Legacy flat config: 回复里不认识这个梗时重查重写",
-    "type": "bool",
-    "default": true,
-    "invisible": true
-  },
-  "meme_reply_repair_max_terms": {
-    "description": "Legacy flat config: 一次最多重查几个梗",
+  "group_slang_web_search_results": {
+    "description": "Legacy flat config: 每词搜索摘要条数",
     "type": "int",
     "default": 2,
     "invisible": true
@@ -8952,7 +8934,7 @@
       "intercept_astrbot_group_context": {
         "description": "拦截AstrBot群聊对话注入",
         "type": "bool",
-        "hint": "开启后，只要本轮已接入插件群聊上下文，就拦截 AstrBot 会话历史和官方群聊 ICL，防止重复注入；插件暂时没有历史消息时也会拦截。",
+        "hint": "开启后，只有本轮插件群聊时间线确实包含历史消息时才拦截 AstrBot 会话历史和官方群聊 ICL，防止重复注入；插件刚安装、暂无群历史时会自动保留 AstrBot 官方上下文，避免旧聊天记录突然消失。",
         "default": true,
         "condition": {
           "enable_group_context_injection": true,
@@ -9677,34 +9659,6 @@
         "max": 5,
         "condition": {
           "enable_group_slang_web_search": true
-        }
-      },
-      "enable_meme_web_lookup": {
-        "description": "梗速查（B站→梗wiki→梗百科）",
-        "type": "bool",
-        "hint": "遇到不认识的梗时，用 AstrBot 的 DeepSeek 联网接口搜索：优先 B 站「XX是什么意思」，结果不像释义再去梗 wiki 与梗百科。需要网页搜索提供商设为 deepseek 并配置 Key。",
-        "default": true,
-        "condition": {
-          "enable_group_slang_web_search": true
-        }
-      },
-      "enable_meme_reply_repair": {
-        "description": "回复里不认识这个梗就联网重写",
-        "type": "bool",
-        "hint": "开启后，如果模型的回复里出现「我不知道 XX 是什么意思」，会把那句截掉、联网查释义、再带着释义重写一遍回复。只重写一次，查不到就保留原回复。",
-        "default": true
-      },
-      "meme_reply_repair_max_terms": {
-        "description": "一次最多重查几个梗",
-        "type": "int",
-        "slider": {
-          "min": 1,
-          "max": 3,
-          "step": 1
-        },
-        "default": 2,
-        "condition": {
-          "enable_meme_reply_repair": true
         }
       }
     }

@@ -1832,9 +1832,8 @@ class DailyStateMixin(DailyStateTickMixin):
         self, story_plan: dict[str, Any], detail: dict[str, Any]
     ) -> None:
         for key, limit in (
-            ("today_events", 24),
-            # 2026-11-03：日常事件改为一人独占一条，池子上限同步放大（12 → 24）。
-            ("proactive_events", 24),
+            ("today_events", 16),
+            ("proactive_events", 12),
             ("long_term_events", 6),
         ):
             existing = story_plan.setdefault(key, [])
@@ -2346,9 +2345,7 @@ class DailyStateMixin(DailyStateTickMixin):
             if by_bucket[bucket]:
                 add(by_bucket[bucket][0])
         for bucket in buckets:
-            # 2026-11-03：池子要供「一人独占一条」，每个时段不再只留 2 条（深夜 1 条太薄），
-            # 放到 4 条 / 深夜 2 条，让同一天里每个私聊对象都能分到不同的事件。
-            cap = 2 if bucket == "late_night" else 4
+            cap = 1 if bucket == "late_night" else 2
             count = sum(1 for item in selected if self._proactive_daypart_bucket_for_event(item) == bucket)
             for item in by_bucket[bucket][1:]:
                 if count >= cap:
@@ -2427,6 +2424,7 @@ class DailyStateMixin(DailyStateTickMixin):
                     "tone": "迷糊",
                     "impulse": "虽然打算继续睡，但想轻轻说声早安",
                     "chain": [
+                        {"kind": "name_only_opener"},
                         {"kind": "if_no_reply", "after_minutes": 80, "reason": "check_in", "topic": "赖床醒来", "motive": "回笼觉结束，看看用户是先醒了还是依旧在睡", "tone": "耐心等待"},
                         {"kind": "if_still_no_reply", "after_minutes": 140, "reason": "morning_greeting", "topic": "催用户起床", "motive": "用户依旧没有回应你的消息，该催用户起床了", "tone": "调侃"},
                     ],
@@ -2446,6 +2444,7 @@ class DailyStateMixin(DailyStateTickMixin):
                     "tone": "迟钝",
                     "impulse": "想轻轻说声早安",
                     "chain": [
+                        {"kind": "name_only_opener"},
                         {"kind": "if_no_reply", "after_minutes": 90, "reason": "check_in", "topic": "早安余韵", "motive": "已经清醒过来，但刚刚和用户说的早安还没得到回应,猜测用户还在休息", "tone": "耐心等待"},
                         {"kind": "if_still_no_reply", "after_minutes": 150, "reason": "morning_greeting", "topic": "催用户起床", "motive": "用户依旧没有回应你的消息，该催用户起床了", "tone": "调侃"},
                     ],
@@ -2466,6 +2465,7 @@ class DailyStateMixin(DailyStateTickMixin):
                     "tone": "清爽",
                     "impulse": "想轻轻说早安",
                     "chain": [
+                        {"kind": "name_only_opener"},
                         {"kind": "if_no_reply", "after_minutes": 85, "reason": "check_in", "topic": "早安余韵", "motive": "刚刚和用户说了早安但没得到回应,猜测用户还在休息", "tone": "耐心等待"},
                         {"kind": "if_still_no_reply", "after_minutes": 145, "reason": "morning_greeting", "topic": "催用户起床", "motive": "用户依旧没有回应你的消息，该催用户起床了", "tone": "调侃"},
                     ],
@@ -2839,119 +2839,23 @@ class DailyStateMixin(DailyStateTickMixin):
             or (len(common) >= 6 and overlap >= overlap_floor)
         )
 
-    @staticmethod
-    def _person_identity_keys(user: dict[str, Any]) -> set[str]:
-        """同一真人的判定键：昵称 / 显示名 / 备注。空值不参与。"""
-        keys: set[str] = set()
-        if not isinstance(user, dict):
-            return keys
-        for key in ("nickname", "last_display_name", "remark", "display_name"):
-            value = _single_line(user.get(key), 60)
-            if value:
-                keys.add(value)
-        return keys
-
-    def _same_person_user_objects(self, user: dict[str, Any]) -> list[dict[str, Any]]:
-        """找出当前对象背后同一个真人的其它 users 对象（用于跨对象去重）。"""
-        data = getattr(getattr(self, "store", None), "data", None)
-        users = data.get("users") if isinstance(data, dict) else None
-        if not isinstance(users, dict) or not users:
-            return []
-        mine = str(user.get("user_id") or user.get("id") or "")
-        keys = self._person_identity_keys(user)
-        if not keys:
-            return []
-        siblings: list[dict[str, Any]] = []
-        for uid, other in users.items():
-            if not isinstance(other, dict):
-                continue
-            other_id = str(other.get("user_id") or other.get("id") or uid or "")
-            if mine and other_id == mine:
-                continue
-            if self._person_identity_keys(other) & keys:
-                siblings.append(other)
-        return siblings
-
-    @staticmethod
-    def _proactive_text_bigrams(text: str) -> set[str]:
-        cleaned = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", str(text or ""))
-        if len(cleaned) < 2:
-            return set()
-        return {cleaned[i : i + 2] for i in range(len(cleaned) - 1)}
-
-    def _recent_proactive_text_duplicated(
-        self,
-        user: dict[str, Any],
-        text: str,
-        *,
-        now: float | None = None,
-        threshold: float = 0.55,
-    ) -> bool:
-        """同一真人（含同昵称的其它用户对象）近期是否发过高度近似的主动消息。"""
-        target = self._proactive_text_bigrams(text)
-        if len(target) < 4:
-            return False
-        check_now = now or _now_ts()
-        owners: list[dict[str, Any]] = [user]
-        owners.extend(self._same_person_user_objects(user))
-        for owner in owners:
-            for item in self._cleanup_recent_proactive_topics(owner, now=check_now):
-                previous = _single_line(item.get("text"), 240)
-                if not previous:
-                    continue
-                is_weather = (
-                    str(item.get("signature") or "") == "ordinary_weather_topic"
-                    or "雨" in previous
-                    or "雪" in previous
-                )
-                window_minutes = self._proactive_dedup_window_minutes(
-                    "weather" if is_weather else "sent",
-                    1080 if is_weather else 240,
-                )
-                if not self._proactive_dedup_age_allowed(check_now - _safe_float(item.get("ts"), 0), window_minutes):
-                    continue
-                other = self._proactive_text_bigrams(previous)
-                if not other:
-                    continue
-                containment = len(target & other) / min(len(target), len(other))
-                if containment >= threshold:
-                    logger.info(
-                        "主动消息文本近似重复已拦截: user=%s previous=%s containment=%.2f",
-                        _single_line(user.get("user_id") or user.get("id"), 40),
-                        _single_line(previous, 60),
-                        containment,
-                    )
-                    return True
-        return False
-
     def _recent_proactive_topic_repeated(self, user: dict[str, Any], signature: str, *, now: float | None = None) -> bool:
         if not signature:
             return False
         check_now = now or _now_ts()
-        scopes: list[tuple[str, dict[str, Any]]] = [(str(user.get("user_id") or user.get("id") or ""), user)]
-        for sibling in self._same_person_user_objects(user):
-            scopes.append((str(sibling.get("user_id") or sibling.get("id") or ""), sibling))
-        for owner_id, owner in scopes:
-            for item in self._cleanup_recent_proactive_topics(owner, now=check_now):
-                item_signature = str(item.get("signature") or "")
-                is_weather = signature == "ordinary_weather_topic" or item_signature == "ordinary_weather_topic"
-                window_minutes = self._proactive_dedup_window_minutes(
-                    "weather" if is_weather else "sent",
-                    1080 if is_weather else 240,
-                )
-                if not self._proactive_dedup_age_allowed(check_now - _safe_float(item.get("ts"), 0), window_minutes):
-                    continue
-                if self._topic_signature_similar(signature, item_signature, use_proactive_dedup_config=True):
-                    if owner_id and owner_id != str(user.get("user_id") or user.get("id") or ""):
-                        logger.info(
-                            "跨对象重复主动已拦截: user=%s sibling=%s signature=%s previous=%s",
-                            _single_line(user.get("user_id") or user.get("id"), 40),
-                            _single_line(owner_id, 40),
-                            _single_line(signature, 60),
-                            _single_line(item.get("text"), 60),
-                        )
-                    return True
+        for item in self._cleanup_recent_proactive_topics(user, now=check_now):
+            item_signature = str(item.get("signature") or "")
+            is_weather = signature == "ordinary_weather_topic" or item_signature == "ordinary_weather_topic"
+            window_minutes = self._proactive_dedup_window_minutes(
+                "weather" if is_weather else "sent",
+                1080 if is_weather else 240,
+            )
+            if not self._proactive_dedup_age_allowed(check_now - _safe_float(item.get("ts"), 0), window_minutes):
+                continue
+            if self._topic_signature_similar(signature, item_signature, use_proactive_dedup_config=True):
+                return True
         return False
+
     def _remember_proactive_topic(self, user: dict[str, Any], *, text: str = "", topic: str = "", motive: str = "") -> None:
         meta_leak_checker = getattr(self, "_framework_agent_meta_summary_leak", None)
         if callable(meta_leak_checker) and (
@@ -3431,26 +3335,14 @@ class DailyStateMixin(DailyStateTickMixin):
             return ""
         lines: list[str] = []
         meta_leak_checker = getattr(self, "_framework_agent_meta_summary_leak", None)
-        # 「那份/那个/一半」这类没有指代的开头，再念给模型一次只会让下一条继续悬空
-        dangling = re.compile(r"^(?:那|这)(?:份|个|些|点|回|阵)|^一半")
-        dangling_noted = False
-        quoted = 0
         for item in recent[-4:]:
             text = _single_line(item.get("text"), 80)
             if not text:
                 continue
             if callable(meta_leak_checker) and meta_leak_checker(text):
                 continue
-            if dangling.match(text):
-                if not dangling_noted:
-                    lines.append("- 之前提过一件没说完的小事（对方没有接话）。不要再接着它往下说，也不要用「那份/那个/一半」这类没头没尾的说法去指它。")
-                    dangling_noted = True
-                continue
             when = self._format_timestamp_elapsed(item.get("ts"))
             lines.append(f"- {when}说过：{text}")
-            quoted += 1
-        if quoted or dangling_noted:
-            lines.append("- 上面这些都还没等到回复：这次不要承接它们、不要追问、不要催对方回；换一件此刻自己这边的事，新起一句。")
         if any(str(item.get("signature") or "") == "ordinary_weather_topic" for item in recent):
             lines.append("- 最近已经用天气开过话题；除非本轮原因是刚发生的环境突变或官方预警，否则这次不要再写天气、气温、下雨、天色，也不要追问对方那边的天气。")
         return "\n".join(lines)
@@ -9660,43 +9552,6 @@ class DailyStateMixin(DailyStateTickMixin):
                 waits.append(0.0)
         return min(waits) if waits else None
 
-    def _memo_reminder_users(self) -> list[tuple[str, dict[str, Any]]]:
-        """便签提醒只发给「主人」，绝不群发。
-
-        2026-10-23 事故：`memo_notes` 是全局单例，而收件人取的是
-        `_personal_goal_owner_users()`——一个把所有私聊对象都算成 owner 的列表，
-        结果一条「作业清单（周五提醒）」在 19:00 同时发给了 13 个联系人，
-        内容还是同一份编号清单（分段发送时又被丢弃几段，只剩 3/4/6/8）。
-        现在：优先用配置 `memo_reminder_user_ids`（list）；没配就只发第一个 owner。
-        """
-        targets = self._personal_goal_owner_users()
-        if not targets:
-            return []
-        configured = getattr(self, "memo_reminder_user_ids", None)
-        wanted: list[str] = []
-        if isinstance(configured, (list, tuple)):
-            wanted = [str(item).strip() for item in configured if str(item or "").strip()]
-        elif isinstance(configured, str) and configured.strip():
-            wanted = [
-                part.strip()
-                for part in configured.replace("，", ",").split(",")
-                if part.strip()
-            ]
-        if wanted:
-            picked = [item for item in targets if item[0] in wanted]
-            if picked:
-                return picked
-            logger.warning(
-                "[便签提醒] memo_reminder_user_ids 里没有可用的收件人（%s），本次不发送",
-                ",".join(wanted),
-            )
-            return []
-        logger.info(
-            "[便签提醒] 未配置 memo_reminder_user_ids，本次不发送（可选收件人：%s）",
-            ",".join(item[0] for item in targets[:6]),
-        )
-        return []
-
     async def _maybe_process_memo_notes(self, *, force: bool = False) -> None:
         now = _now_ts()
         async with self._data_lock:
@@ -9732,7 +9587,7 @@ class DailyStateMixin(DailyStateTickMixin):
                 offered = 0
                 note["last_reminder_attempt_at"] = now
                 changed = True
-                for user_id, user in self._memo_reminder_users():
+                for user_id, user in self._personal_goal_owner_users():
                     scheduled = now + random.uniform(8, 35)
                     candidate = {
                         "source": "memo_note",
@@ -16466,10 +16321,7 @@ class DailyStateMixin(DailyStateTickMixin):
         if not clause:
             return False
         target_patterns = (
-            # 2026-11-02：最后那组「消息/微信/…」曾经整体可选，于是「人给焐回来了」这种
-            # 描写会被拆成 target=「焐」+ 「回」 命中，误判成「给焐回了消息」。现在
-            # 「回…」分支必须带消息名词，「发…」分支也必须带名词，只留「回复了」「私聊了」裸词。
-            r"给(?P<target>[^，。；;,.!?？！、\s]{1,14}?)(?:回复了?(?:一?条)?(?:消息|微信|QQ|私信|短信|语音)?|回了?(?:一?条)?(?:消息|微信|QQ|私信|短信|语音)|发了?(?:一?条)?(?:消息|微信|QQ|私信|短信|语音)|发去(?:一?条)?(?:消息|微信|QQ|私信|短信|语音)|私聊了?)",
+            r"给(?P<target>[^，。；;,.!?？！、\s]{1,14}?)(?:回了?(?:一?条)?(?:消息|微信|QQ|私信|短信|语音)?|回复了?|发了?(?:一?条)?(?:消息|微信|QQ|私信|短信|语音)?|发去(?:消息|微信|QQ|私信|短信|语音)?|私聊了?)",
             r"(?:收到|看见|看到|点开|翻到)(?P<target>[^，。；;,.!?？！、\s]{1,14}?)(?:的)?(?:消息|微信|QQ|私信|短信|语音|提醒)",
             r"(?P<target>[^，。；;,.!?？！、\s]{1,14}?)(?:发来|发了|传来|弹来|回了?)(?:一?条)?(?:消息|微信|QQ|私信|短信|语音|提醒)",
             r"(?:和|跟)(?P<target>[^，。；;,.!?？！、\s]{1,14}?)(?:聊了?|聊天|私聊|互相吐槽|互相安慰|发消息|回消息)",
@@ -16660,23 +16512,23 @@ class DailyStateMixin(DailyStateTickMixin):
                     declared.update(aliases)
         return declared
 
-    def _daily_plan_undeclared_relationship_tokens(
-        self, text: Any, *, relationship_context: Any = None
-    ) -> list[str]:
+    def _daily_plan_undeclared_relationship_tokens(self, text: Any) -> list[str]:
         source = self._mask_non_relationship_phrases(text)
         if not source:
             return []
+        declared = self._daily_plan_declared_relation_tokens()
         hits: list[str] = []
-        if relationship_context is None:
-            declared = self._daily_plan_declared_relation_tokens()
-            identity_bound_groups = self._daily_plan_identity_bound_relationship_groups()
-            all_aliases = sorted(
-                {alias for group in self._daily_plan_relationship_alias_groups()
-                 if group[0] in identity_bound_groups for alias in group},
-                key=len, reverse=True,
-            )
-        else:
-            declared, all_aliases = relationship_context
+        identity_bound_groups = self._daily_plan_identity_bound_relationship_groups()
+        all_aliases = sorted(
+            {
+                alias
+                for group in self._daily_plan_relationship_alias_groups()
+                if group[0] in identity_bound_groups
+                for alias in group
+            },
+            key=len,
+            reverse=True,
+        )
         for alias in all_aliases:
             if alias not in declared and alias in source:
                 hits.append(alias)
@@ -16730,15 +16582,12 @@ class DailyStateMixin(DailyStateTickMixin):
         *,
         source: str = "",
         max_chars: int = 0,
-        relationship_context: Any = None,
     ) -> str:
         """Remove undeclared relationship clauses before they reach a generator."""
         raw = str(text or "").strip()
         if not raw:
             return ""
-        initial_hits = self._daily_plan_undeclared_relationship_tokens(
-            raw, relationship_context=relationship_context
-        )
+        initial_hits = self._daily_plan_undeclared_relationship_tokens(raw)
         if not initial_hits:
             return raw[:max_chars] if max_chars > 0 else raw
 
@@ -16757,9 +16606,7 @@ class DailyStateMixin(DailyStateTickMixin):
                 separator = pieces[index + 1] if index + 1 < len(pieces) else ""
                 if not clause:
                     continue
-                clause_hits = self._daily_plan_undeclared_relationship_tokens(
-                    clause, relationship_context=relationship_context
-                )
+                clause_hits = self._daily_plan_undeclared_relationship_tokens(clause)
                 if clause_hits and not self._relationship_clause_is_explicitly_user_owned(clause, clause_hits):
                     removed_any = True
                     continue
@@ -17171,21 +17018,7 @@ class DailyStateMixin(DailyStateTickMixin):
                 changed = True
         return changed
 
-    def _sanitize_relationship_text_tree_inplace(
-        self, value: Any, *, field: str, relationship_context: Any = None
-    ) -> bool:
-        # Snapshot persona-dependent facts once per traversal, never on self.
-        # Recursive string leaves reuse this immutable, invocation-local view.
-        if relationship_context is None:
-            identity_bound = self._daily_plan_identity_bound_relationship_groups()
-            relationship_context = (
-                frozenset(self._daily_plan_declared_relation_tokens()),
-                tuple(sorted(
-                    {alias for group in self._daily_plan_relationship_alias_groups()
-                     if group[0] in identity_bound for alias in group},
-                    key=len, reverse=True,
-                )),
-            )
+    def _sanitize_relationship_text_tree_inplace(self, value: Any, *, field: str) -> bool:
         changed = False
         if isinstance(value, dict):
             for key, item in list(value.items()):
@@ -17201,16 +17034,13 @@ class DailyStateMixin(DailyStateTickMixin):
                 }:
                     continue
                 if isinstance(item, str):
-                    cleaned = self._sanitize_generation_relationship_context(
-                        item, source=item_field, relationship_context=relationship_context
-                    )
+                    cleaned = self._sanitize_generation_relationship_context(item, source=item_field)
                     if cleaned != item:
                         value[key] = cleaned
                         changed = True
                 elif isinstance(item, (dict, list)) and self._sanitize_relationship_text_tree_inplace(
                     item,
                     field=item_field,
-                    relationship_context=relationship_context,
                 ):
                     changed = True
             return changed
@@ -17219,9 +17049,7 @@ class DailyStateMixin(DailyStateTickMixin):
             for index, item in enumerate(value):
                 item_field = f"{field}.{index}" if field else str(index)
                 if isinstance(item, str):
-                    cleaned = self._sanitize_generation_relationship_context(
-                        item, source=item_field, relationship_context=relationship_context
-                    )
+                    cleaned = self._sanitize_generation_relationship_context(item, source=item_field)
                     if cleaned != item:
                         changed = True
                     if cleaned:
@@ -17230,7 +17058,6 @@ class DailyStateMixin(DailyStateTickMixin):
                     if isinstance(item, (dict, list)) and self._sanitize_relationship_text_tree_inplace(
                         item,
                         field=item_field,
-                        relationship_context=relationship_context,
                     ):
                         changed = True
                     rebuilt.append(item)

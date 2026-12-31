@@ -209,18 +209,28 @@ def semantic_runtime(runtime, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_secondary_search_candidate_is_delivered(semantic_runtime, streaming):
+@pytest.mark.parametrize(
+    ("streaming", "search_first"), [(False, True), (True, True), (True, False)]
+)
+async def test_secondary_image_id_is_delivered(semantic_runtime, streaming, search_first):
     sender, event, state, context = semantic_runtime
-    result = json.loads(await sender.search_memes_tool(event, "happy"))
-    candidates = result["candidates"]
-    assert len(candidates) == 2
-    assert len({item["id"] for item in candidates}) == 2
-    assert candidates[0]["_source_pack_id"] == "pack-b"
-    assert "entry_id" not in candidates[0] and "score" not in candidates[0]
-    selected = candidates[0]["id"]
-    response = LLMResponse(role="assistant", completion_text=f"Hello &&{selected}&&")
-    await sender._resp_semantic_impl(event, response, response.completion_text)
+    if search_first:
+        result = json.loads(await sender.search_memes_tool(event, "happy"))
+        candidates = result["candidates"]
+        assert len(candidates) == 2
+        assert len({item["id"] for item in candidates}) == 2
+        assert candidates[0]["_source_pack_id"] == "pack-b"
+        assert "entry_id" not in candidates[0] and "score" not in candidates[0]
+        selected = candidates[0]["id"]
+    else:
+        selected = "meme:123456789abc1111"
+        assert query.validate_selected_id(event, "meme:123456789abc", context) is None
+    text = f"Hello &&{selected}&&"
+    if not search_first:
+        full_id = "meme:123456789abc" + "1" * 52
+        text += f"\n&&{full_id}&&"
+    response = LLMResponse(role="assistant", completion_text=text)
+    await sender._resp_impl(event, response)
     assert state["meme_manager_semantic_selected_ids"] == [selected]
     state["result"] = MessageEventResult(
         chain=[Plain(response.completion_text)],
@@ -234,6 +244,7 @@ async def test_secondary_search_candidate_is_delivered(semantic_runtime, streami
         await sender._on_decorating_result_impl(event)
         (image,) = state["meme_manager_pending_images"]
     assert "pack-b" in image.file
+    assert bool(state.get("meme_manager_semantic_search_completed")) is search_first
     changed_context = {**context, "pack_ids": ["pack-a"]}
     assert query.validate_selected_id(event, selected, changed_context) is None
 
@@ -292,12 +303,14 @@ async def test_primary_file_errors_do_not_abort_secondary_search(
     assert [item["_source_pack_id"] for item in result["candidates"]] == ["pack-b"]
 
 
-@pytest.mark.parametrize("stage", ["load_metadata", "index_is_ready"])
+@pytest.mark.parametrize(
+    ("stage", "for_direct_search"), [("load_metadata", False), ("index_is_ready", True)]
+)
 def test_primary_file_errors_do_not_abort_secondary_readiness(
-    semantic_runtime, monkeypatch, stage
+    semantic_runtime, monkeypatch, stage, for_direct_search
 ):
     sender, event, state, context = semantic_runtime
-    sender.semantic_enabled = True
+    sender.semantic_enabled = not for_direct_search
     sender.semantic_embedding_provider_id = ""
     sender._resolve_embedding_provider = lambda pack_id: SimpleNamespace(
         provider_config={"id": pack_id, "model": "embedding-model"},
@@ -320,7 +333,7 @@ def test_primary_file_errors_do_not_abort_secondary_readiness(
         return original(*args, **kwargs)
 
     monkeypatch.setattr(plugin_main, stage, fail_primary)
-    assert sender._semantic_pack_ready(event)
+    assert sender._semantic_pack_ready(event, for_direct_search=for_direct_search)
 
 
 def test_legacy_category_images_include_secondary_pack(semantic_runtime):

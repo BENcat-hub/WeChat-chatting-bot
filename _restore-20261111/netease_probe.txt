@@ -1,0 +1,9 @@
+search -> 5 songs
+  id=3343236872 name=小幸运 artists=田馥甄的小迷妹
+  id=423997333 name=小幸运 artists=允儿
+  id=467953710 name=小幸运 artists=Jessica
+  id=97357 name=那些年 artists=胡夏
+  id=35847037 name=多幸运 artists=韩安旭
+  outer id=3343236872 status=200 ctype=audio/mpeg; charset=utf-8 head=b'ID3\x04' ok=True
+  DOWNLOADED C:\Users\Administrator.DESKTOP-LD9CS9H\Documents\deepseek-harness\default-workspace\wechat-ai-stack\_restore-20261111\probe_audio\ne_16f2b8d1.mp3 4.03MiB
+RESULT=C:\Users\Administrator.DESKTOP-LD9CS9H\Documents\deepseek-harness\default-workspace\wechat-ai-stack\_restore-20261111\probe_audio\ne_16f2b8d1.mp3

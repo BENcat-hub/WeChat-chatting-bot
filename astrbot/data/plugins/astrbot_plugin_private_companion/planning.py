@@ -501,9 +501,7 @@ def normalize_story_plan(plugin, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(item.get("chain"), list):
             item["chain"] = []
         normalized_proactive.append(item)
-    # 2026-11-03：日常事件改为「一人独占一条」后，10 条/天不够分（4~6 个活跃对象各要
-    # 2~4 条），把单段上限提到 20，配合 daily_state 的分段桶上限一起放大事件池。
-    normalized_proactive = plugin._balance_proactive_events_for_day(normalized_proactive, limit=20)
+    normalized_proactive = plugin._balance_proactive_events_for_day(normalized_proactive, limit=10)
     summary = _single_line(payload.get("summary"), 160) or "这一段按原日程慢慢推进。"
     if callable(social_fact_sanitizer):
         summary = social_fact_sanitizer(summary, field="detail.summary")
@@ -1390,14 +1388,15 @@ def build_daily_plan_prompt_section(
                 key="background.schedule.daily_plan.hard_constraints",
                 title="A｜硬约束",
                 source="planning",
-                content=f"""Bot 名字：{runtime_persona_setting(plugin, 'bot_name', '小星')}
+                content=f"""当前时间：{now}
+    Bot 名字：{runtime_persona_setting(plugin, 'bot_name', '小星')}
     目标时间点数量：{_safe_int(runtime_persona_setting(plugin, 'daily_plan_item_count', 10), 10, 1)}
-
-角色身份、生活背景与世界观：
-{identity_context}
 
 日期与当天性质：
 {calendar_context}
+
+角色身份、生活背景与世界观：
+{identity_context}
 
 用户今天明确造成的有效日程偏移：
 {schedule_adjustments}""".strip(),
@@ -1541,9 +1540,6 @@ Bot 自身连续记忆：
 {continuity_block}
 
 {inspiration_block}
-
-请求时间戳（只用于判断昼夜、作息节奏和今天已经过到几点，不要写进任何输出字段）：
-{now}
 """.strip()
     )
 

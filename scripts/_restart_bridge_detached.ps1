@@ -1,4 +1,4 @@
-# 以脱离当前 shell 进程树的方式重启 akasha-bridge（WMI 拉起，父进程是 WmiPrvSE）。
+﻿# 以脱离当前 shell 进程树的方式重启 akasha-bridge（WMI 拉起，父进程是 WmiPrvSE）。
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\_restart_bridge_detached.ps1
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

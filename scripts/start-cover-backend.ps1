@@ -3,6 +3,9 @@
 param(
     [int]$Port = 3333,
     [switch]$Foreground,
+    # 2026-11-12：改了 server.py 后必须重载才生效，但探活健康就会跳过启动。
+    # -Force = 强制停掉旧实例再起（提权实例才杀得掉提权后端，脚本会自动提权）。
+    [switch]$Force,
     # 2026-11-06：桌面「翻唱A-B试听」只有 High 完整性进程写得进去（Medium 被沙箱拒），
     # 所以成品输出改由提权实例完成；-Elevated 表示「我已经是提权实例」。
     [switch]$Elevated
@@ -19,6 +22,7 @@ function Test-High {
 if (-not $Elevated -and -not $Foreground -and -not (Test-High)) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
         '-File', $PSCommandPath, '-Port', $Port, '-Elevated')
+    if ($Force) { $argList += '-Force' }
     Start-Process powershell -ArgumentList $argList -Verb RunAs | Out-Null
     Write-Output "  → cover backend 需要 High 完整性才能写桌面成品，已交给提权进程处理"
     exit 0
@@ -43,11 +47,15 @@ if ($existing) {
         $probe = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/" -TimeoutSec 4 -UseBasicParsing
         if ($probe.StatusCode -ge 200 -and $probe.StatusCode -lt 500) { $healthy = $true }
     } catch { $healthy = $false }
-    if ($healthy) {
+    if ($healthy -and -not $Force) {
         Write-Output "端口 $Port 已被 pid $($existing.OwningProcess) 占用且探活正常，跳过启动"
         exit 0
     }
-    Write-Output "端口 $Port 被 pid $($existing.OwningProcess) 占用但探活失败（卡死？），先清理再重启"
+    if ($healthy -and $Force) {
+        Write-Output "端口 $Port 探活正常，但 -Force 要求重载代码：先停 pid $($existing.OwningProcess)"
+    } else {
+        Write-Output "端口 $Port 被 pid $($existing.OwningProcess) 占用但探活失败（卡死？），先清理再重启"
+    }
     foreach ($owner in ($existing | Select-Object -ExpandProperty OwningProcess -Unique)) {
         try { Stop-Process -Id $owner -Force -ErrorAction Stop; Write-Output "  已停止 pid $owner" }
         catch { Write-Output "  停止 pid $owner 失败: $($_.Exception.Message)" }

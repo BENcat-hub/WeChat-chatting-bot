@@ -9239,7 +9239,6 @@ Character-specific bottom-line baseline (reference only; empty means use the con
             "meta_or_assistant",
             "leaks_internal",
             "repeats_last_bot_message",
-            "repeated_topic",
             "casual_overexplained",
             "weather_overexplained",
             "invalid_current_time_anchor",
@@ -9509,6 +9508,9 @@ Character-specific bottom-line baseline (reference only; empty means use the con
                     f"你刚才在当前会话主动发了：{last_proactive_text}\n"
                     "这是你自己已经说过并成功外发的内容。用户当前消息很可能在回应它；"
                     "必须直接承认并顺着这条消息接话，不得声称不知道自己发了什么、没看到这条消息或把它当成别人发的。"
+                    "如果用户在你发出这条主动消息后已经又发了新消息，本轮只接最新这条；"
+                    "更早那条只是被主动消息隔开、并未逐字回应时，不要补答，也不要把两条拼成一次回复。"
+                    "只有最新消息明确追问上一条时，才回看它。"
                     "如果其中的标题、平台或链接确实有误，简短承认并依据上面的实际原文纠正，不要继续编造来源。"
                 )
                 recent_delivery_sections.append(
@@ -10969,19 +10971,6 @@ bot_promises 只记录 Bot 明确承诺要提醒、记住、转述、发送或�
                 12,
             ) * 3600:
                 flags.append("repeats_last_bot_message")
-        # 2026-10-16 语义重复事故：仅比对"上一条"会漏掉连续多轮换皮重复
-        # （例：我估摸着你快下课了 / 快下课了吧 / 那你继续上课），
-        # 因此改为同时比对窗口内最近若干条已发回复。
-        if not self._inbound_explicitly_requests_repeat(inbound_text):
-            for item in self._cleanup_recent_passive_topics(user):
-                if not isinstance(item, dict):
-                    continue
-                recent_text = _single_line(item.get("text"), 300)
-                if not recent_text or recent_text == last_message:
-                    continue
-                if self._text_repeats_recent_message(cleaned, recent_text):
-                    flags.append("repeats_last_bot_message")
-                    break
         return list(dict.fromkeys(flags))
 
     def _expression_review_flags(self, cleaned: str, user: dict[str, Any]) -> list[str]:

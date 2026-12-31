@@ -1,0 +1,15 @@
+== 晴天/周杰伦(原唱) mid=0039MnYb0qxYhV
+   MP3_128: result=104003 purl=空
+   MP3_320: result=104003 purl=空
+   FLAC: result=104003 purl=空
+   M4A: 类型不存在
+== 小幸运/田馥甄(原唱) mid=001zgoLn3UZwoX
+   MP3_128: result=104003 purl=空
+   MP3_320: result=104003 purl=空
+   FLAC: result=104003 purl=空
+   M4A: 类型不存在
+== 晴天/Lucky小爱(可播) mid=0042rlGx2WHBrG
+   MP3_128: result=0 purl=有
+   MP3_320: result=0 purl=有
+   FLAC: result=104003 purl=空
+   M4A: 类型不存在

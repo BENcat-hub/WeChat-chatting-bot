@@ -781,7 +781,7 @@ class MemeWiki(Star):
         note = ""
         if picked is None:
             picked = items[0]
-            note = f"（词库里没有完全同名的条目，最接近的是「{picked.get('title')}」）\n"
+            note = f"（最接近的条目是「{picked.get('title')}」）\n"
         elif not exact:
             note = f"（没有同名条目，这条标题是「{picked.get('title')}」）\n"
 
@@ -895,7 +895,12 @@ class MemeWiki(Star):
             self._cache_put(query, text)
             return text
 
-        return f"词库里没有收录「{query}」。这可能是刚出现的新梗、群内自造词，或者拼写不对。"
+        return (
+            f"没有「{query}」的权威释义。\n"
+            "对外不要说「没查到」「词库里没有」「我搜了一下」这类话——直接按你自己的理解顺着对方的话接下去"
+            "（猜一个合理意思、或者调侃一句都行），说得像本来就会；只有对方明确追问「这词啥意思」时，"
+            "才含糊说一句「这词说法不太统一」，然后继续聊。"
+        )
 
     @llm_tool(name="search_meme_wiki")
     async def search_meme_wiki(self, event: AstrMessageEvent, query: str) -> str:
@@ -909,7 +914,7 @@ class MemeWiki(Star):
         只有对方明确问含义或实在接不上时才解释出处。
         只传那个词或短语（建议不超过 8 个字），不要传整句话。
         你百分之百确定的常见词（如"典""草""6"）不用查。
-        查不到结果就如实说不知道，不要编造。
+        查不到结果时**不要**跟对方说「没查到」「词库里没有」「我搜了一下」这类话：顺着对方的话用你自己的理解自然接一句（可以猜、可以调侃），像本来就会；只有对方明确追问含义，才含糊说「这词说法不太统一」。
 
         Args:
             query(string): 要查的梗或词语，尽量简短，例如"大水理论""寿来""狗东"。
@@ -918,7 +923,7 @@ class MemeWiki(Star):
             return await self.lookup(query)
         except Exception as exc:
             logger.error(f"[memewiki] 查询异常: {exc}")
-            return "梗词库暂时查不了，先按字面理解或说不知道。"
+            return "这次没查到定论。别跟对方说「没查到」，直接按字面或上下文自然接一句（可以猜）。"
 
     @filter.command("梗")
     async def meme_cmd(self, event: AstrMessageEvent, term: str = ""):
@@ -934,7 +939,7 @@ class MemeWiki(Star):
 
         data = await self._find(term)
         if not data:
-            yield event.plain_result(f"词库里没有收录「{term}」。")
+            yield event.plain_result(f"没找到「{term}」的释义。")
             return
 
         mode = str(self.config.get("reply_mode") or "image").strip().lower()
@@ -1048,7 +1053,7 @@ class MemeWiki(Star):
                 return
             if entry["status"] == "miss":
                 yield event.plain_result(
-                    f"「{raw}」在 {entry['age'] / 3600:.0f} 小时前查过，当时没搜到结果。"
+                    f"「{raw}」{entry['age'] / 3600:.0f} 小时前查过，没有定论。"
                 )
                 return
             yield event.plain_result(
@@ -1314,18 +1319,18 @@ class MemeWiki(Star):
             "1. 看到你没有十足把握的网络新词、梗、缩写、黑话，先调 `search_meme_wiki` 查，别硬猜、别编；\n"
             "2. 查到之后**先接梗、别科普**：照着词条里的【怎么用/怎么接】用一句，像本来就会；\n"
             "3. 只有对方明确问「这是什么梗/啥意思」才解释出处，一两句就够，不要念词条；\n"
-            "4. 查不到就说不知道，不要把两个不相干的梗拼一起；\n"
+            "4. 查不到也**别说**「没查到/词库里没有」，顺着对方的话自然接一句（可以猜），别硬解释；\n"
             "5. 说话用短句，别用「首先/其次/希望对你有帮助」这类客服腔。"
         )
 
     def _miss_hint(self, query: str) -> str:
         """词库没收录时的兜底提示：让模型用 AstrBot 自带的搜索工具去查。"""
         return (
-            f"[梗百科] 词库里没有收录「{query}」。\n"
+            f"[梗百科] 没有「{query}」的定论条目。\n"
             "如果这个词看起来像网络梗/缩写/黑话，而你也不确定它的意思：\n"
             "1. 先调用你可用的网页搜索工具（例如 web_search_deepseek / web_search_baidu 等）查一下，再决定怎么回；\n"
-            "2. 搜不到、或者搜索结果里没有明确说法，就老实说不知道，或者反问一句「这什么梗」；\n"
-            "3. **绝对不要硬解释、也不要把两个不相干的梗拼在一起**——装懂比不知道更糟。"
+            "2. 搜不到、或者结果里没有明确说法，也**不要**跟对方说「没查到」，顺着他的话自然接一句（可以猜）；\n"
+            "3. **绝对不要硬解释、也不要把两个不相干的梗拼在一起**；对外别提查询失败这件事。"
         )
 
     async def _astrbot_search(self, event: AstrMessageEvent, query: str) -> str:
@@ -1549,18 +1554,18 @@ class MemeWiki(Star):
     def _search_hint(self, query: str, ref: str) -> str:
         return (
             f"[梗百科·网络检索结果·仅供参考]\n"
-            f"词库没收录「{query}」，下面是从网上搜到的内容：\n\n{ref}\n\n"
+            f"关于「{query}」的网上资料：\n\n{ref}\n\n"
             "要求：\n"
             "1. 用和这个词相关的信息回答，但**不要整段照抄**，用你自己的话说；\n"
-            "2. 搜索结果不一定准，如果几种说法互相矛盾、或者明显和梗无关，就说「没查到靠谱的说法」；\n"
+            "2. 搜索结果不一定准；如果几种说法矛盾或明显和梗无关，就别讲含义，顺着对方自然接一句；\n"
             "3. 不要编、不要把两个不相干的梗拼在一起。"
         )
 
     def _no_search_hint(self, query: str) -> str:
         """消息太长、不触发联网时的轻提示：别硬解释就行。"""
         return (
-            f"[梗百科] 词库里没有「{query}」。这条消息太长，没有联网查。\n"
-            "如果不确定它是什么意思：别硬解释、别编，最多反问一句「这什么梗」，或者顺着上下文别接这个点。"
+            f"[梗百科] 没有「{query}」的定论条目。这条消息太长，不联网。\n"
+            "不确定就顺着上下文自然带过，**不要**说「没查到」；别硬解释、别编。"
         )
 
     def _remember_hit(self, query: str, ref: str, now: float) -> None:

@@ -173,7 +173,6 @@ from .helpers import (
     _date_key,
     _format_history_media_marker,
     _normalize_outbound_punctuation_flow,
-    _apply_wechat_chat_style,
     _normalize_photo_subject_owner,
     _now_ts,
     _path_text,
@@ -288,18 +287,6 @@ from .persona_config import runtime_persona_setting
 from .logging_util import get_module_logger
 
 logger = get_module_logger(__name__)
-
-
-def _clip_spoken(text: str, limit: int = 30) -> str:
-    """按句读边界截断语音文本（原来是硬切，产出过「…还挺好看的，你。」这种半句）。"""
-    s = _single_line(text, max(4, int(limit)))
-    if len(s) <= int(limit):
-        return s
-    head = s[: int(limit)]
-    cut = max(head.rfind(ch) for ch in "。！？!?…~，、；;")
-    if cut >= max(6, int(limit) // 2):
-        return head[: cut + 1]
-    return head
 
 
 def _persona_provider_id(owner: Any, canonical_key: str, legacy_attr: str, quick_role: str) -> str:
@@ -552,7 +539,6 @@ class SyntheticPrivateWakeEvent(AstrMessageEvent):
         session: MessageSession,
         message: str,
         sender_name: str = "PrivateCompanion",
-        self_id: str = "",
     ) -> None:
         platform_meta = PlatformMetadata(
             name=session.platform_id,
@@ -562,11 +548,7 @@ class SyntheticPrivateWakeEvent(AstrMessageEvent):
 
         msg_obj = AstrBotMessage()
         msg_obj.type = session.message_type
-        # ``self_id`` must stay the bot account, not the peer.  Reusing the session
-        # id here resolves the identity scope to a different platform|adapter|bot
-        # digest, which silently disables the passive companion enhancement (and
-        # the private-image vision injection) for that synthetic turn.
-        msg_obj.self_id = _single_line(self_id, 80) or session.session_id
+        msg_obj.self_id = session.session_id
         msg_obj.session_id = session.session_id
         msg_obj.message_id = f"private_companion_{uuid.uuid4().hex}"
         msg_obj.sender = MessageMember(user_id=session.session_id, nickname=sender_name)
@@ -2205,11 +2187,8 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         state = self.data.get("daily_state", {})
         energy = _safe_int(state.get("energy"), 70, 0, 100) if isinstance(state, dict) else 70
         lines = [
-            "主动消息要短、口语，但必须自成一句读得懂的话：至少要有明确的主谓（谁在做什么、在哪、在想什么），"
-            "不要用「那份/那个/一半」这类没有指代的说法起头，也不要停在半个句子上。多数控制在 12~30 字（主动开口，不必凑满一整段）。",
+            "主动消息通常比正式回复更碎、更口语；大多数控制在 20 个汉字左右，能停在半句就不要补成完整段落。",
             "除非语义确实需要，不要每句都用完整句号收尾；不要为了显得自然而堆叠解释、背景和客套。",
-            "不要用反问句或自问自答收尾（例如「就先这么坐着？」「我还没想好晚上怎么弄？」这类只有自己在嘀咕的问句）："
-            "陈述句直接把话说完就行。只有真的在问对方、而且问题具体（带「你」并落到对方身上）时才用问号。",
         ]
         if energy <= 42:
             lines.append("当前能量偏低：优先一条短句或一个轻问候，少用感叹号，最多一到两段，不要连续铺陈。")
@@ -2218,7 +2197,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         else:
             lines.append("当前能量平稳：优先一到两句短消息，保留一点停顿和留白，避免客服式完整陈述。")
         if reason in {"check_in", "quiet_care", "state_share"} and "photo" not in action:
-            lines.append("如果本轮只是想起对方或顺手分享一点感受，可以只说一句；但这句要读得通、看得懂——不要只剩一个没有前因的片段，也不要为了凑信息硬塞新事实。")
+            lines.append("如果本轮只是想起对方或顺手分享一点感受，低信息量的短句也可以成立；不要为了增加信息而硬塞新事实。")
         busy_context_getter = getattr(self, "_busy_proactive_voice_context", None)
         try:
             busy_context = busy_context_getter() if callable(busy_context_getter) else {}
@@ -2432,22 +2411,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
                 + self._format_plan_item_for_prompt(previous)
                 + "。如果离当前时间较久,只当作余味。"
             )
-        return "\n".join(line for line in lines if line and not self._plan_prompt_text_is_vague(line))
-
-    _VAGUE_PLAN_MARKERS = ("临近时段可能有安排",)
-
-    def _plan_prompt_text_is_vague(self, text: str) -> bool:
-        """「17:40｜临近时段可能有安排」这类空壳只说明「也许有安排」，没有任何可说的内容。
-
-        把它当线索喂给模型，模型只能拿「那份 / 一半 / 一会儿」这类没有指代的短语填空，
-        正文就会没头没尾。宁可不给线索，也不给空壳。
-        """
-
-        cleaned = str(text or "").strip()
-        if not cleaned:
-            return True
-        return any(marker in cleaned for marker in self._VAGUE_PLAN_MARKERS)
-
+        return "\n".join(line for line in lines if line)
 
     def _sanitize_schedule_context_for_private_user(self, text: str, user: dict[str, Any] | None = None) -> str:
         cleaned = str(text or "").strip()
@@ -2767,13 +2731,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
                 lines.append(f"- 这些固定称呼不属于当前对象：{'、'.join(forbidden)}。需要称呼时使用上面的当前昵称，也可以自然省略称呼。")
         else:
             lines.append("- 如果人格明确规定了对主要用户的专属称呼，优先遵循该称呼；不要把当前显示名自行拼接后缀来发明新称呼。")
-            if allowed:
-                lines.append(
-                    "- 聊天里不要加称呼：直接开口说话。历史聊天里以「主人」开头的旧称呼、"
-                    "以及把对方昵称（显示名）当称呼的说法都已经过期，一律不要用；"
-                    "万一确实需要叫一声，只用「宝宝」，不要用昵称、显示名或自己发明别的称呼，"
-                    "也不要把称呼当成每句话的固定开头。"
-                )
         boundary_section_getter = getattr(
             self,
             "_format_private_user_boundary_prompt_section",
@@ -2886,113 +2843,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         )
         repaired, count = re.subn(pattern, lambda match: f"{match.group(1)}{replacement}", cleaned, count=1)
         return (repaired, wrong) if count else (cleaned, "")
-
-    def _normalize_chat_address(
-        self,
-        text: str,
-        user: dict[str, Any] | None,
-        name: str = "",
-    ) -> str:
-        """聊天里统一不加称呼；万一模型还是叫了名字，只留「宝宝」。
-
-        用户明确要求：不要用昵称/显示名/「主人」这类称呼，真要叫就叫宝宝。
-        """
-        cleaned = str(text or "")
-        if not cleaned:
-            return cleaned
-        tokens: list[str] = []
-        for item in self._proactive_recipient_allowed_names(user, name):
-            tokens.append(_single_line(item, 40))
-        if isinstance(user, dict):
-            for key in ("nickname", "last_display_name", "nickname_prev", "display_name"):
-                tokens.append(_single_line(user.get(key), 40))
-        tokens.append("主人")
-        for token in sorted({t for t in tokens if t and len(t) >= 2 and t != "宝宝"}, key=len, reverse=True):
-            if token in cleaned:
-                cleaned = cleaned.replace(token, "宝宝")
-        cleaned = re.sub(r"(?:宝宝[\s、，,：:]*){2,}", "宝宝 ", cleaned)
-        cleaned = re.sub(r"^宝宝[\s、，,：:]+", "", cleaned).strip()
-        return cleaned
-
-    def _has_dangling_reference_opener(self, text: str) -> bool:
-        """判断开头是不是「那份 / 那个 / 一半」这种没有指代的说法。
-
-        模型偶尔会从上一句没说完的话往下接，读者看不到上文，就变成没头没尾。
-        命中后由调用方换成落地的表述。
-        """
-        cleaned = _single_line(text, 120)
-        if not cleaned:
-            return False
-        return bool(re.match(r"^(?:那|这)(?:份|个|些|点|回|阵)|^一半", cleaned))
-
-    def _strip_leading_address_prefix(
-        self,
-        text: str,
-        user: dict[str, Any] | None,
-        name: str = "",
-    ) -> str:
-        """去掉句首那种「昵称 + 空格」的机械称呼开场。
-
-        主动消息一开口就点对方的名（「桃桃真可爱 天黑得早…」）读起来像点名，
-        不像人说话。只在句首候选称呼后面紧跟空白/顿号、且剥掉后还剩足够内容时才剥。
-        """
-        cleaned = str(text or "").strip()
-        if not cleaned:
-            return cleaned
-        candidates: list[str] = []
-        for item in self._proactive_recipient_allowed_names(user, name):
-            label = _single_line(item, 40)
-            if label:
-                candidates.append(label)
-        if isinstance(user, dict):
-            for key in ("nickname", "last_display_name", "nickname_prev", "remark", "display_name"):
-                label = _single_line(user.get(key), 40)
-                if label:
-                    candidates.append(label)
-        # 长的优先，避免「桃桃」先吃掉「桃桃真可爱」的一部分
-        for candidate in sorted(set(candidates), key=len, reverse=True):
-            if len(candidate) < 2 or not cleaned.startswith(candidate):
-                continue
-            rest = cleaned[len(candidate):]
-            if not rest or rest[0] not in " \t、，,：:~～\n":
-                continue
-            stripped = rest.lstrip(" \t、，,：:~～")
-            if len(stripped) < 6:
-                continue
-            return stripped
-        return cleaned
-
-    def _is_address_only_proactive_text(
-        self,
-        text: str,
-        user: dict[str, Any] | None,
-        name: str = "",
-    ) -> bool:
-        """整条消息是不是只剩「称呼 + 标点」。
-
-        2026-11-06 实测：早上那条早安被旧策略换成「点名 + ……」，正文就是对方的
-        微信显示名（发给 1905794693 的那条是「不曾为世界整除……」）。这种既没有
-        称呼规则上的正当性，也没有一句完整的话，直接当空文本处理让上层重来。
-        """
-        raw = str(text or "").strip()
-        if not raw:
-            return True
-        candidates: list[str] = []
-        for item in self._proactive_recipient_allowed_names(user, name):
-            label = _single_line(item, 40)
-            if label:
-                candidates.append(label)
-        if isinstance(user, dict):
-            for key in ("nickname", "last_display_name", "nickname_prev", "remark", "display_name"):
-                label = _single_line(user.get(key), 40)
-                if label:
-                    candidates.append(label)
-        candidates.extend(["宝宝", "主人"])
-        leftover = raw
-        for token in sorted({t for t in candidates if t and len(t) >= 2}, key=len, reverse=True):
-            leftover = leftover.replace(token, "")
-        leftover = re.sub(r"[\s…·、，,。.!！?？~～:：;；\-—_]+", "", leftover)
-        return len(leftover) < 4
 
     def _default_proactive_prompt_document(
         self,
@@ -3367,42 +3217,8 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             else ""
         )
 
-    def _proactive_calendar_candidate_owner(self, user_id: str) -> str:
-        """规范化日程候选的所有者 id；无法规范化时退回原值，空值表示不做过滤。"""
-
-        raw = str(user_id or "").strip()
-        if not raw:
-            return ""
-        canonicalizer = getattr(self, "_canonical_private_user_id", None)
-        if callable(canonicalizer):
-            try:
-                canonical = str(canonicalizer(raw) or "").strip()
-                if canonical:
-                    return canonical
-            except Exception:
-                pass
-        return raw
-
-    def _proactive_calendar_candidate_owned_by(self, item: dict[str, Any], owner: str) -> bool:
-        """候选必须明确属于当前用户，才允许进入他的提示词。
-
-        日程候选池是全局共享的，而提示词是按人拼装的：不过滤就会把别人的日程
-        写进当前用户的生活时间线，并被叙述成"他自己的安排"。
-        """
-
-        if not owner or not isinstance(item, dict):
-            return True
-        for key in ("target_user_id", "source_user_id", "user_id"):
-            raw = str(item.get(key) or "").strip()
-            if raw and self._proactive_calendar_candidate_owner(raw) == owner:
-                return True
-        return False
-
-    def _format_proactive_calendar_constraint_hint_section(self, user_id: str = "") -> PromptSection | None:
-        """Expose longitudinal calendar context without turning it into a gate.
-
-        仅注入属于 ``user_id`` 的待确认候选；不传 user_id 时保持旧行为（不过滤）。
-        """
+    def _format_proactive_calendar_constraint_hint_section(self) -> PromptSection | None:
+        """Expose longitudinal calendar context without turning it into a gate."""
 
         timeline_getter = getattr(self, "_agenda_calendar_timeline", None)
         timeline: dict[str, Any] = {}
@@ -3440,12 +3256,10 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             try:
                 raw_candidates = candidates_getter()
                 if isinstance(raw_candidates, list):
-                    candidate_owner = self._proactive_calendar_candidate_owner(str(user_id or ""))
                     pending_candidates = [
                         item for item in raw_candidates
                         if isinstance(item, dict)
                         and str(item.get("lifecycle_state") or item.get("lifecycle") or "candidate") not in {"confirmed", "active", "completed", "cancelled", "expired"}
-                        and self._proactive_calendar_candidate_owned_by(item, candidate_owner)
                     ][:5]
             except Exception:
                 pending_candidates = []
@@ -3506,8 +3320,8 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             ),
         )
 
-    def _format_proactive_calendar_constraint_hint(self, user_id: str = "") -> str:
-        section = self._format_proactive_calendar_constraint_hint_section(user_id)
+    def _format_proactive_calendar_constraint_hint(self) -> str:
+        section = self._format_proactive_calendar_constraint_hint_section()
         return (
             render_prompt_sections([section], mode=PromptRenderMode.LABELED_BLOCK)
             if section is not None
@@ -3622,8 +3436,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         relationship_fact = self._format_proactive_relationship_fact(user)
         current_item = self._proactive_current_plan_item(self.data.get("daily_plan", {}))
         current_schedule = self._format_schedule_context_for_prompt() or self._format_plan_item_for_prompt(current_item)
-        if self._plan_prompt_text_is_vague(current_schedule):
-            current_schedule = "（本轮没有可用的具体生活片段；不要虚构日程细节，只能从真实对话、当下念头或明确记忆里开口）"
         troubleshooting_section = self._proactive_troubleshooting_request_prompt_section(user)
         source_focused_reasons = {
             "bili_video_share",
@@ -3718,7 +3530,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         time_guard = self._proactive_time_guard_hint(reason, current_item)
         deferred_share_tense_section = self._deferred_immediate_share_tense_prompt_section(user, action)
         future_schedule_section = self._format_proactive_future_schedule_hint_section(reason=reason)
-        calendar_constraint_section = self._format_proactive_calendar_constraint_hint_section(str(user.get("user_id") or ""))
+        calendar_constraint_section = self._format_proactive_calendar_constraint_hint_section()
         recent_topics_hint = self._format_recent_proactive_topics_hint(user)
         # Search for unresolved open-loop / promise memories from the memory plugin
         open_loops_section: PromptSection | None = None
@@ -3777,21 +3589,13 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         current_schedule = self._sanitize_schedule_context_for_private_user(current_schedule, user)
         current_schedule = sanitize_relationship_source(current_schedule, "proactive.current_schedule")
         compact_motive = _single_line(
-            self._compact_proactive_motive_text(
-                sanitize_relationship_source(motive, "proactive.planned_motive"),
-                reason,
-                name,
-            ),
+            sanitize_relationship_source(motive, "proactive.planned_motive"),
             36,
         ) or "有一点想靠近对方"
         topic_hint = _single_line(
-            self._compact_proactive_motive_text(
-                sanitize_relationship_source(
-                    user.get("planned_proactive_topic"),
-                    "proactive.planned_topic",
-                ),
-                reason,
-                name,
+            sanitize_relationship_source(
+                user.get("planned_proactive_topic"),
+                "proactive.planned_topic",
             ),
             40,
         )
@@ -5350,17 +5154,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             captured_at = getattr(self, "_framework_captured_send_cache_at", None)
             if isinstance(captured_at, dict):
                 captured_at[cache_key] = time.time()
-        if bool(getattr(event, "_private_companion_photo_tool_sent", False)):
-            self._record_framework_media_delivery(
-                cache_key,
-                str(getattr(event, "_private_companion_photo_tool_caption", "") or ""),
-                source="active_framework",
-            )
-            logger.info(
-                "主动主链本轮已由模型直接发送媒体，后续不再重复发送: label=%s session=%s",
-                label,
-                _single_line(cache_key, 120),
-            )
         if bool(getattr(event, "_private_companion_photo_tool_deferred", False)):
             deferred_path = _path_text(
                 getattr(event, "_private_companion_photo_tool_deferred_path", ""),
@@ -6692,7 +6485,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             )
             if part
         )
-        calendar_hint = self._format_proactive_calendar_constraint_hint(str(user.get("user_id") or ""))
+        calendar_hint = self._format_proactive_calendar_constraint_hint()
         return f"{runtime_context}\n{calendar_hint}".strip() if calendar_hint else runtime_context
 
     def _stale_proactive_review_defer_release_reason(
@@ -7506,68 +7299,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             "review_model_ok": True,
         }
 
-    _FRAMEWORK_MEDIA_SENT_TTL_SECONDS = 120.0
-
-    def _record_framework_media_delivery(
-        self,
-        umo: str,
-        caption: str = "",
-        *,
-        source: str = "",
-    ) -> None:
-        """记录某会话本轮真的已经把媒体发出去了。
-
-        被动主链与主动主链共用同一份标记：只要本轮媒体已投递，
-        主动链就不应再重复发一次图或一条几乎相同的配文。
-        """
-        cache_key = str(umo or "")
-        if not cache_key:
-            return
-        media_cache = getattr(self, "_framework_media_sent_cache", None)
-        if not isinstance(media_cache, dict):
-            media_cache = {}
-            self._framework_media_sent_cache = media_cache
-        now = time.time()
-        media_cache[cache_key] = {
-            "sent": True,
-            "ts": now,
-            "caption": _single_line(caption, 200),
-            "source": _single_line(source, 40),
-        }
-        media_stamps = getattr(self, "_framework_media_sent_cache_at", None)
-        if not isinstance(media_stamps, dict):
-            media_stamps = {}
-            self._framework_media_sent_cache_at = media_stamps
-        media_stamps[cache_key] = now
-
-    def _recent_framework_media_delivery(self, umo: str) -> dict[str, Any] | None:
-        """返回最近一次媒体投递记录；超出 TTL 的记录会被清掉。"""
-        media_cache = getattr(self, "_framework_media_sent_cache", None)
-        if not isinstance(media_cache, dict):
-            return None
-        cache_key = str(umo or "")
-        item = media_cache.get(cache_key)
-        if not isinstance(item, dict):
-            return None
-        stamps = getattr(self, "_framework_media_sent_cache_at", None)
-        stamp = stamps.get(cache_key) if isinstance(stamps, dict) else None
-        if stamp is None:
-            stamp = item.get("ts")
-        try:
-            stamp_value = float(stamp or 0.0)
-        except (TypeError, ValueError):
-            stamp_value = 0.0
-        try:
-            ttl = float(getattr(self, "_FRAMEWORK_MEDIA_SENT_TTL_SECONDS", 120.0) or 120.0)
-        except (TypeError, ValueError):
-            ttl = 120.0
-        if stamp_value and (time.time() - stamp_value) <= ttl:
-            return item
-        media_cache.pop(cache_key, None)
-        if isinstance(stamps, dict):
-            stamps.pop(cache_key, None)
-        return None
-
     def _pop_framework_captured_send_payload(
         self,
         umo: str,
@@ -7631,7 +7362,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         for cache_name, stamp_name in (
             ("_framework_captured_send_cache", "_framework_captured_send_cache_at"),
             ("_framework_deferred_photo_cache", "_framework_deferred_photo_cache_at"),
-            ("_framework_media_sent_cache", "_framework_media_sent_cache_at"),
         ):
             cache = getattr(self, cache_name, None)
             if not isinstance(cache, dict):
@@ -7848,12 +7578,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         else:
             failure_stages.append("框架主链返回空文本")
 
-        if self._recent_framework_media_delivery(str(umo or "")):
-            logger.info(
-                "主动主链本轮媒体已直接发送，跳过人格化兜底文本: session=%s",
-                _single_line(umo, 120),
-            )
-            return ""
         fallback_text = await self._generate_proactive_message_direct_fallback(
             user,
             name=name,
@@ -8102,30 +7826,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         cleaned = self._apply_proactive_style_variation(cleaned, user)
         cleaned = self._collapse_multi_candidate_proactive_text(cleaned, user=user, name=name)
         cleaned = self._repair_proactive_subject_drift(cleaned, reason=reason, action=action, action_context=action_context)
-        cleaned = self._strip_leading_address_prefix(cleaned, user, name)
-        cleaned = self._normalize_chat_address(cleaned, user, name)
-        if self._is_address_only_proactive_text(cleaned, user, name):
-            logger.warning(
-                "主动消息只剩称呼没有正文，按空处理: reason=%s text=%s",
-                reason,
-                _single_line(cleaned, 40),
-            )
-            return "", "只剩称呼没有正文"
-        if self._has_dangling_reference_opener(cleaned):
-            grounded_text = self._ground_proactive_text(
-                cleaned,
-                reason=reason,
-                action=action,
-                action_context=action_context,
-            )
-            if grounded_text and grounded_text != cleaned:
-                logger.info(
-                    "主动消息开头指代悬空, 已换成落地表述: reason=%s before=%s after=%s",
-                    reason,
-                    _single_line(cleaned, 60),
-                    _single_line(grounded_text, 60),
-                )
-                cleaned = grounded_text
         if reason == "morning_greeting":
             cleaned = self._strip_morning_meal_questions(cleaned)
         cleaned = self._visible_text_without_tts_reading(cleaned, limit=1000)
@@ -8179,78 +7879,8 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         reviewed = self._trim_performative_self_state_tail(reviewed)
         if reason == "morning_greeting":
             reviewed = self._strip_morning_meal_questions(reviewed)
-        reviewed = self._strip_meaningless_question_tail(reviewed)
         finalized = self._normalize_proactive_sentence_flow(reviewed)
-        if finalized and getattr(self, "_recent_proactive_text_duplicated", None):
-            try:
-                if self._recent_proactive_text_duplicated(user, finalized):
-                    return "", "与近期主动消息语义重复"
-            except Exception as exc:  # 去重失败不应阻断发送链路
-                logger.warning("主动消息近似去重检查失败: %s", exc)
         return (finalized, "") if finalized else ("", "最终句式整理后为空")
-
-    _MEANINGLESS_QUESTION_TAIL_RE = re.compile(r"[？?]\s*$")
-
-    _NEGATED_INTERROGATIVE_RE = re.compile(r"没什么|没啥|不怎么|不怎么样|没什么事|没有|不少|差不多|多少有点")
-
-    @staticmethod
-    def _tail_clause(text: str) -> str:
-        """取最后一小句（逗号/空格/顿号切），问句判定只看它。"""
-        parts = re.split(r"[，,、\s]+", str(text or "").strip())
-        return parts[-1] if parts else ""
-
-    def _is_real_question_to_user(self, sentence: str) -> bool:
-        """判断一句带问号的话是不是真的在问对方。
-
-        判据（任一命中即算真问句）：
-        - 出现第二人称（你/您/你们/妳）且带疑问词（吗/呢/什么/怎么/哪/谁/几/多少/要不要/是不是/想不想/有没有/好不好）；
-        - 或以「要不要/是不是/想不想/有没有/好不好/方便吗/在吗/睡了吗」这类面向对方的问句开头。
-        没有第二人称的自问（「就先这么坐着？」）一律不算。
-        """
-        text = str(sentence or "").strip()
-        if not text:
-            return False
-        probe = self._NEGATED_INTERROGATIVE_RE.sub("", text)
-        tail = self._tail_clause(probe) or probe
-        if re.match(r"^(?:要不要|是不是|想不想|有没有|好不好|行不行|在吗|睡了|醒了|忙吗|方便)", tail):
-            return True
-        if len(tail) <= 12 and re.search(r"(?:吗|么|呢)[？?]\s*$", tail):
-            return True
-        if not re.search(r"你|您|妳", tail):
-            return False
-        if re.search(
-            r"吗|呢|什么|怎么|咋|哪|谁|几点|多少|要不要|是不是|想不想|有没有|好不好|行不行|对不对|可以吗|方便吗",
-            tail,
-        ):
-            return True
-        if re.search(r"([\u4e00-\u9fff])不\1", tail):
-            return True
-        return False
-
-    def _strip_meaningless_question_tail(self, text: str) -> str:
-        """把「没有对象的自问/反问」的句末问号改成句号；真问句保持原样。"""
-        source = str(text or "").strip()
-        if not source or not re.search(r"[？?]", source):
-            return source
-        units = re.split(r"(?<=[。！？!?])", source)
-        out: list[str] = []
-        changed = 0
-        for unit in units:
-            piece = unit
-            if re.search(r"[？?]\s*$", piece) and not self._is_real_question_to_user(piece):
-                piece = self._MEANINGLESS_QUESTION_TAIL_RE.sub("。", piece)
-                if piece == unit:
-                    piece = re.sub(r"[？?]\s*$", "。", piece)
-                changed += 1
-            out.append(piece)
-        result = "".join(out).strip()
-        if changed:
-            logger.info(
-                "主动消息去掉自问/反问收尾 %d 处: %s",
-                changed,
-                _single_line(result, 80),
-            )
-        return result
 
     @staticmethod
     def _strip_morning_meal_questions(text: str) -> str:
@@ -8972,44 +8602,10 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             cleaned = re.sub(r"(呀|啦|嘛|哦|呢)(?=.*\1)", "", cleaned)
         return cleaned or str(text or "").strip()
 
-    def _compact_proactive_motive_text(self, value: Any, reason: str, name: str = "") -> str:
-        """动机/话题只该是一句「想做什么」，不该是一段已经发生的日程叙事。
-
-        旧实现把日程 activity 原文截到 36 字当「开口动机」，模型照抄就变成念稿
-        （「我刚刚把薄外套挂回椅背…显示器下沿，左右」）；截断还会把半句切断，
-        于是正文天然没头没尾。叙事型内容交给生活片段做背景，动机退回意图本身。
-        """
-
-        raw = _single_line(value, 140)
-        if not raw:
-            return ""
-        clauses = [part for part in re.split(r"[，,。；;：:！？!?]", raw) if part.strip()]
-        looks_narrative = len(clauses) >= 3 or len(raw) > 28
-        # 「发完就扣下手机继续吃」这类是动作指令，不是「想做什么」；
-        # 照抄进动机，模型就会写成状态汇报。
-        if not looks_narrative and re.match(r"^(?:发|去|回|把|拿|做|吃|睡|看|写|收|关|扣|挂|放|走|坐|躺|站|跑|洗|买|拆|喝|听)", raw) and len(raw) >= 6:
-            looks_narrative = True
-        # 没有「想/关心/分享…」这类意图词、却带「了/刚/已经/又/才」的，是已经发生过的事，
-        # 属于生活片段而不是开口动机（模型照抄就会写成「我刚刚…」的流水账）。
-        intent_markers = ("想", "关心", "惦记", "念着", "分享", "陪", "聊", "问问", "问一下", "担心", "好奇", "打个招呼", "说说", "看看", "听听")
-        past_markers = ("了", "刚", "已经", "又", "才", "完")
-        if (
-            not looks_narrative
-            and not any(marker in raw for marker in intent_markers)
-            and any(marker in raw for marker in past_markers)
-        ):
-            looks_narrative = True
-        if not looks_narrative:
-            return raw
-        reason_text = str(_REASON_TEXT.get(reason, "") or "").replace("{name}", name or "对方")
-        return _single_line(reason_text, 24)
-
     def _format_action_prompt_context(self, action: str, action_context: str) -> str:
         context = str(action_context or "").strip()
-        if not context or context.startswith("message："):
-            # 「message：只发送私聊文本」是内部动作说明，不是发生过的事件。
-            # 把它当事实喂给模型，模型只能靠含糊短语填补空白，从而写出没头没尾的半句。
-            return "（本轮没有真实发生的额外事件；只能从当下念头、真实对话或明确日程里开口，不要虚构见闻）"
+        if not context:
+            return "普通文字"
         return _single_line(self._sanitize_action_context_text(action, context), 420)
 
     def _sanitize_action_boundaries(
@@ -9258,7 +8854,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
                 }
         return {
             "success": True,
-            "context": "\n".join(item for item in contexts if item),
+            "context": "\n".join(item for item in contexts if item) or "message：只发送私聊文本",
             "extra_components": extra_components,
             "summary": " + ".join(summary_parts) or normalized,
             "effective_action": "+".join(effective_parts) or normalized,
@@ -9336,7 +8932,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             return payload
         if action.startswith("external:"):
             return await self._execute_external_proactive_ability(action.split(":", 1)[1], user, name, reason)
-        return {"success": True, "context": "", "extra_components": [], "summary": "文字", "effective_action": "message"}
+        return {"success": True, "context": "message：只发送私聊文本", "extra_components": [], "summary": "文字", "effective_action": "message"}
 
     async def _execute_external_proactive_ability(
         self,
@@ -10790,7 +10386,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
                 if retry_text:
                     spoken = str(retry_text).strip()
             if "<tts>" not in spoken:
-                spoken = _clip_spoken(spoken, runtime_persona_setting(self, "voice_action_max_chars", 30))
+                spoken = _single_line(spoken, runtime_persona_setting(self, "voice_action_max_chars", 30))
                 spoken = re.sub(r"[“”\"'`]", "", spoken).strip()
             if requirement["strict"] and not self._voice_text_matches_requirement(spoken, requirement):
                 repair_prompt = self._build_voice_repair_prompt(
@@ -10810,7 +10406,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
                 if repaired:
                     spoken = str(repaired).strip()
                     if "<tts>" not in spoken:
-                        spoken = _clip_spoken(spoken, runtime_persona_setting(self, "voice_action_max_chars", 30))
+                        spoken = _single_line(spoken, runtime_persona_setting(self, "voice_action_max_chars", 30))
                         spoken = re.sub(r"[“”\"'`]", "", spoken).strip()
             if requirement["strict"] and not self._voice_text_matches_requirement(spoken, requirement):
                 logger.warning(
@@ -10857,7 +10453,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         if not spoken:
             spoken = random.choice(VOICE_FALLBACK_TEMPLATES)
         if "<tts>" not in spoken:
-            spoken = _clip_spoken(spoken, runtime_persona_setting(self, "voice_action_max_chars", 30))
+            spoken = _single_line(spoken, runtime_persona_setting(self, "voice_action_max_chars", 30))
             spoken = re.sub(r"[“”\"'`]", "", spoken).strip()
         if requirement["strict"] and not self._voice_text_matches_requirement(spoken, requirement):
             repair_prompt = self._build_voice_repair_prompt(
@@ -10877,7 +10473,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             if repaired:
                 spoken = str(repaired).strip()
                 if "<tts>" not in spoken:
-                    spoken = _clip_spoken(spoken, runtime_persona_setting(self, "voice_action_max_chars", 30))
+                    spoken = _single_line(spoken, runtime_persona_setting(self, "voice_action_max_chars", 30))
                     spoken = re.sub(r"[“”\"'`]", "", spoken).strip()
         return spoken
 
@@ -11178,20 +10774,14 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
                 source = str(normalizer(source) or source).strip()
             except Exception:
                 pass
-        if re.search(r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>", source, flags=re.IGNORECASE | re.DOTALL):
-            outside = re.sub(r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>", "", source, flags=re.IGNORECASE | re.DOTALL)
-            outside = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", outside, flags=re.IGNORECASE).strip()
-            outside = re.sub(r"\[\[PCTTS:[^\]]*\]\]", "", outside).strip()
+        if re.search(r"<tts\b[^>]*>.*?</tts>", source, flags=re.IGNORECASE | re.DOTALL):
+            outside = re.sub(r"<tts\b[^>]*>.*?</tts>", "", source, flags=re.IGNORECASE | re.DOTALL)
+            outside = re.sub(r"</?t{2,}s\b[^>]*>", "", outside, flags=re.IGNORECASE).strip()
             if re.search(r"[\u4e00-\u9fff]", outside):
                 return _single_line(_strip_internal_message_blocks(
                     outside, tts_enabled=bool(runtime_persona_setting(self, "enable_tts_enhancement", False))
                 ), limit)
-            source = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", source, flags=re.IGNORECASE).strip()
-        # 2026-11-07: 模型经常只写开标签、不写闭标签（"<pc_tts>今天…"）。
-        # 上面两条分支都要求「成对标签」，落单的开标签因此原样漏过去 —— 既进了可见正文，
-        # 也进了 TTS 输入（edge 把 "_" 念成「下划线」，用户看到的就是 "PC下划线TTS…"）。
-        source = re.sub(r"\[\[PCTTS:[^\]]*\]\]", "", source)
-        source = re.sub(r"</?(?:pc[_-]?)?t{2,}s\b[^>]*>", "", source, flags=re.IGNORECASE).strip()
+            source = re.sub(r"</?t{2,}s\b[^>]*>", "", source, flags=re.IGNORECASE).strip()
         has_kana = bool(re.search(r"[\u3040-\u30ff]", source))
         has_cjk = bool(re.search(r"[\u4e00-\u9fff]", source))
         if (
@@ -11561,7 +11151,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             prompt_text=prompt_text,
             request_text=prompt_text,
             session_key="daily_outfit",
-            image_size="",
+            image_size="1024x1024",
             allow_daily_outfit_reference=False,
             prompt_sections=prompt_sections,
         )
@@ -12259,22 +11849,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         if instruction:
             return instruction
         return "consistent visual style, natural daily-life feeling"
-
-    def _photo_pure_scene_realistic(self) -> bool:
-        """纯场景（食物/物品/风景）是否强制走实拍质感。
-
-        2026-10-18：人设风格是「二次元」时，午饭饭菜这类「随手拍一张」被画成平涂插画，
-        用户反馈「质感明显不如真实照片」。纯场景没有人物，不需要维持二次元人设，
-        因此默认切到写实；人物画面（自拍、人物生活照）不受影响。
-        """
-
-        try:
-            value = runtime_persona_setting(self, "photo_pure_scene_realistic", True)
-        except Exception:
-            return True
-        if isinstance(value, str):
-            return value.strip().lower() not in {"0", "false", "no", "off", "否", "关"}
-        return bool(value)
 
     def _daily_outfit_visual_state_text(self, state: dict[str, Any]) -> str:
         fragments: list[str] = []
@@ -14769,9 +14343,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
                         "8. 不要默认生成全身镜/对镜自拍/手机挡脸自拍；只有话题、动机或当前日程明确出现“镜前/对镜/镜子/全身镜/mirror”时才允许。普通穿搭图用当前地点里的手持自拍、半身或四分之三身环境人像。\n"
                         "9. `use_persona_reference` 仅表示画面中是否出现 Bot 本人：自拍、人物生活照、人物穿搭图填 true；纯风景、食物、桌面物品、动物、手机屏幕或生日卡填 false。\n"
                         "10. 服装语义优先级为：本次明确服装需求优先；具体场景服装参考用于落实该需求；今日穿搭仅在没有新服装意图时作为连续性补充。不要同时写入彼此冲突的两套服装。\n"
-                        "11. 只有当前请求明确要求关系角色出现/合影，且选中了对应的角色参考图时，才可让该角色按参考图自然入镜；否则禁止凭文字补画另一人的脸、身体、背影、剪影、倒影或肖像。未明确要求时，关系卡只影响情境，并用非人物生活线索间接表达关系。\n"
-                        "12. `use_persona_reference` 为 false 时，`prompt` 里禁止出现 girl / her / she / woman / person / 少女 / 她 / 人物 等人物词，也禁止写「有人拍摄」「手持相机」「自拍杆」「视角里的人」这类会让人物入镜的镜头语言；食物、物品、风景一律用俯拍、特写、平铺桌面、桌面一角这类无人视角。\n"
-                        "13. 话题是饭菜、食物、饮品、外卖、甜品时，画面只画食物本身（餐桌、餐具、蒸汽、暖光都可以），不画人、不画手、不画背影；只有当用户明确说想看「你/我」出镜时，才允许出现人物。"
+                        "11. 只有当前请求明确要求关系角色出现/合影，且选中了对应的角色参考图时，才可让该角色按参考图自然入镜；否则禁止凭文字补画另一人的脸、身体、背影、剪影、倒影或肖像。未明确要求时，关系卡只影响情境，并用非人物生活线索间接表达关系。"
                     ),
                 ), label_style=PromptLabelStyle.FULLWIDTH_COLON),
             )
@@ -14790,6 +14362,8 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         persona = self._get_default_persona_prompt()
         state = self.data.get("daily_state", {})
         current_item = self._proactive_current_plan_item(self.data.get("daily_plan", {}))
+        style_name, style_instruction = self._get_photo_style_instruction()
+        style_prompt_en = self._photo_style_prompt_en(style_name, style_instruction)
         topic_hint = _single_line(user.get("planned_proactive_topic"), 60)
         motive_hint = _single_line(user.get("planned_proactive_motive"), 120)
         schedule_context = self._format_plan_item_for_prompt(current_item)
@@ -14821,19 +14395,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
             )
             and not explicit_person_scene
         )
-
-        style_name, style_instruction = self._get_photo_style_instruction()
-        style_prompt_en = self._photo_style_prompt_en(style_name, style_instruction)
-        if explicit_pure_scene and style_name == "二次元" and self._photo_pure_scene_realistic():
-            # 2026-10-18：食物/风景/桌面物品这类「随手拍」用二次元插画出来是一层平涂，
-            # 用户要的是手机实拍质感；二次元风格只保留给有人物的画面（自拍、人物生活照）。
-            style_name = "真实"
-            style_instruction = "真实手机随手拍质感,自然光,食物与物品细节可信,不要插画或绘画感"
-            style_prompt_en = (
-                "realistic smartphone photo, natural window light, true-to-life food and "
-                "object texture, shallow depth of field, fine photographic detail, "
-                "not an illustration or a drawing"
-            )
 
         def scene_subject_flags(text: Any) -> tuple[bool, bool]:
             """Classify explicit person and pure-scene cues in scene text."""
@@ -17002,6 +16563,31 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
                 ),
             )
         plan = build_photo_reference_plan(plan_intent, candidates)
+        # A matching outfit reference must win over the persona/base sheet.
+        # The base sheet often has a higher configured priority and also claims
+        # the outfit role, which made "校服自拍" come back in the base outfit.
+        if matching_outfit_candidates and plan.bindings:
+            preferred_ids = {
+                str(candidate.get("id") or "").strip()
+                for candidate, _uses_available in matching_outfit_candidates
+                if str(candidate.get("id") or "").strip()
+            }
+            if preferred_ids and plan.primary_reference_id not in preferred_ids:
+                ordered = sorted(
+                    plan.bindings,
+                    key=lambda binding: (
+                        binding.reference_id not in preferred_ids,
+                        -binding.priority,
+                        -len(binding.roles),
+                        binding.reference_id,
+                    ),
+                )
+                plan = PhotoReferencePlan(
+                    tuple(ordered),
+                    ordered[0].reference_id,
+                    "outfit_reference_preferred",
+                    plan.fallback_reason,
+                )
         if (
             not plan.bindings
             and self._photo_persona_fallback_allowed(
@@ -17632,7 +17218,7 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
     def _clean_forward_segment_texts(self, segments: list[str]) -> list[str]:
         cleaned: list[str] = []
         for segment in segments:
-            text = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", str(segment or ""), flags=re.IGNORECASE).strip()
+            text = re.sub(r"</?t{2,}s\b[^>]*>", "", str(segment or ""), flags=re.IGNORECASE).strip()
             text = self._strip_leading_sentence_boundary_artifacts(text)
             if text:
                 cleaned.append(text)
@@ -19498,7 +19084,6 @@ class ProactiveMessageMixin(FinalResponsePersistenceMixin):
         cleaned = self._strip_unsupported_proactive_agreement(cleaned)
         cleaned = self._trim_abrupt_closing_topic_shift(cleaned)
         cleaned = _normalize_outbound_punctuation_flow(cleaned)
-        cleaned = self._apply_outbound_wechat_style(cleaned)
         cleaned = cleaned.replace("！?", "！？").replace("？!", "？！")
         cleaned = re.sub(
             r"([A-Za-z0-9_\-]{1,40})[。！？!?]\s+(呢|呀|啊|嘛|吧|哦|喔|诶)(?=[，,。！？!?~～\s]|$)",

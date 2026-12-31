@@ -1,3 +1,5 @@
+import time
+from pathlib import Path
 import json
 import aiohttp
 from astrbot import logger
@@ -97,9 +99,37 @@ class NetEaseMusicAPI:
     async def fetch_extra(self, song_id: str | int) -> dict[str, str]:
         """
         获取额外信息
+
+        2026-11-11：hhlqilongzhu 的证书已过期，优先用官方 outer 直链；
+        直链对 VIP/版权曲会落到 /404 返回 HTML，这里用 Content-Type 探测挡掉。
         """
+        sid = str(song_id)
+        if sid.isdigit():
+            outer = f"https://music.163.com/song/media/outer/url?id={sid}.mp3"
+            try:
+                async with self.session.get(
+                    outer,
+                    headers={**self.headers, "User-Agent": self.header["User-Agent"]},
+                    allow_redirects=True,
+                ) as resp:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if resp.status == 200 and "html" not in ctype:
+                        return {
+                            "title": "",
+                            "author": "",
+                            "cover_url": "",
+                            "audio_url": outer,
+                        }
+                    logger.warning(f"网易 outer 直链不可用 id={sid} status={resp.status} ctype={ctype}")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"网易 outer 直链探测失败 id={sid}: {e}")
+
         url = f"https://www.hhlqilongzhu.cn/api/dg_wyymusic.php?id={song_id}&br=7&type=json"
-        result = await self._request(url)
+        try:
+            result = await self._request(url)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"hhlqilongzhu 取链失败 id={song_id}: {e}")
+            return {"title": None, "author": None, "cover_url": None, "audio_url": None}
         return {
             "title": result.get("title"),
             "author": result.get("singer"),
@@ -211,12 +241,113 @@ class QQMusicAPI:
         self._client = None
         self.api_key = api_key
 
+    # ---- 2026-11-16：用本人 QQ 音乐 VIP 凭据取链（扫码登录脚本 scripts/qqmusic_login.py） ----
+    def _credential_path(self):
+        """定位凭据文件；找不到就返回 None（此时退化为匿名取链）。"""
+        import os
+        env = os.environ.get("QQMUSIC_CREDENTIAL_FILE", "").strip()
+        if env:
+            p = Path(env)
+            return p if p.is_file() else None
+        here = Path(__file__).resolve().parent
+        for base in [here, *here.parents][:6]:
+            cand = base / "secrets" / "qqmusic_credential.json"
+            if cand.is_file():
+                return cand
+        cand = here / "qqmusic_credential.json"
+        return cand if cand.is_file() else None
+
+    def _load_credential(self):
+        path = self._credential_path()
+        if not path:
+            return None
+        try:
+            from qqmusic_api import Credential
+            data = json.loads(path.read_text(encoding="utf-8"))
+            cred = Credential(**data)
+            if not getattr(cred, "musicid", 0) or not getattr(cred, "musickey", ""):
+                logger.warning(f"QQ凭据不完整，忽略: {path}")
+                return None
+            logger.info(f"QQ凭据已加载: musicid={cred.musicid} file={path}")
+            return cred
+        except Exception as e:
+            logger.warning(f"QQ凭据加载失败({path}): {e}")
+            return None
+
+    def _save_credential(self, cred) -> None:
+        path = self._credential_path()
+        if not path:
+            return
+        try:
+            path.write_text(json.dumps(cred.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8")
+            logger.info(f"QQ凭据已刷新并保存: {path}")
+        except Exception as e:
+            logger.warning(f"QQ凭据保存失败: {e}")
+
+    @staticmethod
+    def _cred_expired_soon(cred, within: int = 600) -> bool:
+        ts = int(getattr(cred, "expired_at", 0) or 0)
+        if ts <= 0:
+            return False
+        now_ms = time.time() * 1000
+        # expired_at 可能是秒也可能是毫秒
+        target = ts if ts > 10 ** 12 else ts * 1000
+        return (target - now_ms) < within * 1000
+
+    async def _maybe_refresh_credential(self, client, cred):
+        """凭据快过期就刷新一次；失败保持原样。"""
+        if cred is None or not self._cred_expired_soon(cred):
+            return cred
+        try:
+            new_cred = await client.login.refresh_credential(cred)
+            if new_cred:
+                self._save_credential(new_cred)
+                logger.info("QQ凭据已刷新")
+                return new_cred
+        except Exception as e:
+            logger.warning(f"QQ凭据刷新失败（继续用旧凭据）: {e}")
+        return cred
+
     async def _get_client(self):
-        """获取或创建客户端"""
+        """获取或创建客户端（带 vip 凭据时自动登录态取链）"""
         if self._client is None:
-            self._client = QMClient()
+            cred = self._load_credential()
+            self._client = QMClient(cred) if cred else QMClient()
             await self._client.__aenter__()
+            self._credential = cred
+            cred2 = await self._maybe_refresh_credential(self._client, cred)
+            if cred2 is not cred and cred2 is not None:
+                self._credential = cred2
         return self._client
+
+    async def _song_urls_with_cred(self, songmid: str, file_type):
+        """取链：凭据失效时刷新一次再重试。"""
+        from qqmusic_api.modules.song import SongFileInfo
+        client = await self._get_client()
+        try:
+            return await client.song.get_song_urls(
+                [SongFileInfo(mid=str(songmid))], file_type=file_type
+            )
+        except Exception as e:
+            logger.warning(f"官方API取链异常({type(e).__name__}: {e})，刷新凭据后重试")
+            cred = getattr(self, "_credential", None)
+            if cred is None:
+                raise
+            try:
+                new_cred = await client.login.refresh_credential(cred)
+                if not new_cred:
+                    raise
+                self._save_credential(new_cred)
+                self._credential = new_cred
+                await client.close()
+                self._client = QMClient(new_cred)
+                await self._client.__aenter__()
+                return await self._client.song.get_song_urls(
+                    [SongFileInfo(mid=str(songmid))], file_type=file_type
+                )
+            except Exception as e2:
+                logger.warning(f"刷新凭据后仍失败: {e2}")
+                raise e
 
     async def fetch_data(self, keyword: str, limit: int = 5) -> list[dict]:
         """搜索歌曲
@@ -282,7 +413,16 @@ class QQMusicAPI:
         # 方式1：使用官方API
         try:
             client = await self._get_client()
-            result = await client.song.get_song_urls([songmid])
+            from qqmusic_api.modules.song import SongFileType
+            # 2026-11-11：qqmusic_api 0.8.2 只接受 SongFileInfo 列表，传字符串会 AttributeError
+            # 2026-11-16：走 _song_urls_with_cred，凭据失效时自动刷新一次
+            file_type = SongFileType.MP3_128
+            q = (quality or "").lower()
+            if q in ("320", "320k", "hq"):
+                file_type = SongFileType.MP3_320
+            elif q in ("flac", "lossless"):
+                file_type = SongFileType.FLAC
+            result = await self._song_urls_with_cred(songmid, file_type)
             if result.data and len(result.data) > 0:
                 item = result.data[0]
                 if item.purl and item.result == 0:

@@ -67,18 +67,26 @@ class ConfigView:
         "maintenance.memory_decay_after_days": ("maintenance_decay.memory_decay_after_days",),
         "maintenance.memory_decay_idle_days": ("maintenance_decay.memory_decay_idle_days",),
         "maintenance.memory_decay_max_importance_percent": ("maintenance_decay.memory_decay_max_importance_percent",),
-        "maintenance.memory_decay_max_access_count": ("maintenance_decay.memory_decay_max_access_count",),
         "maintenance.memory_decay_score_threshold_percent": ("maintenance_decay.memory_decay_score_threshold_percent",),
         "maintenance.memory_decay_max_candidates": ("maintenance_decay.memory_decay_max_candidates",),
         "maintenance.memory_decay_max_groups": ("maintenance_decay.memory_decay_max_groups",),
+        "maintenance.memory_decay_scan_limit": ("maintenance_decay.memory_decay_scan_limit",),
+        "maintenance.memory_decay_include_bot_self": ("maintenance_decay.memory_decay_include_bot_self",),
+        "maintenance.memory_decay_include_tool_memories": ("maintenance_decay.memory_decay_include_tool_memories",),
         "maintenance.memory_decay_min_items_per_summary": ("maintenance_decay.memory_decay_min_items_per_summary",),
         "maintenance.memory_decay_max_items_per_summary": ("maintenance_decay.memory_decay_max_items_per_summary",),
         "maintenance.memory_decay_summary_input_chars": ("maintenance_decay.memory_decay_summary_input_chars",),
         "maintenance.memory_decay_summary_chars": ("maintenance_decay.memory_decay_summary_chars",),
+        # 2.6.0 新增的渐进淡出四个键：service 仍按老前缀读，靠别名接到新 schema 域，
+        # 否则面板上的控件是假的（L2 同类问题）。
+        "maintenance.memory_decay_gradual_enabled": ("maintenance_decay.memory_decay_gradual_enabled",),
+        "maintenance.memory_decay_fade_floor_percent": ("maintenance_decay.memory_decay_fade_floor_percent",),
+        "maintenance.memory_decay_fade_ratio_percent": ("maintenance_decay.memory_decay_fade_ratio_percent",),
+        "maintenance.memory_decay_fade_interval_days": ("maintenance_decay.memory_decay_fade_interval_days",),
     }
 
     def __init__(self, raw: Any):
-        self.raw = raw or {}
+        self.raw = raw if isinstance(raw, dict) else raw or {}
 
     def get(self, dotted: str, default: Any = None) -> Any:
         marker = object()

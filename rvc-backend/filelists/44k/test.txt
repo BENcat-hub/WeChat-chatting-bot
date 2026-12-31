@@ -1,0 +1,2 @@
+dataset/44k/孙燕姿2/seg-003foSBm0fGPtx-015.wav
+dataset/44k/孙燕姿2/seg-003m2ixm3WlfrE-006.wav

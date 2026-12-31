@@ -1,4 +1,4 @@
-# 只重启 AstrBot（不动微信/WeFlow/bridge），并让进程脱离当前 shell 进程树。
+﻿# 只重启 AstrBot（不动微信/WeFlow/bridge），并让进程脱离当前 shell 进程树。
 # 用途：改完插件代码后热加载。WMI 建进程，父进程是 WmiPrvSE，DSH 工具 job 结束也不会被连带杀掉。
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot          # ...\wechat-ai-stack

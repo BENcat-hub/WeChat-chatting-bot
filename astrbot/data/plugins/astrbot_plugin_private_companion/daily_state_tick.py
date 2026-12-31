@@ -9,7 +9,6 @@ from typing import Any
 from .constants import _REASON_TEXT
 from .helpers import (
     _normalize_outbound_punctuation_flow,
-    _apply_wechat_chat_style,
     _normalize_photo_subject_owner,
     _now_ts,
     _path_text,
@@ -915,7 +914,6 @@ class DailyStateTickMixin:
                 rewritten_text = str(review_decision.get("text") or "").strip()
                 if rewritten_text:
                     rewritten_text = _normalize_outbound_punctuation_flow(rewritten_text).strip()
-                    rewritten_text = _apply_wechat_chat_style(rewritten_text)
                     original_text_before_rewrite = str(text or review_candidate_text or "").strip()
                     logger.info(
                         "主动消息发送前已润色: user=%s before=%s after=%s",

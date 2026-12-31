@@ -224,7 +224,9 @@ if ($SkipAstrBot) {
 # ---------------------------------------------------------------- 3.5 即梦生图本地服务
 Write-Host "`n[+] 即梦生图本地服务（火山签名 → OpenAI 兼容，端口 8790）" -ForegroundColor Cyan
 $jimengScript = Join-Path $PSScriptRoot 'jimeng_image_server.py'
-$jimengPy = Join-Path $root 'astrbot\.venv\Scripts\python.exe'
+# 2026-11-26：即梦服务用 pythonw（GUI 子系统）启动，否则 python.exe 必带黑色控制台窗口
+$jimengPy = Join-Path $root 'astrbot\.venv\Scripts\pythonw.exe'
+if (-not (Test-Path $jimengPy)) { $jimengPy = Join-Path $root 'astrbot\.venv\Scripts\python.exe' }
 if (Test-Port 8790) {
     Write-Host '  已在监听 8790'
 } elseif ((Test-Path $jimengScript) -and (Test-Path $jimengPy) -and (

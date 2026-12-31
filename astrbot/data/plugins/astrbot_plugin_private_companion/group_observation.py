@@ -107,7 +107,6 @@ from .helpers import (
     _date_key,
     _group_link_message_context,
     _normalize_outbound_punctuation_flow,
-    _apply_wechat_chat_style,
     _now_ts,
     _safe_float,
     _safe_int,
@@ -569,23 +568,10 @@ class GroupObservationMixin:
         raw_getter = getattr(self, "_event_raw_payload", None)
         raw = raw_getter(event) if callable(raw_getter) else getattr(message_obj, "raw_message", None)
         raw = raw if isinstance(raw, dict) else {}
-        # QQ 官方通道：raw_message 是 botpy 对象（不是 dict），角色只在原始载荷里：
-        # raw_data.author.member_role（member / admin / owner）
-        official_author = None
-        raw_data = getattr(getattr(message_obj, "raw_message", None), "raw_data", None)
-        if isinstance(raw_data, dict) and isinstance(raw_data.get("author"), dict):
-            official_author = raw_data["author"]
-        sources = [
-            raw.get("sender"),
-            getattr(message_obj, "sender", None),
-            official_author,
-            raw,
-        ]
+        sources = [raw.get("sender"), getattr(message_obj, "sender", None), raw]
         for source in sources:
             role = self._normalize_group_member_role(
-                self._group_role_source_value(
-                    source, "role", "user_role", "group_role", "permission", "member_role"
-                )
+                self._group_role_source_value(source, "role", "user_role", "group_role", "permission")
             )
             if role != "unknown":
                 return role
@@ -4089,21 +4075,14 @@ class GroupObservationMixin:
         def adjusted_probability(value: float) -> float:
             return probability_getter(value) if callable(probability_getter) else value
 
-        # 2026-10-19（用户要求「插话概率调成 60%」）：原先这里每个插话口写死了 0.8%-5.5%，
-        # 折算下来一天几乎不可能开口。改成从配置读一个基础概率（group_interject_probability_percent，
-        # 默认 60），四种插话口共用；命中之后仍由模型判断是否真有价值开口。
-        configured = getattr(self, "group_interject_probability", None)
-        if configured is None:
-            configured = _persona_value(self, "group_interject_probability", 0.6)
-        base_probability = _safe_float(configured, 0.6, 0.0, 1.0)
         if re.search(r"(有没有人|谁懂|救命|怎么回事|咋办)", text):
-            return random.random() < adjusted_probability(base_probability), "有开放式接话口"
+            return random.random() < adjusted_probability(0.055), "有开放式接话口"
         if re.search(r"(笑死|绷不住|太离谱)", text):
-            return random.random() < adjusted_probability(base_probability), "玩笑反应口"
+            return random.random() < adjusted_probability(0.018 if mood == "玩笑" else 0.008), "玩笑反应口"
         if mood == "玩笑":
-            return random.random() < adjusted_probability(base_probability), "玩笑气氛"
+            return random.random() < adjusted_probability(0.015), "玩笑气氛"
         if mood == "求助":
-            return random.random() < adjusted_probability(base_probability), "求助气氛"
+            return random.random() < adjusted_probability(0.035), "求助气氛"
         return False, "没有自然插话口"
 
     def _group_repeat_signature(self, text: str) -> str:
@@ -4811,7 +4790,6 @@ class GroupObservationMixin:
                 )
             return
         reply = _normalize_outbound_punctuation_flow(reply)
-        reply = _apply_wechat_chat_style(reply)
         if self._response_review_flags(reply, {}):
             return
         quote_message_id = self._resolve_quote_message_id(
@@ -5370,26 +5348,12 @@ class GroupObservationMixin:
         lines: list[str] = []
         term = selected_term
         query = f"群聊环境下的网络用语“{term}”是什么意思？"
-        meme_evidence = ""
-        meme_lookup = getattr(self, "_meme_lookup_evidence", None)
-        if callable(meme_lookup):
-            try:
-                meme_evidence = await meme_lookup([term], limit=result_limit, umo=search_umo, purpose="group_slang")
-            except Exception as exc:
-                meme_evidence = ""
-                logger.debug("群黑话梗速查失败: group=%s term=%s err=%s", group_id, term, _single_line(exc, 120))
-        results: list[dict[str, Any]] = []
-        if meme_evidence:
-            # 梗速查（B站→梗wiki→梗百科）命中时优先用它的释义，不再退回普通搜索。
-            self._last_web_search_error = ""
-            lines.append(meme_evidence)
-        else:
-            try:
-                results = await searcher(query, umo=search_umo, topic="general")
-            except Exception as exc:
-                results = []
-                self._last_web_search_error = _single_line(exc, 240)
-                logger.debug("群黑话联网参考搜索失败: group=%s term=%s err=%s", group_id, term, _single_line(exc, 120))
+        try:
+            results = await searcher(query, umo=search_umo, topic="general")
+        except Exception as exc:
+            results = []
+            self._last_web_search_error = _single_line(exc, 240)
+            logger.debug("群黑话联网参考搜索失败: group=%s term=%s err=%s", group_id, term, _single_line(exc, 120))
         error_text = _single_line(getattr(self, "_last_web_search_error", ""), 240)
         if error_text and not results:
             async with self._data_lock:

@@ -122,7 +122,6 @@ from .proactive_routes import PROACTIVE_ROUTE_REGISTRY
 from .persona_config import runtime_persona_setting
 from .logging_util import get_module_logger
 
-MATERIALIZE_BACKOFF_S = float(os.environ.get("IMPULSE_MATERIALIZE_BACKOFF_S", "1200"))  # 同一念头两次物化的最小间隔（秒）
 logger = get_module_logger(__name__)
 
 
@@ -293,8 +292,6 @@ _PLATFORM_DISPLAY_NAMES = {
 
 
 
-DEAD_IMPULSE_TTL_H = float(os.environ.get("IMPULSE_DEAD_TTL_H", "2"))
-
 class ProactiveEngineMixin:
     """主动行为候选、决策、计划事件与动作选择"""
 
@@ -335,12 +332,7 @@ class ProactiveEngineMixin:
     def _candidate_user_id(self, item: dict[str, Any]) -> str:
         if not isinstance(item, dict):
             return ""
-        owner = _single_line(item.get("user_id") or item.get("target_user_id"), 40)
-        if owner:
-            return owner
-        # 记录 uuid 不是用户 id；只有纯数字形态才可能是历史遗留的用户键。
-        legacy_id = _single_line(item.get("id"), 40)
-        return legacy_id if legacy_id.isdigit() else ""
+        return _single_line(item.get("user_id") or item.get("target_user_id") or item.get("id"), 40)
 
     @staticmethod
     def _pending_candidate_status(status: str) -> bool:
@@ -617,32 +609,8 @@ class ProactiveEngineMixin:
                 continue
             if created > 0 and check_now - created > 48 * 3600:
                 continue
-            # 2026-11-07：被冻结/已发/已取消的念头只留 2 小时（IMPULSE_DEAD_TTL_H 可调）。
-            # 它们只用于「别复读同一件事」的去重窗口，不该长期占着池子把新想法挤掉。
-            if (
-                str(item.get("state") or "").lower() in {"blocked", "cancelled", "dropped", "sent"}
-                and created > 0
-                and check_now - created > DEAD_IMPULSE_TTL_H * 3600
-            ):
-                continue
             kept.append(item)
-        # 2026-11-07 修复：blocked 念头单独限量（最多 8 条、仍用于去重），
-        # 活跃念头单独给 16 个名额，避免尸体把新想法挤出池子。
-        alive = [
-            i
-            for i in kept
-            if str(i.get("state") or "queued").lower()
-            not in {"sent", "blocked", "cancelled", "dropped"}
-        ]
-        dead = [
-            i
-            for i in kept
-            if str(i.get("state") or "queued").lower()
-            in {"sent", "blocked", "cancelled", "dropped"}
-        ]
-        merged = dead[-8:] + alive[-16:]
-        merged.sort(key=lambda i: _safe_float(i.get("created_ts"), 0))
-        user["proactive_impulses"] = merged
+        user["proactive_impulses"] = kept[-16:]
         return user["proactive_impulses"]
 
     def _user_activity_question_targets_someone_else(self, text: str) -> bool:
@@ -2799,7 +2767,7 @@ class ProactiveEngineMixin:
         calendar_hint_getter = getattr(self, "_format_proactive_calendar_constraint_hint_section", None)
         if callable(calendar_hint_getter):
             try:
-                calendar_constraint_section = calendar_hint_getter(str(user.get("user_id") or ""))
+                calendar_constraint_section = calendar_hint_getter()
             except Exception:
                 calendar_constraint_section = None
         location_section_getter = getattr(
@@ -3501,14 +3469,6 @@ class ProactiveEngineMixin:
             user["planned_proactive_delivery_state"] = "deferred"
             return False
         self._clear_pending_proactive_plan(user)
-        # 2026-11-07 修复：block_current 时把当前念头真正判死，别让它下一拍又被选中
-        # （旧行为只清 planned 计划，同一个念头会被连续物化 3 次撞上熔断，
-        #  表现为日志里成片的「主动念头重复物化熔断」、那条想法再也不会发出）。
-        if block_current and isinstance(impulse, dict):
-            impulse["state"] = "blocked"
-            impulse["last_status"] = "blocked"
-            impulse["last_note"] = _single_line(note, 160) or "本轮判定不适合发送"
-            impulse["updated_ts"] = check_now
         if not self._materialize_best_proactive_impulse(user, now=check_now):
             return False
         return bool(_single_line(user.get("planned_proactive_impulse_id"), 20) != current_id)
@@ -3659,14 +3619,6 @@ class ProactiveEngineMixin:
         ]
         if not active:
             return False
-        # 退避：刚物化过的念头先让一让，别在同一拍里反复重物化（否则 3 次就撞熔断）
-        active = [
-            item
-            for item in active
-            if _safe_float(item.get("materialize_backoff_until"), 0) <= check_now
-        ]
-        if not active:
-            return False
         ready = [item for item in active if self._impulse_ready_now(item, now=check_now)]
         selected: dict[str, Any] | None = None
         review_at = 0.0
@@ -3710,24 +3662,12 @@ class ProactiveEngineMixin:
                 ),
             )
             review_at = _safe_float(selected.get("window_start_at"), check_now)
-        # 2026-11-02 修复：窗口还没到的念头，只允许预物化一次。
-        # 旧行为是「没有 ready 的念头时，每轮 tick 都把最早的未来念头物化一遍」，
-        # 于是同一个念头每 ~3 分钟被物化一次，3 次撞上 15 分钟窗口的熔断，
-        # 状态被打成 blocked —— 那条排到早间的消息就永远发不出去了（20:19–21:05 连炸 7 次）。
-        _window_start = _safe_float(selected.get("window_start_at"), 0)
-        if _window_start > check_now + 1 and _safe_int(selected.get("materialized_count"), 0, 0) >= 1:
-            user["next_proactive_at"] = _window_start
-            selected["last_status"] = "deferred"
-            selected["last_note"] = "窗口未到，等待窗口（不重复物化）"
-            selected["updated_ts"] = check_now
-            return False
         last_materialized_at = _safe_float(selected.get("last_materialized_at"), 0)
         materialized_count = _safe_int(selected.get("materialized_count"), 0, 0)
         if materialized_count >= 3 and check_now - last_materialized_at <= 15 * 60:
             selected["state"] = "blocked"
             selected["last_status"] = "blocked"
             selected["last_note"] = "同一来源短时间重复物化已熔断"
-            selected["materialize_backoff_until"] = check_now + max(1800.0, MATERIALIZE_BACKOFF_S)
             selected["updated_ts"] = check_now
             logger.warning(
                 "主动念头重复物化熔断: user=%s origin=%s count=%s",
@@ -3837,7 +3777,6 @@ class ProactiveEngineMixin:
         materialized_count = _safe_int(selected.get("materialized_count"), 0, 0)
         selected["materialized_count"] = materialized_count + 1 if check_now - materialized_at <= 15 * 60 else 1
         selected["last_materialized_at"] = check_now
-        selected["materialize_backoff_until"] = check_now + max(60.0, MATERIALIZE_BACKOFF_S)
         return True
 
     def _record_proactive_candidate(
@@ -5297,14 +5236,8 @@ class ProactiveEngineMixin:
             )
         if not is_troubleshooting and not self._is_reason_allowed_now(planned_reason, user):
             if self._is_sticky_greeting_reason(planned_reason):
-                if self._reschedule_greeting_within_window(user, planned_reason, now=now):
-                    return False, "问候仍在窗口内,稍后再试"
-                # 窗口尾部剩余时间已不足以放入新的发送时刻：继续返回“稍后再试”
-                # 会让 next_proactive_at 停在过期时刻，之后每个 tick 都重复同一
-                # 个跳过，该用户从此再也收不到主动消息。这里作废本轮问候并重新
-                # 排程，让调度回到可发送窗口。
-                self._abandon_expired_greeting_plan(user, planned_reason, now=now)
-                return False, "问候窗口已过,已重新排程"
+                self._reschedule_greeting_within_window(user, planned_reason, now=now)
+                return False, "问候仍在窗口内,稍后再试"
             replaced = self._defer_or_replace_planned_impulse(
                 user,
                 now=now,
@@ -8769,10 +8702,6 @@ class ProactiveEngineMixin:
                     break
         if not weighted:
             return None
-        # 2026-11-04 修：原实现引用了本函数内未定义的 current_uid / exclusive_reasons，
-        # 只要 daily_story_plan 里有候选事件就抛 NameError，导致整个 private_companion 加载失败
-        # （main.py:8614 _initialize_before_publication → proactive.py:2267 → 这里）。
-        # 恢复 10-29 快照的语义：不做抢占标记。
         return self._weighted_choice(weighted)
 
     def _today_proactive_daypart_counts(self, user: dict[str, Any]) -> dict[str, int]:
@@ -9206,50 +9135,6 @@ class ProactiveEngineMixin:
             user["next_proactive_at"] = random.uniform(earliest.timestamp(), latest.timestamp())
             return True
         return False
-
-    def _abandon_expired_greeting_plan(
-        self,
-        user: dict[str, Any],
-        reason: str,
-        *,
-        now: float | None = None,
-    ) -> None:
-        """作废已经塞不进新发送时刻的问候计划，并把调度往前推。
-
-        `_reschedule_greeting_within_window` 在窗口只剩几分钟时会返回 False，
-        此时若仍保留旧的 `next_proactive_at`，tick 会一直判定“到点但被跳过”，
-        既发不出消息也不重新排程。
-        """
-        current_ts = now or _now_ts()
-        previous_at = _safe_float(user.get("next_proactive_at"), 0)
-        try:
-            self._clear_pending_proactive_plan(user)
-        except Exception as exc:
-            logger.warning(
-                "清理过期问候计划失败: user=%s reason=%s err=%s",
-                _single_line(user.get("user_id") or user.get("umo"), 80),
-                _single_line(reason, 40),
-                _single_line(exc, 120),
-            )
-            return
-        try:
-            self._schedule_next_proactive(user, now=current_ts)
-        except Exception as exc:
-            logger.warning(
-                "过期问候重新排程失败,回退固定间隔: user=%s reason=%s err=%s",
-                _single_line(user.get("user_id") or user.get("umo"), 80),
-                _single_line(reason, 40),
-                _single_line(exc, 120),
-            )
-            user["next_proactive_at"] = current_ts + 45 * 60
-        next_at = _safe_float(user.get("next_proactive_at"), 0)
-        logger.info(
-            "问候窗口已过,作废并重新排程: user=%s reason=%s prev_at=%s next_at=%s",
-            _single_line(user.get("user_id") or user.get("umo"), 80),
-            _single_line(reason, 40),
-            self._environment_fromtimestamp(previous_at).strftime("%m-%d %H:%M:%S") if previous_at > 0 else "-",
-            self._environment_fromtimestamp(next_at).strftime("%m-%d %H:%M:%S") if next_at > 0 else "unscheduled",
-        )
 
     def _is_now_in_reason_window(
         self,
@@ -10516,12 +10401,7 @@ class ProactiveEngineMixin:
         action: str,
         motive: str,
     ) -> bool:
-        # 2026-11-06 关闭：用户明确要求聊天里不要加称呼（要叫也只叫「宝宝」），
-        # 「点名 + ……」这种开场既不像人说话，也会把对方的微信显示名当成消息正文
-        # 发出去（实测 09:41 给 1905794693 发了整条「不曾为世界整除……」）。
-        # 保留函数签名给旧调用点，行为一律为「不采用」。
-        return False
-        if self._private_user_role(user) == "friend":  # pragma: no cover - 下面是旧策略，仅留档
+        if self._private_user_role(user) == "friend":
             return False
         if action != "message":
             return False
@@ -10710,18 +10590,7 @@ class ProactiveEngineMixin:
             "meal_care": [(7 * 60 + 50, 20 * 60 + 35)],
             "meal_care_followup": [(8 * 60 + 5, 22 * 60)],
         }.get(reason, [(9 * 60, 22 * 60)])
-        if reason in {
-            "special_day_greeting",
-            "birthday_celebration",
-            "insomnia_night",
-            # 每日问候是固定的日程仪式槽位：计划生成（_pick_daily_greeting_event /
-            # _reschedule_greeting_within_window）用的都是未平移的原始槽位，
-            # 若这里再按作息画像平移，计划就会落在「允许窗口」之外，
-            # 于是每次 tick 都判不允许、又不断在原始槽位内重排，形成永不发信的死循环。
-            "morning_greeting",
-            "noon_greeting",
-            "evening_greeting",
-        }:
+        if reason in {"special_day_greeting", "birthday_celebration", "insomnia_night"}:
             return windows
         return self._apply_chronotype_shift_to_windows(windows, user)
 
@@ -11048,15 +10917,6 @@ class ProactiveEngineMixin:
         image_path = self._extract_action_image_path(raw_action_context)
         photo_caption = self._extract_action_photo_caption(raw_action_context)
         photo_subject_owner = self._extract_action_photo_subject_owner(raw_action_context)
-        if self._recent_framework_media_delivery(str(user.get("umo") or "")):
-            logger.info(
-                "主动渲染跳过本轮媒体：模型已直接发送图片: user=%s reason=%s",
-                _single_line(user.get("user_id"), 40),
-                reason,
-            )
-            image_path = ""
-            extra_components = []
-            raw_action_context = "message：本轮图片已由模型直接发送；不要重复发送图片，也不要复述已发出的配文"
         if image_path:
             user["_proactive_photo_subject_owner"] = photo_subject_owner or "unknown"
         if image_path and photo_caption:
@@ -11107,20 +10967,6 @@ class ProactiveEngineMixin:
         if captured_extra_components and not deferred_photo_path:
             extra_components = list(captured_extra_components)
         if "photo_text" in planned_action and self._contains_inline_image_tag(text):
-            image_path = ""
-            extra_components = []
-        if (image_path or extra_components) and self._recent_framework_media_delivery(
-            str(user.get("umo") or "")
-        ):
-            # 本轮主链已经把图发出去了（pc_send_current_media / pc_generate_photo 直接发送），
-            # 统一发送链再发一次就会出现「同一张图 + 两条几乎相同的配文」。
-            logger.info(
-                "主动发送跳过重复媒体：本轮媒体已由主链直接发出: user=%s reason=%s path=%s",
-                _single_line(user.get("user_id"), 40),
-                reason,
-                _single_line(image_path, 120),
-            )
-            self._pop_framework_deferred_photo_payload(str(user.get("umo") or ""))
             image_path = ""
             extra_components = []
         if not image_path and not extra_components:

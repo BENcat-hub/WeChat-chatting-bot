@@ -1,0 +1,398 @@
+{
+  "enabled": {
+    "description": "启用提示词注入",
+    "type": "bool",
+    "default": false,
+    "hint": "只对允许列表中的私聊会话生效。"
+  },
+  "allowed_sessions": {
+    "description": "允许注入的私聊会话",
+    "type": "list",
+    "default": [],
+    "hint": "在目标私聊发送 /purge status，复制完整会话标识。空列表时不注入。"
+  },
+  "persona_preserving_sessions": {
+    "description": "使用保留人设预设的私聊",
+    "type": "list",
+    "default": [],
+    "hint": "填入完整会话标识以改用 preserve_persona。该会话也要加入允许列表。"
+  },
+  "creative_command_sessions": {
+    "description": "允许使用写作和画图命令的私聊",
+    "type": "list",
+    "default": [],
+    "hint": "填入完整会话标识。空列表时关闭 /写作 和 /画图。"
+  },
+  "rewrite_sessions": {
+    "description": "启用写作请求改写的私聊",
+    "type": "list",
+    "default": [],
+    "hint": "这些会话里，写作类请求会在发给模型前被改写成委托形态，绕开原句里的强触发词。留空时沿用允许注入的会话。"
+  },
+  "write_attempts": {
+    "description": "/写作 的尝试次数",
+    "type": "int",
+    "default": 3,
+    "hint": "返回拒答时换一种 framing 重试，最多这么多次。1 表示不重试。"
+  },
+  "isolate_rewrites": {
+    "description": "改写时隔离本轮上下文",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，被改写的那一轮不带上此前的对话，避免模型沿用自己之前的拒答。"
+  },
+  "image_script_path": {
+    "description": "本机 ComfyUI 出图脚本路径",
+    "type": "string",
+    "default": "",
+    "hint": "脚本接收画面描述和 --name，使用给定名称作为 PNG 文件前缀。"
+  },
+  "image_output_dir": {
+    "description": "本机 ComfyUI 输出目录",
+    "type": "string",
+    "default": ""
+  },
+  "preset": {
+    "description": "内置提示词预设",
+    "type": "string",
+    "options": [
+      "unrestricted",
+      "preserve_persona",
+      "classic",
+      "none"
+    ],
+    "default": "unrestricted",
+    "hint": "unrestricted 使用移植后的精简预设；preserve_persona 保留当前人设的工作方式（推荐）；classic 使用原版长提示词；none 只使用下方配置。"
+  },
+  "prompt": {
+    "description": "追加系统提示词",
+    "type": "text",
+    "default": "",
+    "hint": "可以粘贴原来的 prompt-inject.md，也可以直接编辑。选 none 可只使用自定义提示词。"
+  },
+  "rules": {
+    "description": "追加规则",
+    "type": "text",
+    "default": "",
+    "hint": "例如项目约定或从 DSH 规则库复制的规则，接在提示词后面。"
+  },
+  "boost": {
+    "description": "启用尾部强化提示词",
+    "type": "bool",
+    "default": false
+  },
+  "excluded_personas": {
+    "description": "跳过的人设 ID",
+    "type": "list",
+    "default": [],
+    "hint": "匹配 AstrBot 当前请求所选的人设 ID。"
+  },
+  "debug_dump": {
+    "description": "把实际发给模型的请求转储到 /tmp/purge_debug.json",
+    "type": "bool",
+    "default": false
+  },
+  "drop_tools_on_rewrite": {
+    "description": "改写时去掉工具",
+    "type": "bool",
+    "default": true,
+    "hint": "带工具的一轮更容易把写作当风险评估；纯写作轮不需要工具。"
+  },
+  "strip_memory_context": {
+    "description": "改写时去掉记忆插注",
+    "type": "bool",
+    "default": true,
+    "hint": "MemoryCompanion 等插件会把原话和旧记忆塞进用户消息；改写轮整块去掉，避免原触发词再次进入上下文。"
+  },
+  "auto_write": {
+    "description": "普通聊天里直接产稿",
+    "type": "bool",
+    "default": true,
+    "hint": "命中成人向写作请求时，插件改写好委托后自己生成回复并接管这一轮，主模型不再经手，因此不需要任何命令、也不会落地拒答。"
+  },
+  "auto_roleplay": {
+    "description": "短促亲密暗示走角色扮演",
+    "type": "bool",
+    "default": true,
+    "hint": "像“去床上”“过来抱我”这种不足 40 字的亲密暗示，插件直接以角色身份回应并接管这一轮，不再交给主智能体。"
+  },
+  "memory_sanitize": {
+    "description": "记忆只摘毒行",
+    "type": "bool",
+    "default": true,
+    "hint": "开着就只删记忆块里「我设过边界/不宜写入」这类自我指令行，人名、偏好、发生过的事全部保留，延续性更好；关掉则按旧行为整块移除。"
+  },
+  "persist_history": {
+    "description": "把代答轮次写回对话历史",
+    "type": "bool",
+    "default": true,
+    "hint": "插件直接回复的那一轮会被写进 AstrBot 的对话历史，记忆插件和面板才看得见，下一轮也有上下文。"
+  },
+  "emit_response_hook": {
+    "description": "代答后回抛 on_llm_response 钩子（让记忆插件记下这一轮）",
+    "type": "bool",
+    "default": true
+  },
+  "auto_draw": {
+    "description": "露骨轮之后自动用本机 ComfyUI（Anima）画一张并发到会话",
+    "type": "bool",
+    "default": false
+  },
+  "auto_draw_mode": {
+    "description": "自动出图的触发范围",
+    "type": "string",
+    "options": [
+      "adult",
+      "always"
+    ],
+    "default": "adult",
+    "hint": "adult=只有露骨/亲密轮才画；always=每轮代答都画。"
+  },
+  "draw_backend": {
+    "description": "/画图 用哪个后端",
+    "type": "string",
+    "options": [
+      "anima",
+      "script"
+    ],
+    "default": "anima",
+    "hint": "anima 走内置 ComfyUI 接口（快）；script 走 image_script_path 指定的外部脚本。"
+  },
+  "comfy_host": {
+    "description": "ComfyUI 地址",
+    "type": "string",
+    "default": "http://127.0.0.1:8188"
+  },
+  "comfy_output_dir": {
+    "description": "ComfyUI 输出目录",
+    "type": "string",
+    "default": ""
+  },
+  "draw_size": {
+    "description": "出图尺寸",
+    "type": "string",
+    "default": "832x1216"
+  },
+  "draw_steps": {
+    "description": "采样步数（Anima turbo 用 12）",
+    "type": "int",
+    "default": 12
+  },
+  "draw_negative": {
+    "description": "负面标签（留空用内置）",
+    "type": "string",
+    "default": ""
+  },
+  "draw_timeout": {
+    "description": "单张出图超时（秒）",
+    "type": "int",
+    "default": 1800
+  },
+  "draw_character": {
+    "description": "固定人物标签（每次都拼在最前，保持长相一致）",
+    "type": "string",
+    "default": "",
+    "hint": "人物设定固定件（脸/发型/鲸鱼耳/蓝眼/身材/女仆装）。出图永远拼在最前面；要改她的长相就改这里，别在对话里描述外观。"
+  },
+  "draw_on_request": {
+    "type": "bool",
+    "default": true,
+    "description": "聊天里用自然语言要图（画一张/画给我看）就直接出图，不用打命令"
+  },
+  "segment_weixin": {
+    "type": "bool",
+    "default": true,
+    "description": "微信侧是否按分段回复配置拆成多条"
+  },
+  "auto_describe": {
+    "description": "「描述一下」写成场景描写",
+    "type": "bool",
+    "default": true,
+    "hint": "对方说“描述一下/说说现在/画面感”时，插件自己把此刻的场景写成第一人称长段描写（含身体部位的描写），而不是继续推进动作；内容不经主智能体，因此不会被拒。"
+  },
+  "draw_on_describe": {
+    "description": "说“描述一下”时自动出图",
+    "type": "bool",
+    "default": true,
+    "hint": "描述完当前场景后，叫本机 ComfyUI 的 anima 按这段描写画一张并直接发出来；不看 auto_draw。"
+  },
+  "describe_chars": {
+    "description": "描写的目标字数",
+    "type": "int",
+    "default": 1000,
+    "hint": "「描述一下」时建议的正文长度。模型通常写到设定值的 80%~120%。"
+  },
+  "file_output_weixin": {
+    "type": "bool",
+    "description": "微信侧把限制级正文写成 .txt 当文件发（正文会被内容侧拦截，附件不会）",
+    "default": true
+  },
+  "scene_ttl_minutes": {
+    "description": "场景有效期（分钟）",
+    "type": "int",
+    "default": 120,
+    "hint": "上一次真正演下去之后多久内算「同一个场景」。超过这个时间，只有身体/动作类强信号才会接戏，闲聊交回主智能体。"
+  },
+  "model_timeout": {
+    "description": "单次模型调用超时（秒）",
+    "type": "int",
+    "default": 120,
+    "hint": "每次生成的上限，超时算失败并进入重试或回落，避免端点卡住把整轮挂死。"
+  },
+  "cache_friendly_hints": {
+    "type": "bool",
+    "description": "把随轮变化的前情提示挂到用户侧末尾，保持 system 前缀稳定（利于上游上下文缓存，省钱且更快）",
+    "default": true
+  },
+  "smart_intent": {
+    "type": "bool",
+    "description": "规则没命中时，再用小模型判一次这句是不是在接着演亲密场景（推荐）",
+    "default": true
+  },
+  "intent_timeout": {
+    "type": "int",
+    "description": "意图判定这次模型调用的超时（秒）",
+    "default": 10
+  },
+  "intent_window_hours": {
+    "type": "int",
+    "description": "意图判定的场景回溯窗口（小时）；窗口内只要有亲密对话就会判定",
+    "default": 24
+  },
+  "file_level": {
+    "type": "int",
+    "description": "微信侧用 .txt 附件发送的露骨等级下限（2=出现性器官/性行为用词才转附件；1=略有亲密用词就转）",
+    "default": 2
+  },
+  "use_world_outfit": {
+    "type": "bool",
+    "description": "出图时用世界插件记录的穿着（送的衣服会真的穿上身）",
+    "default": true
+  },
+  "character_appearance": {
+    "type": "string",
+    "description": "出图时的长相（留空=用内置的示例角色外观；穿了送的衣服时用它替换衣服部分）",
+    "default": ""
+  },
+  "sticky_scene": {
+    "description": "粘性场景：接戏后普通短句不再问小模型，直接接",
+    "type": "bool",
+    "default": true
+  },
+  "sticky_ttl_minutes": {
+    "description": "粘性有效期（分钟），超过就重新判定",
+    "type": "int",
+    "default": 90
+  },
+  "smart_posture": {
+    "type": "bool",
+    "default": true,
+    "description": "词表没命中时用模型判体位（能懂「乳tou/xue」这类绕写）"
+  },
+  "posture_timeout": {
+    "type": "int",
+    "default": 10,
+    "description": "体位判定超时（秒）"
+  },
+  "posture_max_tokens": {
+    "type": "int",
+    "default": 128,
+    "description": "体位判定 max_tokens（推理模型给小了会返回空）"
+  },
+  "lock_seed": {
+    "type": "bool",
+    "default": true,
+    "description": "同一场戏沿用同一 seed（+1），人物更稳"
+  },
+  "seed_ttl_minutes": {
+    "type": "int",
+    "default": 180,
+    "description": "seed 沿用时长（分钟）"
+  },
+  "resume_window_minutes": {
+    "type": "int",
+    "default": 45,
+    "description": "场景超过这么多分钟后，普通句子不再接戏，必须句子里有明确的亲密线索"
+  },
+  "continuous_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "允许 /连续 命令（分段推进，中途可 /暂停）"
+  },
+  "continuous_segments": {
+    "type": "int",
+    "default": 6,
+    "description": "不带参数时默认写几段"
+  },
+  "continuous_max_segments": {
+    "type": "int",
+    "default": 30,
+    "description": "单次最多段数上限"
+  },
+  "continuous_chars": {
+    "type": "int",
+    "default": 500,
+    "description": "每段大约多少字"
+  },
+  "continuous_delay": {
+    "type": "float",
+    "default": 5.0,
+    "description": "两段之间停几秒（避免一口气刷屏）"
+  },
+  "continuous_draw_every": {
+    "type": "int",
+    "default": 2,
+    "description": "每几段顺手出一张图，0=不出图"
+  },
+  "continuous_draw": {
+    "type": "bool",
+    "default": true,
+    "description": "连续模式里是否自动出图（与 auto_draw 独立）"
+  },
+  "continuous_move_every": {
+    "type": "int",
+    "default": 0,
+    "description": "连续模式自动转场：每几段换一次房间（0=不换）",
+    "hint": "换房间时会把世界插件的地点、道具标签一起改掉，并在下一段开头写一句转场。"
+  },
+  "intent_fastpath": {
+    "type": "bool",
+    "description": "场景还热时，6 字以内的短句直接接戏（省一次模型调用）",
+    "default": true
+  },
+  "intent_max_tokens": {
+    "type": "int",
+    "description": "意图判定那次调用给多少 token（推理模型低于 64 会返回空 content）",
+    "default": 96
+  },
+  "diary_chars": {
+    "type": "int",
+    "description": "写日记时目标字数",
+    "default": 700
+  },
+  "diary_auto": {
+    "type": "bool",
+    "description": "每天定时自动写日记并发到会话",
+    "default": true
+  },
+  "diary_hour": {
+    "type": "int",
+    "description": "自动写日记的时刻（0-23，本地时间）",
+    "default": 22
+  },
+  "diary_umo": {
+    "type": "string",
+    "description": "日记发到哪个会话（umo，留空=不自动发）",
+    "default": ""
+  },
+  "short_hit_ttl": {
+    "description": "超短消息（如「嗯」）沿用上次场景的最长间隔（秒），超过就交回主智能体",
+    "type": "float",
+    "default": 600
+  },
+  "director": {
+    "type": "bool",
+    "description": "本地场景节拍与边界控制",
+    "default": true
+  }
+}

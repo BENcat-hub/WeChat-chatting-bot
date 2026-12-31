@@ -54,6 +54,8 @@ class MusicPlugin(Star):
         self.qqmusic_retry_max_attempts = config.get("qqmusic_retry_max_attempts", 3)
         self.disable_netease = config.get("disable_netease", False)
         self.timeout = config.get("timeout", 60)
+        # 2026-11-18：进度提示默认只写日志，不进聊天
+        self.progress_notice_enabled = bool(config.get("progress_notice_enabled", False))
         self.selection_ui = CoverSelectionUI(
             buttons=bool(config.get("qq_official_buttons", True)),
             config_getter=context.get_config,
@@ -332,7 +334,39 @@ class MusicPlugin(Star):
                 )
         return None, ""
 
-    async def _send_cover_result(self, event: AstrMessageEvent, result_path: str, song_name: str = "翻唱", cache_hit: bool = False):
+    def _cover_to_mp3(self, wav_path: str, song_name: str = "", model_name: str = "") -> str:
+        """翻唱 wav → mp3，文件名取「《歌名》-模型.mp3」。
+
+        2026-11-17：改成走普通文件而不是语音通道。语音要转码、还要等回读确认，
+        而且微信里只显示「语音回复_时间.wav」；mp3 当文件发出去微信点开就能播。
+        """
+        import subprocess as _sp
+
+        try:
+            import imageio_ffmpeg
+        except Exception as e:  # 没装就回退原文件，不影响交付
+            raise RuntimeError(f"imageio_ffmpeg 不可用: {e}")
+
+        song = re.sub(r'[\\/:*?"<>|]', "", str(song_name or "")).strip() or "翻唱"
+        model = re.sub(r'[\\/:*?"<>|]', "", str(model_name or "")).strip()
+        stem = f"《{song}》" + (f"-{model}" if model else "")
+        out_path = os.path.join(os.path.dirname(wav_path), f"{stem}.mp3")
+
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        proc = _sp.run(
+            [ffmpeg, "-y", "-i", wav_path, "-codec:a", "libmp3lame",
+             "-b:a", "320k", "-map_metadata", "-1", out_path],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+        )
+        if proc.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
+            raise RuntimeError(f"ffmpeg 转 mp3 失败 rc={proc.returncode}: {(proc.stderr or '')[-300:]}")
+        logger.info(
+            "[MatsukoCover发送Debug] mp3 生成 %s (%d bytes) ← %s",
+            os.path.basename(out_path), os.path.getsize(out_path), os.path.basename(wav_path),
+        )
+        return out_path
+
+    async def _send_cover_result(self, event: AstrMessageEvent, result_path: str, song_name: str = "翻唱", cache_hit: bool = False, model_name: str = ""):
         if not result_path or not os.path.exists(result_path):
             await event.send(event.plain_result("生成失败，后端未返回有效文件路径。"))
             return
@@ -341,22 +375,41 @@ class MusicPlugin(Star):
         record_sent = False
         file_sent = False
         record_error = None
+        # 2026-11-17：用户要求别走语音通道 —— 语音要转码、还要等确认，微信里还只显示「语音回复_时间.wav」。
+        # 改成转 mp3 当普通文件发：微信点开就能播，文件名就是歌名。
+        send_path = result_path
         try:
-            await event.send(event.chain_result([Record(file=result_path)]))
-            record_sent = True
-            logger.info(f"[MatsukoCover发送Debug] QQ语音发送成功: {result_path}")
+            send_path = await asyncio.to_thread(
+                self._cover_to_mp3, result_path, song_name, model_name)
+            logger.info(f"[MatsukoCover发送Debug] 已转 mp3: {send_path}")
         except Exception as e:
-            record_error = e
-            logger.error(f"QQ语音发送失败，将继续尝试发送文件: {e}")
-        # 配置开启时额外发送文件；即使未开启，QQ 语音失败也必须自动兜底。
-        if self.enable_send_file or not record_sent:
-            file_name = os.path.basename(result_path)
+            logger.warning(f"[MatsukoCover] 转 mp3 失败，改发原文件: {e}")
+            send_path = result_path
+        # bridge 把文件交给微信前要用文件名当显示名，这里留一个提示（180 秒内有效）。
+        try:
+            import json as _json
+            _hint_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(result_path))),
+                "logs", "cover_display_hint.json")
+            os.makedirs(os.path.dirname(_hint_path), exist_ok=True)
+            with open(_hint_path, "w", encoding="utf-8") as _hf:
+                _json.dump({
+                    "stem": os.path.splitext(os.path.basename(send_path))[0],
+                    "ext": os.path.splitext(send_path)[1],
+                    "ts": time.time(),
+                }, _hf, ensure_ascii=False)
+        except Exception as _hint_error:
+            logger.debug(f"显示名提示写入失败: {_hint_error}")
+        # 配置开启时额外发送文件；没开也照发（语音通道已经不用了，文件是唯一交付方式）。
+        if True:
+            file_name = os.path.basename(send_path)
             _, ext = os.path.splitext(file_name)
             if not ext:
                 ext = ".mp3"
-            safe_name = re.sub(r'[\\/:*?"<>|]', '', song_name).strip() or "翻唱"
+            # 文件名直接用「《歌名》-模型.扩展名」，别再拼一遍歌名（会变成 晴天.mp3 丢掉模型名）。
+            safe_name = re.sub(r'[\\/:*?"<>|]', '', os.path.splitext(file_name)[0]).strip() or "翻唱"
             send_name = f"{safe_name}{ext}"
-            file_path = os.path.abspath(result_path)
+            file_path = os.path.abspath(send_path)
 
             # OneBot 群聊中的普通 File 消息可能被协议端静默忽略。优先走
             # upload_group_file，确保真正上传到群文件；其他平台/私聊再回退 File。
@@ -431,12 +484,18 @@ class MusicPlugin(Star):
                 "已完成多次重试，请查看 LLBot 日志中的 upload_group_file 错误。"
             ))
         if not record_sent and not file_sent:
-            raise RuntimeError(f"QQ语音和文件均发送失败: {record_error or '未知错误'}")
-        if not record_sent and file_sent:
-            await event.send(event.plain_result("⚠️ QQ语音上传失败，已自动改为发送音频文件。"))
+            raise RuntimeError(f"翻唱音频发送失败: {record_error or '未知错误'}")
+        # 2026-11-17：不再发「QQ语音上传失败，已自动改为发送音频文件」这种提示 ——
+        # 现在本来就是走文件通道，语音不再是主路径。
 
     async def _send_progress_notice(self, event: AstrMessageEvent, message: str) -> None:
-        """Best-effort progress notice; a failed notice must not abort inference."""
+        """进度提示：默认只写日志，不进聊天（2026-11-18 用户要求掐掉进度文字）。
+
+        需要恢复聊天播报时，配置里开 progress_notice_enabled=true。
+        """
+        logger.info(f"[翻唱进度] {message}")
+        if not getattr(self, "progress_notice_enabled", False):
+            return
         try:
             await event.send(event.plain_result(message))
         except Exception as e:
@@ -707,6 +766,117 @@ class MusicPlugin(Star):
                         logger.warning(f"[LocalAudio] 通过API获取文件失败: {e}")
         
         logger.info(f"[LocalAudio] 未从消息中提取到音频。消息链组件数: {len(msg_chain)}")
+        return None
+
+    async def _qq_source_fallback(
+        self,
+        event: AstrMessageEvent,
+        song_name: str,
+        api_type: str,
+        model_index: int,
+        key_shift,
+        song_display_name: str,
+        error_msg: str,
+    ) -> str:
+        """QQ 拿不到播放链接时，借网易云同名音源重跑一次。
+
+        2026-11-11：QQ 官方取链对原唱普遍 result=104003（无版权/会员），三档音质都一样；
+        备选链 jkapi 缺 key、lolimi 域名已死。网易云这条有候选循环，能跳过 VIP 曲落到
+        可播版本，所以不再让整单失败。netease 分支不会回跳这里，不会循环。
+        """
+        logger.warning(f"QQ音乐无可用链接（{song_display_name}），回落网易云重试：{error_msg}")
+        try:
+            await self._send_progress_notice(
+                event,
+                f"ℹ️ QQ音乐《{song_display_name}》拿不到版权播放链接，"
+                "已自动改用网易云同名音源重试...",
+            )
+        except Exception:
+            pass
+        try:
+            return await self._do_cover(
+                event, song_name, api_type, model_index, key_shift, "netease"
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"QQ → 网易云回落失败: {e}")
+            return error_msg
+
+    async def _download_netease_audio(self, songs: list, primary_id: str) -> Optional[str]:
+        """网易云音源：把 outer 直链下到本地，返回本地路径。
+
+        2026-11-11：rvc-backend/server.py 的 convert() 第一行就要求 src.is_file()，
+        而插件过去给网易源传的是歌曲 ID，必然报「找不到源音频」。这里提前落盘。
+        VIP/版权曲的 outer 直链会落到 /404 返回 HTML，用 Content-Type + 首字节挡掉，
+        再依次尝试搜索结果里的其它候选。
+        """
+        import aiohttp
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Referer": "http://music.163.com/",
+        }
+        # 2026-11-16：候选只取前 5 条时，原唱若是 VIP/付费专辑（fee=1/4），outer 直链必然
+        # 落到 /404 返回 HTML，一条都下不下来（《交换余生》整首失败就是这么来的）。
+        # 网易搜索里 fee=0/8 才是免登录可下，所以扩大到 10 条并按「免费优先」排序。
+        fee_map: dict[str, int] = {}
+        for song in songs or []:
+            try:
+                fee_map[str(song.get("id"))] = int(song.get("fee"))
+            except (TypeError, ValueError):
+                continue
+        raw_ids: list[str] = []
+        for sid in [primary_id] + [str(s.get("id")) for s in (songs or [])[1:10]]:
+            if sid and str(sid).isdigit() and str(sid) not in raw_ids:
+                raw_ids.append(str(sid))
+        candidate_ids: list[str] = sorted(
+            raw_ids,
+            key=lambda sid: (0 if fee_map.get(sid) in (0, 8) else 1, raw_ids.index(sid)),
+        )
+
+        temp_dir = os.path.join(os.path.dirname(__file__), "temp_audio")
+        os.makedirs(temp_dir, exist_ok=True)
+        max_bytes = int(float(self.max_local_audio_size_mb) * 1024 * 1024)
+
+        for sid in candidate_ids:
+            url = f"https://music.163.com/song/media/outer/url?id={sid}.mp3"
+            try:
+                async with aiohttp.ClientSession(
+                    headers=headers, timeout=aiohttp.ClientTimeout(total=120)
+                ) as session:
+                    async with session.get(url) as resp:
+                        if resp.status != 200:
+                            logger.warning(f"[网易音源] id={sid} HTTP {resp.status}，跳过候选")
+                            continue
+                        ctype = (resp.headers.get("Content-Type") or "").lower()
+                        head = await resp.content.read(4)
+                        if "html" in ctype or not head.startswith(
+                            (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"fLaC", b"OggS")
+                        ):
+                            logger.warning(
+                                f"[网易音源] id={sid} 非音频响应(ctype={ctype})，跳过候选"
+                            )
+                            continue
+                        dest = os.path.join(temp_dir, f"ne_{uuid.uuid4().hex[:8]}.mp3")
+                        written = len(head)
+                        with open(dest, "wb") as f:
+                            f.write(head)
+                            async for chunk in resp.content.iter_chunked(16384):
+                                written += len(chunk)
+                                if written > max_bytes:
+                                    raise ValueError(
+                                        f"下载的音频超过 {self.max_local_audio_size_mb}MB 限制"
+                                    )
+                                f.write(chunk)
+                        logger.info(
+                            f"[网易音源] id={sid} 下载完成 "
+                            f"{os.path.getsize(dest) / 1024 / 1024:.2f}MiB -> {dest}"
+                        )
+                        return dest
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[网易音源] id={sid} 下载失败: {e}")
         return None
 
     async def _download_audio(self, url: str, suffix: str = ".mp3") -> Optional[str]:
@@ -1194,21 +1364,29 @@ class MusicPlugin(Star):
                 logger.debug("[MatsukoCover] 未找到 provider，无法通知 LLM")
                 return None
             
-            if status_type == "failed":
-                prompt = f"系统通知：刚才用户要求翻唱的歌曲（{song_name}）处理失败了！失败原因：{result_detail}。请用你当前的人设（简短、可爱或符合角色的语气）直接告诉用户这个坏消息，并建议用户重试或换一首歌（不要包含系统通知字样）。"
-            elif status_type == "cache_hit":
-                prompt = f"系统通知：刚才用户要求翻唱的歌曲（{song_name}）命中了缓存，音频已经直接发送给用户了！请用你当前的人设（简短、可爱或符合角色的语气）直接告诉用户这个好消息，可以俏皮地说'这首歌我之前就唱过啦'（不要包含系统通知字样）。"
-            else:  # success
-                prompt = f"系统通知：刚才用户要求翻唱的歌曲（{song_name}）已经由后台处理完成，并且音频已经发送给用户了！请用你当前的人设（简短、可爱或符合角色的语气）直接告诉用户这个好消息（不要包含系统通知字样）。"
-            
+            # 2026-11-17：成功这条不再让 LLM 二次播报。
+            # 原来这里让模型「用人设、简短可爱地告诉用户这个好消息」，
+            # 结果每条都是「好耶～…翻唱做好啦，快去听听看吧！🎵」——纯客服腔 + emoji 在微信里显示成方框。
+            # 成品语音和一句自然说明已经发过了，这里只把事实塞进上下文，不再往聊天里发第二条。
+            if status_type in ("success", "cache_hit"):
+                note = f"（已把《{song_name}》的翻唱语音发给用户）"
+                await self._inject_message_to_context(event, note, role="assistant")
+                return None
+
+            prompt = (
+                f"系统通知：刚才用户要求翻唱的歌曲（{song_name}）处理失败了，原因：{result_detail}。"
+                "用平常说话的方式告诉用户一句就行（不要客服腔、不要 emoji、不要『好耶/叮咚』这类开场，"
+                "不要出现系统通知字样），然后问要不要换一首。"
+            )
+
             llm_resp = await provider.text_chat(prompt=prompt)
             reply_text = llm_resp.completion_text if llm_resp else ""
-            
+
             if reply_text:
                 await event.send(event.plain_result(reply_text))
                 # 方案A：将通知内容注入 LLM 上下文
                 await self._inject_message_to_context(event, reply_text, role="assistant")
-            
+
             return reply_text
         except Exception as e:
             logger.error(f"[MatsukoCover] 通知 LLM 失败: {e}")
@@ -1820,24 +1998,37 @@ class MusicPlugin(Star):
     async def _get_optional_msst_kwargs(self, client, base_url: str) -> Dict[str, Any]:
         """Only send the new parameter to an MSST-capable backend."""
         supports = self._client_supports_api(client, "/show_msst_models")
-        if supports is True:
-            return {
-                "msst_model": self.msst_default_model,
-                "msst_use_tta": self.msst_use_tta,
-            }
         if supports is False:
             logger.info(f"后端 {base_url} 未提供 MSST 模型接口，按 RVCSVC-API-amd 兼容模式调用")
             return {}
 
-        try:
-            await self._get_msst_models_from_client(client)
-            return {
-                "msst_model": self.msst_default_model,
-                "msst_use_tta": self.msst_use_tta,
-            }
-        except Exception:
-            logger.info(f"后端 {base_url} 无法确认 MSST 能力，省略 msst_model 参数")
+        values = {
+            "msst_model": self.msst_default_model,
+            "msst_use_tta": self.msst_use_tta,
+        }
+        # 2026-11-11：光有 /show_msst_models 不代表 /convert 收这两个参数。重写后的
+        # rvc-backend 暴露了 show_msst_models，但 convert() 签名里没有 msst_model /
+        # msst_use_tta，gradio_client 会直接 TypeError 掉整个请求。这里按 /convert
+        # 实际声明的参数名做交叉校验（和 SVCVC 分支同一套规矩）。
+        parameter_names = self._client_api_parameter_names(client, "/convert")
+        if parameter_names is None:
+            logger.info(f"后端 {base_url} 读不到 /convert 参数列表；为兼容旧后端，省略 MSST 请求级参数")
             return {}
+        missing = sorted(set(values) - parameter_names)
+        if missing:
+            logger.info(
+                f"后端 {base_url} 的 /convert 未声明 {', '.join(missing)}；"
+                "本次沿用后端默认分离模型"
+            )
+            return {}
+
+        if supports is None:
+            try:
+                await self._get_msst_models_from_client(client)
+            except Exception:
+                logger.info(f"后端 {base_url} 无法确认 MSST 能力，省略 msst_model 参数")
+                return {}
+        return values
 
     async def _get_msst_models_from_api(self) -> List[Dict[str, str]]:
         """读取 MSST 后端公开的分离模型白名单。"""
@@ -2701,6 +2892,30 @@ class MusicPlugin(Star):
     async def initialize(self):
         """Bind QQ callback handlers to platform clients already loaded."""
         self.selection_ui.bind_platforms(self.context.platform_manager.platform_insts)
+        await self._auto_refresh_empty_models()
+
+    async def _auto_refresh_empty_models(self) -> None:
+        """配置里的模型列表只是缓存，空了就去后端补一次。
+
+        市场更新会把这个缓存重置成 []，而后端 /show_model 其实是好的；
+        只靠手敲 /刷新模型 太容易掉进「模型列表为空」。
+        """
+        if getattr(self, "_models_autorefresh_done", False):
+            return
+        self._models_autorefresh_done = True
+        for api_type in ("rvc", "svc", "svcvc"):
+            try:
+                if not self._is_engine_enabled(api_type):
+                    continue
+                if self._get_engine_models(api_type):
+                    continue
+                await self._update_models_from_api(api_type=api_type)
+                logger.info(
+                    f"[模型自愈] {api_type} 列表已补齐: "
+                    f"{self._get_engine_models(api_type)}"
+                )
+            except Exception as exc:  # noqa: BLE001 —— 后端没起也不能拦加载
+                logger.warning(f"[模型自愈] {api_type} 列表刷新失败: {exc}")
 
     @filter.on_platform_loaded(priority=sys.maxsize)
     async def on_qq_platform_loaded(self):
@@ -3502,14 +3717,20 @@ class MusicPlugin(Star):
                             error_detail = f" (最后一次错误: {last_fetch_error})" if last_fetch_error else ""
                             error_msg = f"❌ QQ音乐源获取失败: 无法获取《{song_display_name}》的播放链接。已重试{self.qqmusic_retry_max_attempts}次仍失败。可能原因：1) 该歌曲是VIP专享 2) QQ音乐API触发风控 3) 网络问题。建议换一首歌或稍后再试。{error_detail}"
                             logger.error(error_msg)
-                            return error_msg
+                            return await self._qq_source_fallback(
+                                event, song_name, api_type, model_index, key_shift,
+                                song_display_name, error_msg,
+                            )
                     else:
                         audio_url = await qq_api.fetch_song_url(songmid, song_display_name)
                     
                     if not audio_url:
                         error_msg = f"❌ QQ音乐源获取失败: 无法获取《{song_display_name}》的播放链接。可能原因：1) 该歌曲是VIP专享 2) QQ音乐API限制 3) 网络问题。建议换一首歌或稍后再试。"
                         logger.error(error_msg)
-                        return error_msg
+                        return await self._qq_source_fallback(
+                            event, song_name, api_type, model_index, key_shift,
+                            song_display_name, error_msg,
+                        )
                     
                     logger.info("QQ音乐: 开始流式下载音频")
                     await self._send_progress_notice(
@@ -3533,6 +3754,24 @@ class MusicPlugin(Star):
                 finally:
                     await qq_api.close()
             
+            # === 网易云等非 QQ 源：后端只认本地文件，必须先在这里落盘 ===
+            if actual_music_source != "qqmusic" and str(song_input_for_api).isdigit():
+                downloaded_src = await self._download_netease_audio(
+                    songs, str(song_input_for_api)
+                )
+                if not downloaded_src:
+                    logger.error(
+                        f"[CoverFlow:{flow_id}] stage=netease_download_failed 全部候选无可用直链"
+                    )
+                    return (
+                        f"❌ 网易云音源获取失败: 《{song_name}》没有可播放的直链"
+                        "（大概率是 VIP/版权曲）。换一首或改用 music_source='qqmusic' 再试。"
+                    )
+                song_input_for_api = downloaded_src
+                logger.info(
+                    f"[CoverFlow:{flow_id}] stage=netease_download_done file={downloaded_src}"
+                )
+
             base_url = self._get_engine_base_url(api_type)
             logger.info(
                 f"[CoverFlow:{flow_id}] stage=backend_connect | url={base_url}"
@@ -3551,7 +3790,7 @@ class MusicPlugin(Star):
             logger.info(f"[CoverFlow:{flow_id}] stage=backend_done")
             
             if result_path and os.path.exists(result_path):
-                await self._send_cover_result(event, result_path, song_name=selected_song.get('name', song_name), cache_hit=cache_hit)
+                await self._send_cover_result(event, result_path, song_name=selected_song.get('name', song_name), cache_hit=cache_hit, model_name=selected_model)
                 if api_type == "svcvc" and effective_seed is not None:
                     await event.send(event.plain_result(
                         f"🎲 SoulX-SVCVC 本次实际种子：{effective_seed}"
@@ -3559,12 +3798,20 @@ class MusicPlugin(Star):
                     ))
                 song_artist = selected_song.get('artists', '未知艺人')
                 if cache_hit:
-                    result_msg = f"⚡ 命中缓存！已成功使用 {self._engine_display_name(api_type)} 音色【{selected_model}】发送《{selected_song['name']}》({song_artist}) 的翻唱版本！"
+                    # 2026-11-17：原来是「已成功使用 RVC 音色【X】生成《Y》的翻唱版本！音频文件已发送。」
+                    # 纯机器播报。改成正常人说话，且不带 emoji（微信里会显示成方框）。
+                    result_msg = f"《{selected_song['name']}》之前用 {selected_model} 的声音唱过，这次直接发你"
                 else:
-                    result_msg = f"已成功使用 {self._engine_display_name(api_type)} 音色【{selected_model}】生成《{selected_song['name']}》({song_artist}) 的翻唱版本！音频文件已发送。"
+                    result_msg = f"《{selected_song['name']}》唱好了，{selected_model}的声音"
                 if api_type != "svcvc" and key_shift != original_key_shift and self.enable_auto_key_shift:
                     gender_label = {"male": "男", "female": "女"}.get
-                    result_msg += f"\n🎵 自动升降调：{song_artist}({gender_label(artist_gender, '?')}) → {model_display}({gender_label(model_gender, '?')})，音调 {original_key_shift:+d} → {key_shift:+d}"
+                    # 2026-11-17：升降调细节不再往聊天里播报，只写日志排障用。
+                    logger.info(
+                        "自动升降调: %s(%s) -> %s(%s), %+d -> %+d",
+                        song_artist, gender_label(artist_gender, "?"),
+                        model_display, gender_label(model_gender, "?"),
+                        original_key_shift, key_shift,
+                    )
             else:
                 result_msg = "生成失败，后端未返回有效文件路径。"
                 
@@ -3904,7 +4151,11 @@ class MusicPlugin(Star):
                 # 成功时根据配置决定是否发送配置报告
                 source_info = f", 音乐源={music_source}" if music_source else ""
                 report_shift = self._effective_key_shift(api_type, key_shift)
-                result += f"\n\n📊 本次配置：类型={self._engine_display_name(api_type)}, 模型={model_display}, 调音={report_shift:+d}{source_info}"
+                # 2026-11-17：配置播报属于机器味，聊天里不再追加；排障看日志。
+                logger.info(
+                    "本次配置: 类型=%s 模型=%s 调音=%+d%s",
+                    self._engine_display_name(api_type), model_display, report_shift, source_info,
+                )
                 await event.send(event.plain_result(result))
 
             # === LLM 通知机制（方案A+B整合）===

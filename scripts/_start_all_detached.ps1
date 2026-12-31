@@ -1,4 +1,4 @@
-# 以「脱离当前 shell 进程树」的方式启动整套服务。
+﻿# 以「脱离当前 shell 进程树」的方式启动整套服务。
 # 原因：直接用 Start-Process 拉起的子进程挂在 DSH 工具 shell 下面，
 # 工具 job 结束 / 会话重启时会被连带杀掉（2026-10-24 的 bridge 就是这样掉的）。
 # WMI 的 Win32_Process.Create 由 WmiPrvSE 拉进程，父进程不是我们，因此能活下来。

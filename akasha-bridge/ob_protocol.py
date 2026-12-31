@@ -429,16 +429,38 @@ async def _handle_ob_api(data: dict):
                             log.info(f"[OB11] 跳过重复文件（{seg_type} 段，同一内容刚发过）: {os.path.basename(fpath)}")
                             continue
                         _recent_file_sends[fingerprint] = now
+                # 2026-11-17：插件已经给翻唱文件起了「《晴天》-孙燕姿.wav」这种名字，别再盖成「语音回复_时间」。
                 if seg_type == "record":
                     # 语音回复在微信里显示成「tmpXXXX.wav」很难认，复制成带时间的中文名再发
                     _ext = os.path.splitext(fpath)[1].lower()
-                    if _ext in (".wav", ".mp3", ".m4a", ".ogg"):
+                    _stem_now = os.path.splitext(os.path.basename(fpath))[0]
+                    _looks_generic = (
+                        _stem_now.lower().startswith(("tmp", "cover-", "voice_", "record", "audio"))
+                        or len(_stem_now) < 4
+                    )
+                    if _looks_generic and _ext in (".wav", ".mp3", ".m4a", ".ogg"):
                         try:
                             import shutil
                             import tempfile
+                            # 2026-11-17：优先用插件给的显示名（歌名），拿不到才退回「语音回复_时间」。
+                            _hint_stem, _hint_ext = '', ''
+                            try:
+                                import json as _json
+                                import time as _time
+                                _hint_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "cover_display_hint.json")
+                                if os.path.exists(_hint_file):
+                                    with open(_hint_file, "r", encoding="utf-8") as _hf:
+                                        _hint = _json.load(_hf)
+                                    if _time.time() - float(_hint.get("ts") or 0) < 180:
+                                        _hint_stem = str(_hint.get("stem") or "")
+                                        _hint_ext = str(_hint.get("ext") or "")
+                            except Exception:
+                                _hint_stem = ''
+                            _display_stem = _hint_stem or f"语音回复_{time.strftime('%m%d-%H%M%S')}"
+                            _display_ext = _hint_ext or _ext
                             _nice = os.path.join(
                                 tempfile.gettempdir(),
-                                f"语音回复_{time.strftime('%m%d-%H%M%S')}{_ext}")
+                                f"{_display_stem}{_display_ext}")
                             shutil.copyfile(fpath, _nice)
                             fpath = _nice
                         except Exception as _e:
@@ -783,6 +805,14 @@ def _resolve_local_file(file_val: str, name: str = "") -> str | None:
         tmp.close()
         return tmp.name
     raw = val[7:] if val.startswith("file://") else val
+    # 2026-11-17：AstrBot 发 File 时会把非 ASCII 文件名百分号编码（`%E3%80%8A晴天...`），
+    # 不 unquote 就 os.path.isfile 失败，mp3 成品会被当成「本地文件不存在」静默丢掉。
+    if "%" in raw:
+        try:
+            from urllib.parse import unquote
+            raw = unquote(raw)
+        except Exception:
+            pass
     # CQ 里常见的写法是 `file:///C:/x/y.mp3`（三个斜杠）：去掉 scheme 后是 `/C:/...`，
     # 在 Windows 上直接判别失败。这里把「/盘符:/」还原成 `C:/`。
     if len(raw) >= 3 and raw[0] == "/" and raw[1].isalpha() and raw[2] == ":":

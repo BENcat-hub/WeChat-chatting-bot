@@ -1,0 +1,197 @@
+{
+  "enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "总开关"
+  },
+  "sessions": {
+    "type": "list",
+    "default": [],
+    "description": "生效会话（支持通配）"
+  },
+  "dice_state_dir": {
+    "type": "string",
+    "description": "可选：另一个插件的数据目录（读它的 state.json，把「上网/学习」接到熟练度）。留空=不联动",
+    "default": ""
+  },
+  "base_arousal": {
+    "type": "int",
+    "default": 18,
+    "description": "初始欲望"
+  },
+  "per_intimate": {
+    "type": "float",
+    "default": 6,
+    "description": "每次亲密加多少"
+  },
+  "away_gain_per_hour": {
+    "type": "float",
+    "default": 1.6,
+    "description": "他不在家时每小时涨多少"
+  },
+  "home_decay_per_hour": {
+    "type": "float",
+    "default": 1.2,
+    "description": "他在家时每小时降多少"
+  },
+  "mood_switch_minutes": {
+    "type": "int",
+    "default": 25,
+    "description": "心情多久换一次"
+  },
+  "solo_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "他不在家时是否可能自己来"
+  },
+  "solo_threshold": {
+    "type": "int",
+    "default": 72,
+    "description": "欲望到多少才可能独处"
+  },
+  "solo_cooldown_hours": {
+    "type": "float",
+    "default": 10,
+    "description": "两次独处最小间隔（小时）"
+  },
+  "solo_per_day": {
+    "type": "int",
+    "default": 2,
+    "description": "一天最多几次"
+  },
+  "tick_minutes": {
+    "type": "int",
+    "default": 30,
+    "description": "后台检查间隔（分钟）"
+  },
+  "model_timeout": {
+    "type": "int",
+    "default": 90,
+    "description": "生成超时（秒）"
+  },
+  "aftercare_minutes": {
+    "type": "int",
+    "default": 20,
+    "description": "做完后想被抱着多久"
+  },
+  "jealousy_decay_per_hour": {
+    "type": "float",
+    "default": 8,
+    "description": "吃醋每小时消退多少"
+  },
+  "trace_hours": {
+    "type": "float",
+    "default": 24,
+    "description": "独处痕迹保留几小时"
+  },
+  "soft_requires_scene": {
+    "type": "bool",
+    "description": "软词（抱/亲/床/腿）只在场景新鲜时才算一次亲密",
+    "default": true
+  },
+  "intimate_cooldown_seconds": {
+    "type": "int",
+    "description": "两次亲密计数的最小间隔（秒），防止连发刷次数",
+    "default": 60
+  },
+  "scene_window_minutes": {
+    "type": "int",
+    "description": "多久内算“还在场景里”（分钟）",
+    "default": 360
+  },
+  "gift_arousal": {
+    "type": "int",
+    "default": 8,
+    "description": "他送情趣衣物时，欲望一次加多少"
+  },
+  "gift_intimate_window_minutes": {
+    "type": "int",
+    "default": 15,
+    "description": "情趣礼物的生效窗口（分钟），窗内会带一句害羞反应"
+  },
+  "pain_relief": {
+    "type": "int",
+    "default": 4,
+    "description": "他喊疼/不舒服时欲望下降的值"
+  },
+  "initiate_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "她会不会主动找你说话"
+  },
+  "initiate_threshold": {
+    "type": "int",
+    "default": 78,
+    "description": "欲望到多少她会主动开口"
+  },
+  "initiate_idle_minutes": {
+    "type": "int",
+    "default": 45,
+    "description": "你多久没说话她会主动"
+  },
+  "initiate_cooldown_hours": {
+    "type": "int",
+    "default": 6,
+    "description": "两次主动之间至少隔几小时"
+  },
+  "initiate_per_day": {
+    "type": "int",
+    "default": 2,
+    "description": "一天最多主动几次"
+  },
+  "initiate_quiet_hours": {
+    "type": "string",
+    "default": "00:00-08:00",
+    "description": "这段时间不发主动消息（小时区间，如 1-8）"
+  },
+  "solo_when_home": {
+    "type": "bool",
+    "description": "他在家时也允许 /独处",
+    "default": false
+  },
+  "climax_refractory_seconds": {
+    "type": "int",
+    "description": "她到过之后欲望不再涨的秒数",
+    "default": 120
+  },
+  "daily_chat_cap": {
+    "type": "int",
+    "default": 65,
+    "description": "日常闲聊最多堆到多少（不在做的状态下）；0-100，越高越容易被撩起来"
+  },
+  "daily_cap_relax": {
+    "type": "float",
+    "default": 0.25,
+    "description": "已经超过上限时，每轮按这个比例往回收到上限（0.05-1.0）"
+  },
+  "climax_gain": {
+    "type": "float",
+    "default": 22,
+    "description": "每被直接刺激小穴一次，高潮进度涨多少（再加上欲望的 10%）"
+  },
+  "climax_threshold": {
+    "type": "float",
+    "default": 94,
+    "description": "高潮进度到这个值才算到边上（94：一次涨 24-31，得连着四次）"
+  },
+  "climax_decay_per_minute": {
+    "type": "float",
+    "default": 10,
+    "description": "停手超过 hold 秒后，高潮进度每分钟回落多少"
+  },
+  "climax_hold_seconds": {
+    "type": "int",
+    "default": 120,
+    "description": "停手后高潮进度先保持几秒再开始回落"
+  },
+  "curve_v2": {
+    "type": "bool",
+    "description": "对已启用 v2 世界按情境调整曲线",
+    "default": true
+  },
+  "life_photos": {
+    "type": "bool",
+    "description": "在已有主动互动预算内偶尔生成只含风景/物件的生活照（额外算力）",
+    "default": false
+  }
+}

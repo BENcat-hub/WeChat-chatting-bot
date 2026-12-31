@@ -31,12 +31,47 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
 
 
+_PERSON_ID_RE = re.compile(r"person_[0-9a-f]{24}")
+
+
 def clean_text(value: Any, limit: int = 2000) -> str:
-    text = "" if value is None else str(value)
-    text = re.sub(r"\s+", " ", text.replace("\u3000", " ")).strip()
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    if not text:
+        return ""
+    text = " ".join(text.split())
     if len(text) > limit:
         return text[: max(0, limit - 1)].rstrip() + "…"
     return text
+
+
+def normalize_explicit_person_binding(person_id: Any, identity_assurance: Any) -> tuple[str, str]:
+    normalized_id = clean_text(person_id, 80)
+    assurance = clean_text(identity_assurance, 40)
+    if assurance != "explicit_linked" or _PERSON_ID_RE.fullmatch(normalized_id) is None:
+        return "", ""
+    return normalized_id, assurance
+
+
+def is_valid_person_id(person_id: Any) -> bool:
+    return _PERSON_ID_RE.fullmatch(clean_text(person_id, 80)) is not None
+
+
+def is_memory_placeholder(memory: Any) -> bool:
+    """Return whether a record is an internal, non-recallable placeholder.
+
+    Bot Personal archives are kept in the memory table so the dedicated
+    profile bridge can serve their structured metadata.  Their display text
+    is only a storage reference, however, and must never behave like a normal
+    memory document.  The content check also catches rows written by older
+    versions before ``source_plugin`` was standardized.
+    """
+    source_plugin = clean_text(getattr(memory, "source_plugin", ""), 120).casefold()
+    if source_plugin == "bot_personal_bridge":
+        return True
+    content = clean_text(getattr(memory, "content", ""), 400).casefold()
+    return bool(re.fullmatch(r"bot personal archive reference \[[^\]]+\]", content))
 
 
 def clamp_float(value: Any, low: float = 0.0, high: float = 1.0, default: float = 0.0) -> float:
@@ -116,6 +151,8 @@ class SessionContext:
     companion_expression_self_disclosure: str = ""
     companion_expression_humor_mode: str = ""
     companion_expression_topic_initiative: str = ""
+    subject_person_id: str = ""
+    identity_assurance: str = ""
 
     @property
     def current_target_id(self) -> str:
@@ -174,6 +211,8 @@ class MemoryRecord:
     content_fingerprint: str = ""
     merged_count: int = 1
     supersedes_id: str = ""
+    subject_person_id: str = ""
+    identity_assurance: str = ""
 
     def ensure_defaults(self) -> "MemoryRecord":
         now = utc_now()
@@ -197,6 +236,14 @@ class MemoryRecord:
             self.owner_bot_id or metadata.get("owner_bot_id"),
             120,
         )
+        if self.scope == "private" and self.visibility == "private_pair":
+            self.subject_person_id, self.identity_assurance = normalize_explicit_person_binding(
+                self.subject_person_id,
+                self.identity_assurance,
+            )
+        else:
+            self.subject_person_id = ""
+            self.identity_assurance = ""
         validity_source = self.validity_status
         if validity_source == "active" and metadata.get("validity_status"):
             validity_source = metadata.get("validity_status")
@@ -294,6 +341,8 @@ class MemoryRecord:
             "confidence": self.confidence,
             "importance": self.importance,
             "owner_bot_id": self.owner_bot_id,
+            "subject_person_id": self.subject_person_id,
+            "identity_assurance": self.identity_assurance,
             "validity_status": self.validity_status,
             "valid_from": self.valid_from,
             "valid_to": self.valid_to,
@@ -353,6 +402,8 @@ class MemoryRecord:
             confidence=float(row_value(row, "confidence", 0.5) or 0.0),
             importance=float(row_value(row, "importance", 0.3) or 0.0),
             owner_bot_id=row_value(row, "owner_bot_id", ""),
+            subject_person_id=row_value(row, "subject_person_id", ""),
+            identity_assurance=row_value(row, "identity_assurance", ""),
             validity_status=row_value(row, "validity_status", "active"),
             valid_from=row_value(row, "valid_from", ""),
             valid_to=row_value(row, "valid_to", ""),

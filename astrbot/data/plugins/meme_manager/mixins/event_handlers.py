@@ -15,7 +15,14 @@ from PIL import Image as PILImage
 
 from astrbot.api import ToolSet, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, ResultContentType, filter
-from astrbot.api.message_components import Image, Plain
+from astrbot.api.message_components import (
+    At,
+    BaseMessageComponent,
+    ComponentType,
+    Image,
+    Plain,
+    Reply,
+)
 from astrbot.api.platform import MessageType
 from astrbot.api.provider import LLMResponse, ProviderRequest
 
@@ -24,7 +31,9 @@ from ..astrbot_compat import (
     MessageSession,
     get_astrbot_temp_path,
     get_image_chat_routing,
+    is_aiocqhttp_message_event,
     is_builtin_message_tool,
+    resolve_effective_persona_id,
 )
 from ..backend.delivery_history import DeliveryHistory
 from ..backend.meme_parser import MemeParser
@@ -39,6 +48,11 @@ from ..backend.packs.images import (
     DuplicateEmojiError,
     save_chat_upload_image,
 )
+from ..backend.packs.preview import (
+    PREVIEW_TARGET_PREFIX,
+    PREVIEW_TOOL,
+    discard_meme_tool_context,
+)
 from ..backend.packs.resolver import get_pack_paths, load_pack_category_mapping
 from ..backend.selection import SelectionTask, select_candidates
 from ..backend.semantic.models import (
@@ -51,6 +65,7 @@ from ..backend.semantic.query import (
     remember_candidates,
     search_memes_multi_pack,
     validate_selected_id,
+    validate_selected_ids,
 )
 from ..backend.semantic.query_builder import build_semantic_query
 from ..backend.semantic.storage import invalidate_semantic_metadata
@@ -64,6 +79,52 @@ LLM_REQUEST_ORIGIN_CHAT = "chat"
 LLM_REQUEST_ORIGIN_PLUGIN = "plugin"
 SEND_TOOL_PROMPT_MARKER_START = "<!-- meme_manager_send_tool:start -->"
 SEND_TOOL_PROMPT_MARKER_END = "<!-- meme_manager_send_tool:end -->"
+
+
+class _OneBotSticker(BaseMessageComponent):
+    """Represent a NapCat image segment at the adapter boundary."""
+
+    type: ComponentType = ComponentType.Image
+    file: str
+    sub_type: int = 1
+    summary: str = "[动画表情]"
+
+
+async def _prepare_qq_sticker_chain(
+    message: MessageChain, images: list[Image] | tuple[Image, ...]
+) -> MessageChain:
+    """Replace selected images just before aiocqhttp serializes the chain.
+
+    Args:
+        message: The final chain, including any reply and mention segments.
+        images: The exact image instances selected for sticker delivery.
+
+    Returns:
+        The adapted chain or the original chain for ordinary image delivery.
+    """
+    image_ids = {id(image) for image in images}
+    if not any(id(component) in image_ids for component in message.chain) or any(
+        id(component) not in image_ids
+        and not isinstance(component, (At, Reply))
+        and not (isinstance(component, Plain) and not component.text.strip())
+        for component in message.chain
+    ):
+        return message
+
+    try:
+        components = []
+        for component in message.chain:
+            if isinstance(component, Image) and id(component) in image_ids:
+                encoded = await component.convert_to_base64()
+                if not encoded:
+                    return message
+                # aiocqhttp forwards the fields of generic components via toDict().
+                component = _OneBotSticker(file=f"base64://{encoded}")
+            components.append(component)
+        return message.derive(components)
+    except Exception:
+        logger.warning("[meme_manager] Could not prepare QQ stickers", exc_info=True)
+        return message
 
 
 def normalize_trigger_scope(value: Any) -> str:
@@ -185,7 +246,10 @@ class EventHandlerMixin:
         Returns:
             当前回复是否可以发送所选表情。
         """
-        if event.get_extra("meme_manager_direct_send_attempted"):
+        if event.get_extra("meme_manager_direct_send_attempted") or (
+            getattr(self, "meme_tool_only", False)
+            and not event.get_extra("meme_manager_tool_only_fallback")
+        ):
             return False
         if not event.get_extra("meme_manager_outgoing_processing") and str(
             getattr(event, "unified_msg_origin", "")
@@ -197,29 +261,25 @@ class EventHandlerMixin:
             event.set_extra("meme_manager_send_probability_hit", decision)
         return bool(decision)
 
-    async def _mark_llm_request_origin_impl(self, event: AstrMessageEvent) -> None:
-        """在 AstrBot 构建默认请求前记录本轮 LLM 请求来源。"""
-        origin = (
-            LLM_REQUEST_ORIGIN_PLUGIN
-            if event.get_extra("provider_request") is not None
-            else LLM_REQUEST_ORIGIN_CHAT
-        )
+    async def _mark_llm_request_origin_impl(
+        self, event: AstrMessageEvent, *, origin: str | None = None
+    ) -> None:
+        """Record the request origin and install delivery observers once.
+
+        Args:
+            event: Message event shared by request and delivery hooks.
+            origin: Explicit origin when the waiting hook was bypassed. When
+                omitted, infer the origin before AstrBot builds its request.
+        """
+        if origin is None:
+            origin = (
+                LLM_REQUEST_ORIGIN_PLUGIN
+                if event.get_extra("provider_request") is not None
+                else LLM_REQUEST_ORIGIN_CHAT
+            )
         event.set_extra(LLM_REQUEST_ORIGIN_EXTRA_KEY, origin)
 
-        send_message = getattr(event, "send", None)
-        if callable(send_message) and not event.get_extra(
-            "meme_manager_delivery_observer_installed"
-        ):
-
-            async def send_observed(message, *args, **kwargs):
-                result = await send_message(message, *args, **kwargs)
-                await self._confirm_meme_delivery(
-                    event, getattr(message, "chain", []) or []
-                )
-                return result
-
-            event.send = send_observed
-            event.set_extra("meme_manager_delivery_observer_installed", True)
+        self._install_meme_delivery_observer(event)
 
         # AstrBot 对流式结果不会执行装饰钩子，因此要在代理开始消费
         # 响应流之前拦截该事件的发送过程。
@@ -262,6 +322,32 @@ class EventHandlerMixin:
 
             event.send_streaming = send_filtered_stream
             event.set_extra("meme_manager_stream_filter_installed", True)
+
+    def _install_meme_delivery_observer(self, event: AstrMessageEvent) -> None:
+        """Wrap this event's sends once to adapt and record selected images.
+
+        Args:
+            event: The event that owns the reply and its delivery state.
+        """
+        send_message = getattr(event, "send", None)
+        if not callable(send_message) or event.get_extra(
+            "meme_manager_delivery_observer_installed"
+        ):
+            return
+
+        async def send_observed(message, *args, **kwargs):
+            outgoing = message
+            stickers = event.get_extra("meme_manager_qq_reply_stickers")
+            if stickers and isinstance(message, MessageChain):
+                outgoing = await _prepare_qq_sticker_chain(message, stickers)
+            result = await send_message(outgoing, *args, **kwargs)
+            await self._confirm_meme_delivery(
+                event, getattr(message, "chain", []) or []
+            )
+            return result
+
+        event.send = send_observed
+        event.set_extra("meme_manager_delivery_observer_installed", True)
 
     def _scope_allows_llm_origin(self, event: AstrMessageEvent) -> bool:
         """判断当前配置是否允许处理该来源的 LLM 请求。"""
@@ -616,8 +702,15 @@ class EventHandlerMixin:
                 normalized.append(component)
         return normalized
 
-    def _clean_outgoing_plain_text(self, text: str) -> str:
-        cleaned = MemeParser.parse(text or "", strip_references=True).text
+    def _clean_outgoing_plain_text(self, event, text: str) -> str:
+        context = self._resolve_runtime_pack_context(event=event)
+        categories = runtime_category_mapping(context.get("category_mapping") or {})
+        cleaned = MemeParser.parse(
+            text or "",
+            categories,
+            semantic=self._semantic_mode_active(event),
+            strip_references=True,
+        ).text
         if self.content_cleanup_rule and self.content_cleanup_rule != r"&&[a-zA-Z]*&&":
             protected = _protected_reference_spans(cleaned)
             edits = [
@@ -832,9 +925,18 @@ class EventHandlerMixin:
         context = self._resolve_runtime_pack_context(event=event)
         if semantic and not self._semantic_mode_active(event):
             return images, temp_files
-        for selection in self._limit_meme_selection(selections, event):
+        limited_selections = self._limit_meme_selection(selections, event)
+        resolved_images = (
+            await asyncio.to_thread(
+                validate_selected_ids, event, limited_selections, context
+            )
+            if semantic and limited_selections
+            else {}
+        )
+        for selection in limited_selections:
             if semantic:
-                source = validate_selected_id(event, selection, context)
+                resolved = resolved_images.get(selection)
+                source = resolved[1] if resolved else None
             else:
                 files = self._get_category_meme_files(event, selection)
                 source = random.choice(files) if files else None
@@ -848,7 +950,10 @@ class EventHandlerMixin:
                 final_path = await asyncio.shield(conversion)
                 current = self._resolve_runtime_pack_context(event=event)
                 valid = (
-                    validate_selected_id(event, selection, current) == source
+                    await asyncio.to_thread(
+                        validate_selected_id, event, selection, current
+                    )
+                    == source
                     if semantic
                     else source in self._get_category_meme_files(event, selection)
                 )
@@ -935,27 +1040,10 @@ class EventHandlerMixin:
         event.set_extra("persona_id", "")
         event.persona_id = ""
         try:
-            manager = self.context.conversation_manager
-            cid = await manager.get_curr_conversation_id(event.unified_msg_origin)
-            conversation = (
-                await manager.get_conversation(event.unified_msg_origin, cid)
-                if cid
-                else None
+            event.set_extra(
+                "meme_manager_resolved_persona_id",
+                await resolve_effective_persona_id(self.context, event),
             )
-            (
-                persona_id,
-                _,
-                _,
-                _,
-            ) = await self.context.persona_manager.resolve_selected_persona(
-                umo=event.unified_msg_origin,
-                conversation_persona_id=getattr(conversation, "persona_id", None),
-                platform_name=event.get_platform_name(),
-                provider_settings=self.context.get_config(event.unified_msg_origin).get(
-                    "provider_settings", {}
-                ),
-            )
-            event.set_extra("meme_manager_resolved_persona_id", persona_id or "")
         except Exception:
             logger.warning("[meme_manager] 无法解析外发消息的目标人格", exc_info=True)
         context = self._resolve_runtime_pack_context(event=event)
@@ -1448,10 +1536,29 @@ class EventHandlerMixin:
     async def _inject_meme_prompt_impl(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        if not event.get_extra(LLM_REQUEST_ORIGIN_EXTRA_KEY):
+            # Without the waiting hook, absence of provider_request cannot prove
+            # this is a native chat request. Keep the plugin scope restriction.
+            await self._mark_llm_request_origin_impl(
+                event, origin=LLM_REQUEST_ORIGIN_PLUGIN
+            )
+            logger.info(
+                "[meme_manager] 请求缺少来源标记，按插件请求兜底处理，仍遵守触发范围限制；"
+                "触发范围=%s",
+                normalize_trigger_scope(getattr(self, "trigger_scope", None)),
+            )
         if not self._scope_allows_llm_origin(event):
+            logger.debug(
+                "[meme_manager] 跳过请求的表情处理：来源=%s，触发范围=%s，"
+                "当前触发范围不允许处理该来源",
+                event.get_extra(LLM_REQUEST_ORIGIN_EXTRA_KEY),
+                normalize_trigger_scope(getattr(self, "trigger_scope", None)),
+            )
             self._remove_meme_tool(req)
             self._remove_meme_tool(req, "send_meme")
+            self._remove_meme_tool(req, PREVIEW_TOOL)
             event.set_extra("meme_manager_send_tool_available", False)
+            event.set_extra("meme_manager_preview_available", False)
             req.system_prompt = self._strip_meme_prompt(req.system_prompt)
             event.set_extra("meme_manager_semantic_active", False)
             event.set_extra("meme_manager_semantic_mode", "")
@@ -1472,21 +1579,10 @@ class EventHandlerMixin:
             req.func_tool = local_tools
         event.set_extra("meme_manager_resolved_persona_id", None)
         try:
-            # 与 AstrBot 的会话覆盖和继承默认人格选择保持一致。
-            (
-                persona_id,
-                _,
-                _,
-                _,
-            ) = await self.context.persona_manager.resolve_selected_persona(
-                umo=event.unified_msg_origin,
-                conversation_persona_id=getattr(req.conversation, "persona_id", None),
-                platform_name=event.get_platform_name(),
-                provider_settings=self.context.get_config(event.unified_msg_origin).get(
-                    "provider_settings", {}
-                ),
+            event.set_extra(
+                "meme_manager_resolved_persona_id",
+                await resolve_effective_persona_id(self.context, event, req),
             )
-            event.set_extra("meme_manager_resolved_persona_id", persona_id or "")
         except Exception:
             logger.warning(
                 "无法解析表情选择使用的当前人格",
@@ -1515,48 +1611,73 @@ class EventHandlerMixin:
         )
         event.set_extra("meme_manager_send_tool_available", send_tool_available)
         search_tool = get_tool("search_memes") if callable(get_tool) else None
+        preview_tool = get_tool(PREVIEW_TOOL) if callable(get_tool) else None
+        preview_available = False
+        semantic_mode = event.get_extra("meme_manager_semantic_mode")
+        context = (
+            self._resolve_runtime_pack_context(event=event, req=req)
+            if send_tool_available
+            else {}
+        )
+        semantic_active = self._semantic_mode_active(event, include_direct=True)
+        if (
+            semantic_mode == "direct"
+            and search_tool is not None
+            and (
+                not send_tool_available
+                or not semantic_active
+                or event.get_extra("meme_manager_semantic_search_completed")
+            )
+        ):
+            self._remove_meme_tool(req)
+            search_tool = None
+        can_search = bool(search_tool and getattr(search_tool, "active", True))
         if send_tool_available:
-            context = self._resolve_runtime_pack_context(event=event, req=req)
             mapping = runtime_category_mapping(context.get("category_mapping") or {})
             catalog = {
                 key: str(description or "")[:1000]
                 for key, description in mapping.items()
                 if self._get_category_meme_files(event, key)
             }
-            semantic_send = bool(
-                self._semantic_mode_active(event)
-                and (
-                    (search_tool and getattr(search_tool, "active", True))
-                    or event.get_extra("meme_manager_semantic_candidates")
-                )
+            preview_available = bool(
+                catalog
+                and preview_tool
+                and getattr(preview_tool, "active", True)
+                and getattr(self, "preview_images_per_page", 0)
+                and self._reply_model_supports_tools(event, require_image_input=True)
             )
-            if catalog or semantic_send:
+            if catalog or semantic_active:
                 req.system_prompt += (
                     f"\n\n{SEND_TOOL_PROMPT_MARKER_START}\n"
                     "[主动发送表情工具]\n"
                     "用户要求发表情，或图片有助于表达回复时，可以调用 send_meme。\n"
+                    + (
+                        "需要看画面再选时，先调用 preview_memes 查看分类拼图。"
+                        "使用 send_meme 发送本轮拼图中选中的 preview:编号。拼图仅供选图。\n"
+                        if preview_available
+                        else ""
+                    )
                     + (
                         "按分类选图：将下方分类键作为 target，随机发送该分类的一张图片。\n"
                         if catalog
                         else ""
                     )
                     + (
-                        "按具体图片选图：先调用 search_memes，再将本轮候选的完整 ID 作为 target。\n"
-                        if semantic_send
-                        and search_tool
-                        and getattr(search_tool, "active", True)
+                        "需要查找图片时，先调用 search_memes，再将选中图片的 ID 作为 target。\n"
+                        if semantic_active and can_search
                         else ""
                     )
                     + (
-                        "本轮已有候选时，可以直接将候选的完整 ID 作为 target。\n"
-                        if semantic_send
-                        and event.get_extra("meme_manager_semantic_candidates")
+                        "已知当前表情包内的图片 ID 时，可以直接将它作为 target。\n"
+                        if semantic_active
                         else ""
                     )
                     + "每次成功调用发送一张图片，由你按对话需要决定调用次数。"
                     "工具发送独立于自动配图的概率和数量限制。"
                     "目标校验通过后，本轮图片交由工具发送流程处理。"
                     "send_meme 返回 ok=true、status=sent 时，表示平台适配器已完成发送。"
+                    "历史发送结果可用于回答刚才发了什么。"
+                    "用户要求再发时应发起新的调用，只能根据本轮工具结果确认发送。"
                     "分类及描述作为选图参考数据，面向用户的回复围绕对话内容自然表达。\n"
                     + (
                         "[可用分类]\n" + json.dumps(catalog, ensure_ascii=False)
@@ -1565,11 +1686,9 @@ class EventHandlerMixin:
                     )
                     + (
                         "\n标签与工具二选一：使用其中一种方式完成本轮配图。"
-                        if not self.emotion_llm_enabled
-                        and (
-                            event.get_extra("meme_manager_semantic_mode") == "tool"
-                            or catalog
-                        )
+                        if not getattr(self, "meme_tool_only", False)
+                        and not self.emotion_llm_enabled
+                        and (semantic_mode == "tool" or catalog)
                         else ""
                     )
                     + f"\n{SEND_TOOL_PROMPT_MARKER_END}"
@@ -1579,14 +1698,17 @@ class EventHandlerMixin:
                 event.set_extra("meme_manager_send_tool_available", False)
         if not send_tool_available and send_tool is not None:
             self._remove_meme_tool(req, "send_meme")
+        event.set_extra("meme_manager_preview_available", preview_available)
+        if not preview_available and preview_tool is not None:
+            self._remove_meme_tool(req, PREVIEW_TOOL)
         direct_search = bool(
             send_tool_available
-            and event.get_extra("meme_manager_semantic_mode") == "llm"
-            and search_tool
-            and getattr(search_tool, "active", True)
+            and semantic_active
+            and semantic_mode in {"direct", "llm"}
+            and can_search
         )
         event.set_extra("meme_manager_direct_search_available", direct_search)
-        if event.get_extra("meme_manager_semantic_mode") == "llm" and not direct_search:
+        if semantic_mode == "llm" and not direct_search:
             self._remove_meme_tool(req)
         if not self.emotion_llm_enabled:
             return
@@ -1651,11 +1773,12 @@ class EventHandlerMixin:
                         if provider is None:
                             raise ValueError("Reply provider is unavailable")
                         if req.image_urls:
-                            model_config = (
-                                self.context.get_config(event.unified_msg_origin)
-                                .get("agent_runner", {})
-                                .get("config", {})
-                                .get("model", {})
+                            config = self.context.get_config(event.unified_msg_origin)
+                            runner_config = config.get(
+                                "agent", config.get("agent_runner", {})
+                            )
+                            model_config = runner_config.get("config", {}).get(
+                                "model", {}
                             )
                             fallback_ids = model_config.get("fallback_provider_ids", [])
                             if fallback_ids:
@@ -1967,6 +2090,12 @@ class EventHandlerMixin:
         """处理 LLM 响应，识别表情"""
 
         if not self._scope_allows_llm_origin(event):
+            logger.debug(
+                "[meme_manager] 跳过响应的表情处理：来源=%s，触发范围=%s，"
+                "当前触发范围不允许处理该来源",
+                event.get_extra(LLM_REQUEST_ORIGIN_EXTRA_KEY) or "未标记",
+                normalize_trigger_scope(getattr(self, "trigger_scope", None)),
+            )
             return
         if not response or not response.completion_text:
             return
@@ -1981,7 +2110,9 @@ class EventHandlerMixin:
         if not event.get_extra("meme_manager_outgoing_processing") and str(
             getattr(event, "unified_msg_origin", "")
         ) in (event.get_extra("meme_manager_tool_message_targets") or ()):
-            response.completion_text = self._clean_outgoing_plain_text(text).strip()
+            response.completion_text = self._clean_outgoing_plain_text(
+                event, text
+            ).strip()
             event.set_extra("found_emotions", [])
             event.set_extra("meme_manager_semantic_selected_ids", [])
             return
@@ -2023,7 +2154,10 @@ class EventHandlerMixin:
         clean_text = parser.feed(text) + parser.finish()
         found_emotions = parser.selections
 
-        if event.get_extra("meme_manager_direct_send_attempted"):
+        if event.get_extra("meme_manager_direct_send_attempted") or (
+            getattr(self, "meme_tool_only", False)
+            and not event.get_extra("meme_manager_tool_only_fallback")
+        ):
             found_emotions = []
         elif self.emotion_llm_enabled:
             # 仅由回复后选择器决定选择结果，包括主动放弃。
@@ -2069,7 +2203,7 @@ class EventHandlerMixin:
         logger.info(f"[meme_manager] 去重后的最终表情列表: {filtered_emotions}")
 
         if getattr(self, "filter_all_tags", False):
-            clean_text = self._clean_outgoing_plain_text(clean_text)
+            clean_text = self._clean_outgoing_plain_text(event, clean_text)
         response.completion_text = clean_text.strip()
         if filtered_emotions and not response.completion_text:
             # 保留消息链，让 AstrBot 在空消息正文下仍进入装饰阶段；
@@ -2100,19 +2234,30 @@ class EventHandlerMixin:
     async def _resp_semantic_impl(
         self, event: AstrMessageEvent, response: LLMResponse, text: str
     ):
-        """清理语义图片标记并记录本轮经过候选校验的精确 ID。"""
+        """清理语义图片标记并记录有效的图片 ID。"""
         pack_context = self._resolve_runtime_pack_context(event=event)
         selected_ids: list[str] = []
 
         parser = self._make_meme_parser((), semantic=True)
         clean_text = parser.feed(text or "") + parser.finish()
         referenced_ids = parser.selections
+        resolved_images = (
+            await asyncio.to_thread(
+                validate_selected_ids, event, referenced_ids, pack_context
+            )
+            if referenced_ids
+            else {}
+        )
+        selected_entries = set()
         for value in referenced_ids:
-            if validate_selected_id(event, value, pack_context):
-                if value not in selected_ids:
-                    selected_ids.append(value)
-            else:
-                logger.warning("忽略不在本轮候选中的语义图片 ID: %s", value)
+            resolved = resolved_images.get(value)
+            if resolved is None:
+                logger.warning("无法在当前会话图包中定位有效的语义图片 ID: %s", value)
+                continue
+            entry_id, _ = resolved
+            if entry_id not in selected_entries:
+                selected_entries.add(entry_id)
+                selected_ids.append(value)
         if selected_ids:
             logger.info("[meme_manager] 已选择语义表情：%s", selected_ids)
         else:
@@ -2120,7 +2265,7 @@ class EventHandlerMixin:
         event.set_extra("meme_manager_semantic_selected_ids", selected_ids)
         event.set_extra("found_emotions", None)
         if getattr(self, "filter_all_tags", False):
-            clean_text = self._clean_outgoing_plain_text(clean_text)
+            clean_text = self._clean_outgoing_plain_text(event, clean_text)
         response.completion_text = clean_text.strip()
         if selected_ids and not response.completion_text:
             if response.result_chain is None:
@@ -2159,7 +2304,7 @@ class EventHandlerMixin:
                     original_chain
                 ):
                     if isinstance(component, Plain):
-                        cleaned = self._clean_outgoing_plain_text(component.text)
+                        cleaned = self._clean_outgoing_plain_text(event, component.text)
                         if cleaned.strip():
                             cleaned_components.append(Plain(cleaned.strip()))
                     else:
@@ -2184,9 +2329,20 @@ class EventHandlerMixin:
                     event, ids or emotions, semantic=bool(ids)
                 )
                 if images:
-                    mixed = not cleaned_components or (
-                        self.enable_mixed_message
-                        and random.randint(1, 100) <= self.mixed_message_probability
+                    qq_stickers = all(
+                        isinstance(component, (At, Reply))
+                        for component in cleaned_components
+                    ) and is_aiocqhttp_message_event(event)
+                    if qq_stickers:
+                        self._install_meme_delivery_observer(event)
+                        event.set_extra("meme_manager_qq_reply_stickers", tuple(images))
+                    mixed = (
+                        qq_stickers
+                        or not cleaned_components
+                        or (
+                            self.enable_mixed_message
+                            and random.randint(1, 100) <= self.mixed_message_probability
+                        )
                     )
                     if mixed:
                         cleaned_components = self._merge_components_with_images(
@@ -2222,6 +2378,8 @@ class EventHandlerMixin:
             logger.exception("发送表情图片失败：%s", e)
         finally:
             event.set_extra("meme_manager_pending_images", None)
+            if event.get_extra("meme_manager_qq_reply_stickers"):
+                event.set_extra("meme_manager_qq_reply_stickers", None)
 
             # 清理临时文件
             temp_files = event.get_extra("meme_manager_temp_files")
@@ -2318,7 +2476,9 @@ class EventHandlerMixin:
                 for selected_id in self._limit_meme_selection(
                     semantic_selected_ids, event
                 ):
-                    image_path = validate_selected_id(event, selected_id, pack_context)
+                    image_path = await asyncio.to_thread(
+                        validate_selected_id, event, selected_id, pack_context
+                    )
                     if image_path is None:
                         continue
                     final_path = await asyncio.to_thread(
@@ -2375,7 +2535,7 @@ class EventHandlerMixin:
 
         Args:
             event: 工具已通过请求过滤的当前聊天事件。
-            target: 确切的绑定分类，或本轮检索到的候选 ID。
+            target: 当前绑定图包的分类、图片 ID 或预览编号。
 
         Returns:
             JSON，表示适配器已确认的发送结果或稳定失败原因。
@@ -2402,15 +2562,41 @@ class EventHandlerMixin:
                 {
                     "ok": False,
                     "reason": "invalid_target",
-                    "instruction": "请将当前可用的分类键或本轮候选的完整 ID 作为 target。",
+                    "instruction": "请将当前可用的分类键或图片 ID 作为 target。",
                 }
             )
         context = self._resolve_runtime_pack_context(event=event)
         semantic = target.startswith("meme:")
-        if semantic:
-            if not self._semantic_mode_active(event):
+        preview = target.startswith(PREVIEW_TARGET_PREFIX)
+        original_bytes = None
+        if preview:
+            snapshot = event.get_extra("meme_manager_preview_candidates")
+            number = target.removeprefix(PREVIEW_TARGET_PREFIX)
+            if not snapshot or not re.fullmatch(r"[1-9][0-9]{0,18}", number):
+                return json.dumps({"ok": False, "reason": "invalid_preview_candidate"})
+            pack_ids, category, candidates = snapshot
+            candidate = candidates.get(int(number))
+            if not candidate:
+                return json.dumps({"ok": False, "reason": "invalid_preview_candidate"})
+            source, digest = candidate
+            try:
+                if (
+                    context.get("pack_ids") != pack_ids
+                    or source.is_symlink()
+                    or source not in self._get_category_meme_files(event, category)
+                ):
+                    return json.dumps({"ok": False, "reason": "candidate_changed"})
+                original_bytes = await asyncio.to_thread(source.read_bytes)
+                if hashlib.sha256(original_bytes).hexdigest() != digest:
+                    return json.dumps({"ok": False, "reason": "candidate_changed"})
+            except OSError:
+                return json.dumps({"ok": False, "reason": "candidate_changed"})
+        elif semantic:
+            if not self._semantic_mode_active(event, include_direct=True):
                 return json.dumps({"ok": False, "reason": "semantic_unavailable"})
-            source = validate_selected_id(event, target, context)
+            source = await asyncio.to_thread(
+                validate_selected_id, event, target, context
+            )
             if source is None:
                 if event.get_extra("meme_manager_semantic_candidates"):
                     instruction = (
@@ -2455,27 +2641,45 @@ class EventHandlerMixin:
         final_path = str(source)
         conversion = None
         try:
-            conversion = asyncio.create_task(
-                asyncio.to_thread(self._convert_to_gif, str(source))
-            )
-            final_path = await asyncio.shield(conversion)
+            if original_bytes is None:
+                conversion = asyncio.create_task(
+                    asyncio.to_thread(self._convert_to_gif, str(source))
+                )
+                final_path = await asyncio.shield(conversion)
             current = self._resolve_runtime_pack_context(event=event)
             if current.get("pack_ids") != context.get("pack_ids") or (
-                validate_selected_id(event, target, current) != source
+                await asyncio.to_thread(validate_selected_id, event, target, current)
+                != source
                 if semantic
                 else source not in self._get_category_meme_files(event, category)
             ):
                 return json.dumps({"ok": False, "reason": "candidate_changed"})
-            image = Image.fromFileSystem(final_path)
+            image = (
+                Image.fromBytes(original_bytes)
+                if original_bytes is not None
+                else Image.fromFileSystem(final_path)
+            )
             self._track_prepared_meme(
                 event,
                 image,
                 source,
                 category=category,
-                candidate_id=target if semantic else "",
+                candidate_id=target if semantic or preview else "",
             )
             await self._send_meme_image(event, image)
-            return json.dumps({"ok": True, "status": "sent", "sent_count": 1})
+            if run_context := event.get_extra("meme_manager_tool_context"):
+                if event.get_extra("meme_manager_preview_candidates"):
+                    discard_meme_tool_context(run_context.messages, preview_only=True)
+                    event.set_extra("meme_manager_preview_candidates", None)
+            result = {
+                "ok": True,
+                "status": "sent",
+                "sent_count": 1,
+                "category": category,
+            }
+            if preview:
+                result["preview_number"] = int(number)
+            return json.dumps(result, ensure_ascii=False)
         except asyncio.CancelledError:
             # 取消等待无法停止转换线程；允许本次工具调用完成取消前，
             # 先回收转换输出。
@@ -2508,6 +2712,11 @@ class EventHandlerMixin:
         image = await self._ensure_image_send_format(image)
         self._alias_prepared_meme(event, original, image)
         platform_name = event.get_platform_name()
+        if platform_name == "aiocqhttp" and is_aiocqhttp_message_event(event):
+            message = await _prepare_qq_sticker_chain(MessageChain([image]), [image])
+            await event.send(message)
+            await self._confirm_meme_delivery(event, [image])
+            return
         if platform_name in {"gewechat", "webchat"}:
             await event.send(MessageChain([image]))
             await self._confirm_meme_delivery(event, [image])

@@ -785,6 +785,7 @@ class PrivateCompanionPageApi(
         async def wake_when_due() -> None:
             try:
                 await asyncio.sleep(max(0.0, float(scheduled_ts) - time.time()))
+                logger.info("主动消息链路测试到点唤醒: user=%s", user_key)
                 await kicker()
             except asyncio.CancelledError:
                 raise
@@ -804,7 +805,16 @@ class PrivateCompanionPageApi(
             label=f"troubleshooting_proactive_{user_key[:40]}",
         )
         if task is None:
-            return None
+            # A page API lifecycle may already be closing while the operator
+            # presses the test button.  The diagnostic still owns one short
+            # timer; losing it leaves the receipt pending forever.
+            try:
+                task = asyncio.create_task(
+                    wake_when_due(),
+                    name=f"troubleshooting_proactive_{user_key[:40]}",
+                )
+            except RuntimeError:
+                return None
         tasks[user_key] = task
         return task
 
@@ -1140,6 +1150,23 @@ class PrivateCompanionPageApi(
             logger.error("忽略日历候选失败: %s", self._single_line(exc, 180), exc_info=True)
             return self._exception_error("忽略候选失败")
 
+    async def get_logs(self) -> dict[str, Any]:
+        """Return the bounded in-memory plugin log tail."""
+        from .log_buffer import snapshot
+
+        level = self._single_line(request.args.get("level"), 16).upper()
+        query = self._single_line(request.args.get("q"), 120)
+        try:
+            limit = int(request.args.get("limit") or 200)
+        except (TypeError, ValueError):
+            limit = 200
+        try:
+            before = int(request.args.get("before")) if request.args.get("before") else None
+        except (TypeError, ValueError):
+            before = None
+        rows, next_before = snapshot(level=level, query=query, limit=limit, before=before)
+        return self._ok({"logs": rows, "next_before": next_before})
+
     async def get_calendar(self) -> dict[str, Any]:
         try:
             start, end = self._calendar_page_range()
@@ -1246,6 +1273,7 @@ class PrivateCompanionPageApi(
         routes = [
             *self.context_editor.route_bindings(),
             ("/overview", self.get_overview, ["GET"], "Private Companion Page overview"),
+            ("/logs", self.get_logs, ["GET"], "Private Companion Page bounded logs"),
             ("/calendar", self.get_calendar, ["GET"], "Private Companion Page long-lived calendar"),
             ("/calendar/conflicts", self.get_calendar_conflicts, ["GET"], "Private Companion Page calendar conflicts"),
             ("/calendar/preview", self.preview_calendar, ["POST"], "Private Companion Page preview calendar record"),
@@ -1273,6 +1301,7 @@ class PrivateCompanionPageApi(
             ("/user/identity/delete", self.delete_unified_person, ["POST"], "Private Companion Page archived person physical purge preview/apply"),
             ("/user/identity/pending", self.update_pending_identity_review, ["POST"], "Private Companion Page defer/restore pending identity review"),
             ("/user/identity/merge-preview", self.preview_unified_identity_merge, ["POST"], "Private Companion Page unified person merge preview"),
+            ("/user/identity/merge", self.merge_unified_identity, ["POST"], "Private Companion Page unified person merge execute"),
             ("/groups", self.list_groups, ["GET"], "Private Companion Page groups"),
             ("/group", self.get_group, ["GET"], "Private Companion Page group detail"),
             ("/group/update", self.update_group, ["POST"], "Private Companion Page update group"),
@@ -7217,16 +7246,6 @@ class PrivateCompanionPageApi(
                 "检查服务和任务队列；若服务本身较慢，可适当提高该测试的超时后重试。",
             ),
             (
-                # 上游「拒绝访问」：本机生图服务在即梦返回 401/50400 时回 403，
-                # 插件归类成 provider_access_denied。这类失败重试无用（多为额度用尽或
-                # 能力未开通），必须和「上游临时抖动」分开，否则排障会让人反复重试。
-                "provider_access_denied",
-                "上游拒绝访问",
-                False,
-                ("provider_access_denied", "access denied", "50400", "api forbidden", "上游拒绝"),
-                "上游拒绝了这次调用（多为账号额度用尽或能力未开通）；先查账号额度与资质，额度恢复前不要反复重试。",
-            ),
-            (
                 "authentication",
                 "鉴权失败",
                 False,
@@ -8925,30 +8944,16 @@ class PrivateCompanionPageApi(
                         self._single_line(exc, 160),
                     )
         prompt_text = self._single_line(payload.get("prompt"), 600)
-        # 排障测试的兜底提示词必须跟随面板里配置的画风，不能写死「真实摄影风格」：
-        # 参考图是二次元时，写死的写实风格词会让模型一半画二次元、一半画写实手臂。
-        style_name, style_instruction = "默认", ""
-        style_getter = getattr(self.plugin, "_get_photo_style_instruction", None)
-        if callable(style_getter):
-            try:
-                style_name, style_instruction = style_getter()
-            except Exception as exc:  # noqa: BLE001
-                logger.info("排障测试画风解析失败: %s", self._single_line(exc, 160))
-                style_name, style_instruction = "默认", ""
-        style_phrase = f"{self._single_line(style_instruction, 120)}，" if style_instruction else ""
         if not prompt_text and workflow_kind in {"selfie", "portrait", "自拍", "人像"}:
             if reference_image_path:
                 prompt_text = (
-                    # 手部 A/B（2026-10-16，各 n=3）：写「举着手机自拍」总分 44.67，
-                    # 写「手机架起来、双手空闲可见」49.67（头身比/anatomy 也更好），
-                    # 所以排障自拍改成双手空闲的构图。
-                    "排障测试自拍图，保持参考图中的人物身份和外观一致，手机架在无标识的小三脚架上定时自拍、双手空闲自然可见，"
-                    f"自然室内光，画面干净清晰，{style_phrase}不包含文字水印"
+                    "排障测试自拍图，保持参考图中的人物身份和外观一致，手机随手自拍构图，"
+                    "自然室内光，画面干净清晰，真实摄影风格，不包含文字水印"
                 )
             else:
                 prompt_text = (
                     "排障测试自拍图，一名角色面向镜头，手机随手自拍构图，"
-                    f"自然室内光，画面干净清晰，{style_phrase}不包含文字水印"
+                    "自然室内光，画面干净清晰，真实摄影风格，不包含文字水印"
                 )
         if not prompt_text:
             role_appearance = self._troubleshooting_role_appearance_prompt()
@@ -8956,13 +8961,13 @@ class PrivateCompanionPageApi(
                 prompt_text = (
                     f"画面主体是这个角色：{role_appearance}。"
                     "角色面向镜头，手举一个简洁的小牌子，牌子上只有一个绿色对钩符号，"
-                    f"室内日常背景，画面干净清晰，构图自然，{style_phrase}统一画风；"
+                    "室内日常背景，画面干净清晰，构图自然，真实摄影或精致插画质感；"
                     "不要出现其他文字、水印、额外人物或变形手。"
                 )
             else:
                 prompt_text = (
                     "排障测试图，一枚小小的绿色对勾贴纸放在白色桌面上，旁边有柔和台灯光，"
-                    "画面干净清晰，不包含人物、不包含文字水印"
+                    "画面干净清晰，真实摄影风格，不包含人物、不包含文字水印"
                 )
         started = time.time()
         diagnostics = self._image_generation_timeout_diagnostics(
@@ -15356,6 +15361,50 @@ class PrivateCompanionPageApi(
                     sync_targets()
                     self.plugin._save_data_sync(sections={"users"})
 
+            # The guide's first step is an explicit administrator decision to
+            # make these private targets the companion recipients.  Materialize
+            # that decision before the final proactive test: target_user_ids is
+            # only a config source, and an auto-created profile otherwise keeps
+            # proactive_daily_limit=0 (so the test reports "对象未启用").
+            if proactive_private and target_ids:
+                async with self.plugin._data_lock:
+                    for index, user_id in enumerate(target_ids):
+                        getter = getattr(self.plugin, "_get_user", None)
+                        user = getter(user_id) if callable(getter) else None
+                        if not isinstance(user, dict):
+                            continue
+                        user["enabled"] = True
+                        user["target_user"] = True
+                        user["manual_enabled"] = True
+                        user["manual_disabled"] = False
+                        if index == 0:
+                            user["relationship_role"] = "owner"
+                        user["proactive_daily_limit"] = max(
+                            1,
+                            min(
+                                30,
+                                _safe_int(settings.get("max_daily_messages"), 8, 0, 30)
+                                or 8,
+                            ),
+                        )
+                        updater = getattr(self.plugin, "_req036_update_capabilities", None)
+                        if callable(updater):
+                            updater(
+                                user,
+                                {
+                                    "private_companion_enabled": True,
+                                    "proactive_private_enabled": True,
+                                },
+                                actor_id="setup_guide",
+                                reason_code="setup_guide_target_grant",
+                            )
+                        ensure_umo = getattr(self.plugin, "_ensure_private_user_umo", None)
+                        if callable(ensure_umo):
+                            ensure_umo(user_id, user)
+                    if callable(sync_targets):
+                        sync_targets()
+                    self.plugin._save_data_sync(sections={"users"})
+
             worldbook_saved = False
             if worldbook_should_save:
                 async with self.plugin._data_lock:
@@ -20186,11 +20235,11 @@ class PrivateCompanionPageApi(
             return ""
         if re.search(r"<t{2,}s\b[^>]*>.*?</t{2,}s>", source, flags=re.IGNORECASE | re.DOTALL):
             outside = re.sub(r"<t{2,}s\b[^>]*>.*?</t{2,}s>", "", source, flags=re.IGNORECASE | re.DOTALL)
-            outside = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", outside, flags=re.IGNORECASE).strip()
+            outside = re.sub(r"</?t{2,}s\b[^>]*>", "", outside, flags=re.IGNORECASE).strip()
             if re.search(r"[\u4e00-\u9fff]", outside):
                 source = outside
             else:
-                source = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", source, flags=re.IGNORECASE)
+                source = re.sub(r"</?t{2,}s\b[^>]*>", "", source, flags=re.IGNORECASE)
         if re.search(r"[\u3040-\u30ff]", source) and re.search(r"[\u4e00-\u9fff]", source):
             units = re.findall(r".*?[。！？!?…~～]+|.+$", source, flags=re.DOTALL)
             kept = [unit.strip() for unit in units if unit.strip() and not re.search(r"[\u3040-\u30ff]", unit)]
@@ -27299,7 +27348,7 @@ class PrivateCompanionPageApi(
             return re.sub(r"[^A-Za-z0-9_:-]+", "_", text)[:80]
         if text.isdigit():
             return text
-        return re.sub(r"[^A-Za-z0-9_:-]+", "_", text)[:80]
+        return re.sub(r"[^A-Za-z0-9_.:@-]+", "_", text)[:80]
 
     def _worldbook_member_id_valid(self, user_id: str, *, allow_opaque: bool = False) -> bool:
         if user_id.isdigit():
@@ -27352,12 +27401,10 @@ class PrivateCompanionPageApi(
                 platform_profile = platform_getter(kind=target_platform)
             except Exception:
                 platform_profile = {}
-        allow_opaque = bool(
-            user_id
-            and user_id in target_ids
-            and isinstance(platform_profile, dict)
-            and platform_profile.get("kind") == "qq_official"
-        )
+        # Any explicitly configured target is a trusted node key.  Personal
+        # WeChat uses an openid such as ``o9...@im.wechat``; it is opaque and
+        # must not be rejected just because the adapter kind is not QQ Official.
+        allow_opaque = bool(user_id and user_id in target_ids)
         return self._worldbook_member_id_valid(
             user_id,
             allow_opaque=allow_opaque or self._worldbook_known_opaque_member_id(user_id),

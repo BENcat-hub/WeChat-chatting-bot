@@ -1,0 +1,97 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "启用世界状态注入",
+    "default": true
+  },
+  "world_sessions": {
+    "type": "list",
+    "description": "生效会话（支持通配符），留空=全部",
+    "default": []
+  },
+  "default_place": {
+    "type": "string",
+    "description": "默认地点（卧室/客厅/厨房/浴室/阳台/玄关）",
+    "default": "卧室"
+  },
+  "default_wearing": {
+    "type": "string",
+    "description": "默认穿着",
+    "default": "日常便装"
+  },
+  "city": {
+    "type": "string",
+    "description": "所在城市（查真实天气用，英文或拼音更准）",
+    "default": ""
+  },
+  "weather_enabled": {
+    "type": "bool",
+    "description": "是否把窗外实时天气写进世界状态",
+    "default": true
+  },
+  "allow_self_move": {
+    "type": "bool",
+    "description": "允许她自己走动（回复里说去了哪间就真的换房间）",
+    "default": true
+  },
+  "reply_attempts": {
+    "type": "int",
+    "description": "送礼/换装/走动的角色内回应重试次数",
+    "default": 2
+  },
+  "city_label": {
+    "type": "string",
+    "default": "",
+    "description": "显示在提示里的地名（留空则用 city）"
+  },
+  "gift_delivery": {
+    "type": "string",
+    "default": "hand",
+    "description": "礼物怎么到她手里：hand=你当面递给她（默认）；parcel=快递到门口她自己拆；random=随机"
+  },
+  "gift_wear_window_minutes": {
+    "type": "int",
+    "description": "送衣后多少分钟内她会自己换上",
+    "default": 120
+  },
+  "reply_budget_seconds": {
+    "type": "int",
+    "description": "/礼物 /穿 这类代答总共最多花多少秒",
+    "default": 70
+  },
+  "smart_actions": {
+    "type": "bool",
+    "description": "小模型兜底：正则没认出的换装/移动/收纳，用一次极短调用解析",
+    "default": true
+  },
+  "action_timeout": {
+    "type": "float",
+    "description": "小模型解析超时（秒）",
+    "default": 10.0
+  },
+  "activity_enabled": {
+    "type": "bool",
+    "description": "没在跟你说话时，她自己也会做点小事（看书、收拾、煮面）",
+    "default": true
+  },
+  "activity_gap_minutes": {
+    "type": "int",
+    "description": "两件小事之间至少隔多少分钟（5–180）",
+    "default": 25
+  },
+  "activity_done_keep": {
+    "type": "int",
+    "description": "记住最近做完的几件小事（1–10）",
+    "default": 8
+  },
+  "life_v2": {
+    "type": "bool",
+    "description": "本地日程、房间物件、关系、虚构周期",
+    "default": true
+  },
+  "state_shards": {
+    "type": "bool",
+    "description": "超过 200 会话时生成可验证的分片索引，保留旧插件兼容平面存储",
+    "default": false
+  }
+}

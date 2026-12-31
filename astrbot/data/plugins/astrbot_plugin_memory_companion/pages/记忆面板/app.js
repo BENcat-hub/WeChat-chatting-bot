@@ -1,433 +1,66 @@
-const API = "/astrbot_plugin_memory_companion/page";
+/* ============================================================
+   记忆面板 · 我会牢牢记住你 · UI v2
+   核心层：API / 状态 / 路由 / 主题 / 骨架
+   ============================================================ */
+"use strict";
+
+// Keep the fallback on AstrBot's authenticated extension API.  The legacy
+// /api/plug route is available across dashboard versions and does not depend
+// on a dashboard cookie inside mobile WebViews; the page bridge remains the
+// preferred transport when the page is embedded by AstrBot.
+const API = "/api/plug/astrbot_plugin_memory_companion/page";
 const PAGE_ENDPOINT_PREFIX = "page";
-const UI_CONTRACT_VERSION = "memory.page.ui.v2";
-const UI_DYNAMIC_ENDPOINTS = new Set([
-  "/companion/personal-photo-data",
-  "/maintenance/audit/apply",
-  "/maintenance/audit/rollback",
-]);
 const TRANSPARENT_IMAGE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+const THEME_KEY = "memory_companion_theme";
+const NAV_KEY = "memory_companion_nav";
+const MODE_KEY = "memory_companion_mode";
+const PALETTE_KEY = "memory_companion_palette";
 
-const VIEWS = {
-  objects: { title: "知识图谱", hint: "查看关系边、跨窗口线程、时间线、记忆节点和互动协同概览。" },
-  film: { title: "群聊记忆", hint: "查看群聊范围内可召回、可管理的结构化记忆。顶部开关作用于所有群聊窗口；单个窗口请到权限拓扑设置。" },
-  microscope: { title: "记忆显微镜", hint: "对比全库管理检索与指定会话中的实际召回和过滤。" },
-  relations: { title: "用户档案与记忆", hint: "按用户统一查看私聊、画像、偏好、称呼和关系记忆。顶部开关作用于所有私聊窗口；单个窗口请到权限拓扑设置。" },
-  review: { title: "个人记忆", hint: "查看 Bot 自身的每日生活日程、相册、主观记忆和细化片段。" },
-  archive: { title: "维护 / 迁移 / 配置", hint: "执行维护、迁移、清理和导入修复。" },
-  maintain: { title: "私聊记忆", hint: "查看私聊范围内的对话、偏好、事实和稳定记忆。顶部开关作用于所有私聊窗口；单个窗口请到权限拓扑设置。" },
-};
+/* ------------------------------------------------------------
+   基础工具
+   ------------------------------------------------------------ */
+const $ = (sel, root) => (root || document).querySelector(sel);
+const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 
-const PERSONAL_MEMORY_VIEW = {
-  available: {
-    title: "个人记忆",
-    hint: "查看 Bot 自身的每日生活日程、相册、主观记忆和细化片段。",
-    small: "日程 · 相册 · 主观",
-  },
-  unavailable: {
-    title: "个人记忆不可用",
-    hint: "需要安装并启用主动陪伴插件后，才能查看 Bot 自身的日程与细化。",
-    small: "需要陪伴插件",
-  },
-  error: {
-    title: "个人记忆检测失败",
-    hint: "陪伴插件状态暂时无法读取，请查看错误并重试。",
-    small: "检测失败 · 可重试",
-  },
-};
-
-const SECONDARY_NAV = {
-  objects: [
-    { id: "overview", label: "图谱总览", sublabel: "关系、线程与时间线", badge: "总览" },
-    { id: "relations", label: "图谱边", sublabel: "人物、话题、事实与记忆关联", badge: "图谱" },
-    { id: "threads", label: "跨窗口线程", sublabel: "不同私聊/群聊之间的待办线索", badge: "线程" },
-    { id: "timeline", label: "时间线", sublabel: "最近记录的事件节点", badge: "时间" },
-    { id: "persona", label: "互动协同", sublabel: "表达权威 · 记忆触动 · 情绪连续性", badge: "协同" },
-  ],
-  microscope: [
-    { id: "query", label: "召回测试", sublabel: "输入一句话模拟检索", badge: "测试" },
-    { id: "hits", label: "命中记忆", sublabel: "查看检索结果", badge: "命中" },
-    { id: "blocked", label: "过滤原因", sublabel: "查看被挡下的记忆", badge: "过滤" },
-  ],
-  archive: [
-    { id: "maintenance", label: "维护 / 迁移 / 清理", sublabel: "维护、修复、导入与清理", badge: "维护" },
-    { id: "conversation-import", label: "历史聊天导入", sublabel: "QQ 直读、文件与最近任务", badge: "导入" },
-    { id: "core-memory", label: "核心记忆", sublabel: "常驻规则、边界、偏好与事实", badge: "核心" },
-    { id: "config:core_memory", label: "核心记忆参数", sublabel: "启用状态、块数与字数预算", badge: "参数" },
-    { id: "config:memory_capture", label: "记忆捕获", sublabel: "记录用户消息与稳定事实", badge: "捕获" },
-    { id: "config:memory_summary", label: "长期总结", sublabel: "私聊 / 群聊模型与阈值", badge: "总结" },
-    { id: "config:historical_chat_import", label: "导入参数", sublabel: "QQ 分页与分段上限", badge: "参数" },
-    { id: "config:conversation_memory", label: "连续对话", sublabel: "群聊片段与低信息保护", badge: "连续" },
-    { id: "retrieval", label: "检索召回", sublabel: "候选、Embedding、Rerank", badge: "召回" },
-    { id: "config:memory_injection", label: "记忆注入", sublabel: "注入数量、字数与日志", badge: "注入" },
-    { id: "config:context_orchestration", label: "注入编排", sublabel: "分槽调度与当前状态保护", badge: "编排" },
-    { id: "config:private_companion_bridge", label: "记忆插件协同", sublabel: "与陪伴插件桥接、去重和清理提示", badge: "联动" },
-    { id: "config:visibility", label: "可见性", sublabel: "跨窗口默认边界", badge: "权限" },
-    { id: "topology", label: "权限拓扑", sublabel: "可视化记忆权限矩阵", badge: "拓扑" },
-    { id: "config:knowledge_graph", label: "图谱关联", sublabel: "节点、边与检索扩展", badge: "图谱" },
-    { id: "config:memory_tools", label: "主动工具", sublabel: "回忆、记住、陪伴笔记", badge: "工具" },
-    { id: "config:maintenance", label: "维护策略", sublabel: "备份、保留与自然衰减", badge: "维护" },
-    { id: "config:appearance", label: "外观", sublabel: "拓展页主题", badge: "主题" },
-  ],
-};
-
-const CONFIG_ADVANCED_MODULES = {
-  conversation_memory: "conversation_memory_advanced",
-  context_orchestration: "context_orchestration_advanced",
-  maintenance: "maintenance_decay",
-};
-
-const CONFIG_ADVANCED_FALLBACKS = {
-  "config:conversation_memory_advanced": "config:conversation_memory",
-  "config:context_orchestration_advanced": "config:context_orchestration",
-  "config:maintenance_decay": "config:maintenance",
-  "config:livingmemory_migration": "maintenance",
-  migration: "maintenance",
-  clear: "maintenance",
-};
-
-const CONFIG_MODULE_GUIDES = {
-  retrieval: {
-    purpose: "决定候选记忆怎么被找出来：本地检索负责稳，Embedding 负责语义补召回，Rerank 负责二阶段重排。",
-    tune: "召回太少时启用 Embedding 或提高候选；召回太杂时提高相似度阈值或切回本地检索。",
-    avoid: "权限问题不要用召回参数解决；无权限记忆不会进入候选池。",
-  },
-  memory_capture: {
-    purpose: "控制是否把用户消息、Bot 回复、稳定事实和关系边写入记忆流水。",
-    tune: "想减少数据库增长时先调最短记录字数或关闭普通消息记录；稳定事实通常建议保留。",
-    avoid: "不要随意关闭稳定事实抽取，否则偏好、称呼、生日等长期信息会断档。",
-  },
-  memory_summary: {
-    purpose: "把时间线整理成长期可召回的阶段性记忆，是从流水到长期记忆的主要入口。",
-    tune: "可为私聊和群聊分别选择总结 Provider；总结太慢时提高触发阈值，总结不及时或连续性弱时降低最少事件数和触发条数。",
-    avoid: "不要把单次总结事件上限调得过大，输入太长会降低总结质量。",
-  },
-  historical_chat_import: {
-    purpose: "控制历史聊天的 QQ 分页读取、单次范围、分段和模型打包上限。",
-    tune: "接口读取不完整时先缩短页面里的时间范围；只有确认适配器稳定后再提高分页扫描页数。",
-    avoid: "不要把消息与打包上限同时拉满，过大的批次会增加接口等待、模型超时和人工核对成本。",
-  },
-  memory_injection: {
-    purpose: "控制每轮主链请求前注入多少记忆、最多多少字，以及是否记录注入日志。",
-    tune: "模型忽略记忆时提高条数或字数；被旧事带偏时降低 TopK 或关闭原始事件注入。",
-    avoid: "记忆只是辅助资料，不应该替代当前用户消息。",
-  },
-  conversation_memory: {
-    purpose: "记录连续对话线索，用于承接“继续”“还有呢”“刚才那个”等短句。",
-    tune: "群聊承接弱时保留群聊普通发言记录；旧话题污染时加强低信息和新话题保护。",
-    avoid: "它不是把最近 N 轮原文硬塞回模型，而是用于后续总结和检索。",
-  },
-  context_orchestration: {
-    purpose: "把自我时间线、用户画像、当前窗口、阶段总结和稳定记忆分槽编排进注入包。",
-    tune: "需要更强陪伴线索时调高对应分槽；当前状态问题被旧记忆抢答时保持相关性保护开启。",
-    avoid: "不要让所有分槽都过大，总注入仍应服务当前问题。",
-  },
-  private_companion_bridge: {
-    purpose: "与主动陪伴插件协调自我状态、私聊上下文和旧记忆提示，减少重复注入。",
-    tune: "看到主动提示或当前状态重复时保持去重开启；排障要看原始上下文时再临时保留外部片段。",
-    avoid: "不要让两个插件同时注入同一类状态，否则模型容易把临时状态当长期事实。",
-  },
-  visibility: {
-    purpose: "控制私聊、群聊、自我时间线之间的默认可见边界。",
-    tune: "跨窗口共享优先用权限拓扑配置对象级规则；全局开关只适合明确要整体放宽时使用。",
-    avoid: "不要用全局共享解决单个群或单个人的问题。",
-  },
-  memory_tools: {
-    purpose: "允许模型主动回忆、写入长期记忆或整理 Bot 自己的陪伴笔记。",
-    tune: "需要模型自主记录时开启记住工具；担心误写时先只开回忆工具并观察日志。",
-    avoid: "主动记忆工具不应替代阶段性总结，二者用途不同。",
-  },
-  knowledge_graph: {
-    purpose: "从阶段性记忆中建立人物、话题和事实关联，用于图谱展示和检索扩展。",
-    tune: "搜索人物/话题时漏召回可开启图谱一跳扩展；召回过宽时降低扩展上限。",
-    avoid: "图谱扩展不会绕过权限，不要把它当权限共享开关。",
-  },
-  livingmemory_migration: {
-    purpose: "控制 LivingMemory 旧库导入路径和单次导入上限。",
-    tune: "迁移前先预览；旧库很大时分批导入并观察跳过原因。",
-    avoid: "不要直接复制旧 SQLite 覆盖当前数据库。",
-  },
-  maintenance: {
-    purpose: "控制备份、原始事件保留和长期旧记忆自然衰减。",
-    tune: "数据库增长快时调整原始事件保留；旧碎片太多时开启自然衰减并设置合理阈值。",
-    avoid: "自然衰减会归档旧碎片，首次开启前建议备份。",
-  },
-  appearance: {
-    purpose: "控制拓展页主题显示。",
-    tune: "只影响管理页外观，不影响记忆行为。",
-    avoid: "外观配置不会改变召回、注入或权限逻辑。",
-  },
-};
-
-const OVERVIEW_LAYOUT_KEY = "memory_companion_overview_layout";
-
-const state = {
-  stats: {},
-  buckets: [],
-  overviewLayout: document.documentElement.dataset.overviewLayout === "cinema" ? "cinema" : "standard",
-  uiCapabilities: null,
-  uiContractWarning: "",
-  activeView: "objects",
-  activeBucketId: "all",
-  userMemoryFilter: "all",
-  portraitProfiles: [],
-  selectedPortraitPersonId: "",
-  portraitGovernanceDetail: null,
-  portraitGovernanceLoading: false,
-  microscopeBucketId: "all",
-  microscopeSearchToken: 0,
-  bucketLoadToken: 0,
-  activeMemoryId: "",
-  secondaryNav: {},
-  companionPersonalAvailable: null,
-  companionPersonalError: "",
-  personalDates: [],
-  selectedPersonalDate: "",
-  selectedScheduleIndex: "",
-  selectedPersonalAlbumIndex: "",
-  selectedSubjectiveMemoryIndex: "",
-  personalViewport: "schedule",
-  personalViewportSwitching: false,
-  secondaryNavSwitching: false,
-  animatePersonalViewportRail: false,
-  personalSnapshot: null,
-  personalData: null,
-  animatePersonalDateRail: false,
-  pendingPersonalFilmReveal: false,
-  personalEntranceRevealRequested: false,
-  personalAlignTimer: 0,
-  historicalChatPreview: null,
-  historicalChatPreviewSource: "",
-  historicalChatBatchId: "",
-  historicalChatTargetContextId: "",
-  historicalChatTargetBuckets: [],
-  historicalChatPollTimer: 0,
-  historicalChatPollAttempts: 0,
-  historicalChatPollStartedAt: 0,
-  historicalChatFile: null,
-  conversationImportSource: "qq",
-  qqHistoryCapabilities: null,
-  qqHistoryCapabilitiesLoading: false,
-  memoryAuditBatch: null,
-  coreMemoryBlocks: [],
-  scopeControl: {
-    private_capture_enabled: true,
-    group_capture_enabled: true,
-    private_recall_enabled: true,
-    group_recall_enabled: true,
-    private_topology_enabled: true,
-    group_topology_enabled: true,
-  },
-  windowScopePolicies: {},
-};
-
-const DEFAULT_THEME = "yuebai";
-const THEME_OPTIONS = [
-  "huangbaiyou", "tianpiao", "haitianxia", "yingying", "oubi", "qingming", "zipu",
-  "shanlan", "qielan", "tuihong", "congqing", "yuebai", "mocan", "gupiao",
-];
-const THEME_ALIASES = {
-  黄白游: "huangbaiyou",
-  天缥: "tianpiao",
-  海天霞: "haitianxia",
-  盈盈: "yingying",
-  欧碧: "oubi",
-  青冥: "qingming",
-  紫蒲: "zipu",
-  山岚: "shanlan",
-  窃蓝: "qielan",
-  退红: "tuihong",
-  葱倩: "congqing",
-  月白: "yuebai",
-  墨黪: "mocan",
-  骨缥: "gupiao",
-};
-const TRANSITION_FACES = [
-  "(๑•̀ㅂ•́)و✧",
-  "(。・ω・。)",
-  "(*´▽`*)",
-  "( •̀ ω •́ )✧",
-  "(｡･∀･)ﾉﾞ",
-  "(｀・ω・´)",
-  "(つ≧▽≦)つ",
-  "(＾▽＾)",
-  "(´｡• ᵕ •｡`)",
-  "(๑˃̵ᴗ˂̵)و",
-  "(￣▽￣)ノ",
-  "(ง •_•)ง",
-  "喵~",
-  "你瞅啥",
-  "这是一个彩蛋",
-];
-
-const SCREEN_FILM_EXTRA_HOLD_MS = 300;
-const OVERVIEW_TO_WORKSPACE_WIPE_WAIT_MS = 520 + SCREEN_FILM_EXTRA_HOLD_MS;
-const WORKSPACE_WIPE_CLEANUP_MS = 620 + SCREEN_FILM_EXTRA_HOLD_MS;
-const HOME_WIPE_SWAP_WAIT_MS = 320 + SCREEN_FILM_EXTRA_HOLD_MS;
-const HOME_WIPE_TOTAL_WAIT_MS = 980 + SCREEN_FILM_EXTRA_HOLD_MS;
-let railCoverflowFrame = 0;
-let workspaceTransitionToken = 0;
-let homeReturnRunning = false;
-
-function prefersReducedMotion() {
-  return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-}
-
-function waitForMotion(ms) {
-  return new Promise((resolve) => window.setTimeout(resolve, prefersReducedMotion() ? 0 : ms));
-}
-
-const $ = (selector) => document.querySelector(selector);
-const $$ = (selector) => Array.from(document.querySelectorAll(selector));
-
-function refreshTransitionFace() {
-  const face = $("#transitionFace");
-  if (!face) return;
-  face.textContent = TRANSITION_FACES[Math.floor(Math.random() * TRANSITION_FACES.length)];
-}
-
-function escapeHtml(value) {
+function esc(value) {
   return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
-function compact(value, fallback = "-") {
+function compact(value, fallback) {
   const text = String(value ?? "").trim();
-  return text || fallback;
+  return text || (fallback === undefined ? "" : fallback);
 }
 
-function finiteNumber(value, fallback = 0) {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : fallback;
+function num(value, digits) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return "-";
+  const fixed = digits === undefined ? parsed.toFixed(2) : parsed.toFixed(digits);
+  return fixed.replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1");
 }
 
-function number(value) {
-  const parsed = Number(value || 0);
-  return Number.isFinite(parsed) ? Math.max(0, parsed).toLocaleString("zh-CN") : "0";
+function int(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.round(parsed) : 0;
 }
 
-function percentLabel(value) {
-  return `${Math.round(Math.max(0, Math.min(1, finiteNumber(value))) * 100)}%`;
+function fmtInt(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return "-";
+  return Math.round(parsed).toLocaleString("zh-CN");
 }
 
-function mentionPolicyLabel(policy) {
-  if (policy === "direct") return "可直接提及";
-  if (policy === "soft_echo") return "轻触回声";
-  if (policy === "tone_only") return "只作语气";
-  if (policy === "avoid_unless_asked") return "被问再说";
-  return policy ? String(policy) : "未评估";
-}
-
-function mentionPolicyTone(policy) {
-  if (policy === "direct") return "teal";
-  if (policy === "soft_echo") return "blue";
-  if (policy === "tone_only") return "gold";
-  if (policy === "avoid_unless_asked") return "red";
-  return "violet";
-}
-
-function dimensionLabel(name) {
-  const labels = {
-    persona_importance: "拟人权重",
-    relationship: "关系",
-    relationship_weight: "关系",
-    emotional: "情绪",
-    emotional_weight: "情绪",
-    promise: "承诺",
-    promise_weight: "承诺",
-    open_loop: "未完成",
-    open_loop_weight: "未完成",
-    creative: "创作",
-    creative_weight: "创作",
-    preference: "偏好",
-    preference_weight: "偏好",
-    self_continuity: "自我连续",
-    self_continuity_weight: "自我连续",
-    freshness_weight: "新鲜感",
-    scar_weight: "伤痕感",
-    emotional_debt_weight: "情感债务",
-    intimacy: "亲密信任",
-    intimacy_weight: "亲密信任",
-    vulnerability: "脆弱时刻",
-    vulnerability_weight: "脆弱时刻",
-  };
-  return labels[name] || name;
-}
-
-function decayModeLabel(mode) {
-  const labels = {
-    normal: "普通衰减",
-    slow_decay: "慢衰减",
-    no_decay: "不衰减",
-    scar_slow_decay: "伤痕慢衰减",
-    creative_milestone: "创作节点",
-    ephemeral: "短期淡化",
-  };
-  return labels[mode] || mode;
-}
-
-function reactionLabel(reaction) {
-  const labels = {
-    accepted: "接受",
-    comforted: "被安慰到",
-    touched: "感动",
-    nostalgic: "怀念",
-    awkward: "尴尬",
-    denied: "否认",
-    corrected: "纠正",
-  };
-  return labels[reaction] || reaction;
-}
-
-function personaWeights(memory) {
-  const source = memory.persona_weights || memory.metadata || {};
-  const keys = [
-    "persona_importance",
-    "relationship_weight",
-    "emotional_weight",
-    "promise_weight",
-    "open_loop_weight",
-    "creative_weight",
-    "preference_weight",
-    "self_continuity_weight",
-    "freshness_weight",
-    "scar_weight",
-    "emotional_debt_weight",
-    "intimacy_weight",
-    "vulnerability_weight",
-  ];
-  return keys
-    .map((key) => ({ key, value: finiteNumber(source[key], NaN) }))
-    .filter((item) => Number.isFinite(item.value) && item.value > 0.01);
-}
-
-function memorySignalBadges(memory, max = 4) {
-  const metadata = memory.metadata || {};
-  const policy = memory.mention_policy || metadata.mention_policy || "";
-  const mentionability = memory.mentionability_score ?? metadata.mentionability_score;
-  const weights = personaWeights(memory)
-    .filter((item) => item.key !== "persona_importance" && item.value >= 0.35)
-    .sort((a, b) => b.value - a.value)
-    .slice(0, Math.max(0, max - (policy ? 1 : 0)));
-  const badges = [];
-  if (policy) {
-    const score = mentionability !== undefined && mentionability !== null ? ` ${percentLabel(mentionability)}` : "";
-    badges.push(`<span class="badge ${escapeHtml(mentionPolicyTone(policy))}">${escapeHtml(mentionPolicyLabel(policy) + score)}</span>`);
-  }
-  weights.forEach((item) => {
-    badges.push(`<span class="badge violet">${escapeHtml(`${dimensionLabel(item.key)} ${percentLabel(item.value)}`)}</span>`);
-  });
-  return badges.join("");
-}
-
-function formatTime(value) {
-  if (!value) return "-";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
+function fmtTime(value) {
+  const text = compact(value);
+  if (!text) return "-";
+  const date = new Date(text);
+  if (Number.isNaN(date.getTime())) return text;
   return date.toLocaleString("zh-CN", {
+    year: "2-digit",
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -435,64 +68,79 @@ function formatTime(value) {
   });
 }
 
-function shortId(value) {
-  const text = compact(value, "");
+function fmtDate(value) {
+  const text = compact(value);
   if (!text) return "-";
-  if (text.length <= 14) return text;
-  return `${text.slice(0, 8)}...${text.slice(-4)}`;
+  const date = new Date(text);
+  if (Number.isNaN(date.getTime())) return text;
+  return date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
 }
 
-function isNumericOnlyContent(value) {
-  return /^[0-9]+$/.test(String(value ?? "").trim());
+function shortId(value) {
+  const text = compact(value);
+  if (!text) return "-";
+  if (text.length <= 16) return text;
+  return text.slice(0, 8) + "…" + text.slice(-4);
 }
 
-async function apiGet(path) {
-  return apiRequest(path, { method: "GET" });
+function clip(value, max) {
+  const text = compact(value);
+  if (!text) return "-";
+  return text.length > max ? text.slice(0, max).trimEnd() + "…" : text;
 }
 
-async function apiPost(path, payload = {}) {
-  return apiRequest(path, { method: "POST", body: payload });
+function sleep(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-async function apiRequest(path, options = {}) {
-  const method = (options.method || "GET").toUpperCase();
-  const httpFallbackAvailable = canUsePageHttpFallback();
-  const bridge = getBridge() || (httpFallbackAvailable ? null : await waitForBridge());
-  let data;
-  if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
-    data = await bridgeRequest(bridge, path, method, options.body);
-  } else if (httpFallbackAvailable) {
-    data = await httpRequest(path, method, options.body);
-  } else {
-    throw new Error("未检测到 AstrBot 页面桥接，且当前页面不能使用同源 Web API");
-  }
-  if (typeof data === "string") {
-    try {
-      data = JSON.parse(data);
-    } catch (error) {
-      throw new Error(data);
-    }
-  }
-  if (!data || data.success === false) throw new Error(data?.error || "请求失败");
-  return data.data ?? data;
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
 }
 
-function canUsePageHttpFallback() {
-  // AstrBot's Web UI can open plugin pages directly on the authenticated dashboard origin.
-  return ["http:", "https:"].includes(window.location.protocol) && typeof window.fetch === "function";
+function arraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  if (a.length !== b.length) return false;
+  return a.every((item, index) => item === b[index]);
 }
 
-async function waitForBridge() {
-  for (let i = 0; i < 24; i += 1) {
-    const bridge = getBridge();
-    if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
-      return bridge;
-    }
-    await sleep(80);
-  }
-  return null;
+/* ------------------------------------------------------------
+   图标
+   ------------------------------------------------------------ */
+const ICON_PATHS = {
+  gauge: '<circle cx="8" cy="8" r="6"/><path d="M8 5.4v2.9l2 1.2"/>',
+  library: '<path d="M3 3.4h3.4v11H3z"/><path d="M8 3.4h3v11H8z"/><path d="M11.6 4.6l2.8-.7v8.5l-2.8.7z"/>',
+  spark: '<path d="M8 1.8l1.6 4.1 4.1 1.6-4.1 1.6L8 13.2 6.4 9.1 2.3 7.5l4.1-1.6z"/><path d="M13.2 2.2v2.2M14.3 3.3h-2.2"/>',
+  link: '<path d="M6.6 9.4l2.8-2.8"/><path d="M9.2 4.4l1.1-1.1a2.6 2.6 0 013.7 3.7l-1.1 1.1"/><path d="M6.8 11.6l-1.1 1.1a2.6 2.6 0 01-3.7-3.7l1.1-1.1"/>',
+  download: '<path d="M8 2.4v7.2"/><path d="M4.9 6.7L8 9.8l3.1-3.1"/><path d="M2.6 12.2h10.8"/>',
+  sliders: '<path d="M3 4.6h10M3 8h10M3 11.4h10"/><circle cx="6.2" cy="4.6" r="1.5"/><circle cx="10.4" cy="8" r="1.5"/><circle cx="5.4" cy="11.4" r="1.5"/>',
+  chat: '<path d="M13.4 8.4c0 2.5-2.4 4.5-5.4 4.5-.7 0-1.4-.1-2-.3L2.6 13.6l.9-2.3A4.3 4.3 0 012.6 8.4c0-2.5 2.4-4.5 5.4-4.5s5.4 2 5.4 4.5z"/>',
+  users: '<circle cx="6" cy="5.6" r="2.2"/><path d="M2.2 13.2c.3-2 1.9-3.2 3.8-3.2s3.5 1.2 3.8 3.2"/><path d="M11 3.6a2.2 2.2 0 010 4.2M12 10.4c1.5.3 2.5 1.4 2.7 2.8"/>',
+  user: '<circle cx="8" cy="5.6" r="2.6"/><path d="M3.2 13.4c.5-2.2 2.4-3.5 4.8-3.5s4.3 1.3 4.8 3.5"/>',
+  sun: '<circle cx="8" cy="8" r="2.8"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"/>',
+  camera: '<path d="M2.4 5.6h2.2l1-1.6h4.8l1 1.6h2.2v7.2H2.4z"/><circle cx="8" cy="9" r="2.2"/>',
+  star: '<path d="M8 2.2l1.8 3.9 4.2.5-3.1 2.9.8 4.2L8 11.6l-3.7 2.1.8-4.2L2 6.6l4.2-.5z"/>',
+  scope: '<circle cx="8" cy="8" r="5.4"/><circle cx="8" cy="8" r="1.4"/><path d="M8 1.4v2M8 12.6v2M1.4 8h2M12.6 8h2"/>',
+  shield: '<path d="M8 2.2l4.6 1.8v4c0 3-1.9 5-4.6 5.8C5.3 12.9 3.4 11 3.4 8v-4z"/><path d="M6.1 8l1.4 1.4 2.6-2.8"/>',
+  plug: '<path d="M6 2.4v3.2M10 2.4v3.2"/><path d="M4 5.6h8v2.2a4 4 0 01-8 0z"/><path d="M8 11.8v1.8"/>',
+  box: '<path d="M2.6 5.4L8 2.6l5.4 2.8v5.2L8 13.4 2.6 10.6z"/><path d="M2.6 5.4L8 8.2l5.4-2.8M8 8.2v5.2"/>',
+  heart: '<path d="M8 13.2S2.6 10 2.6 6.2A2.9 2.9 0 018 4.9a2.9 2.9 0 015.4 1.3c0 3.8-5.4 7-5.4 7z"/>',
+  clock: '<circle cx="8" cy="8" r="5.6"/><path d="M8 4.8V8l2.4 1.5"/>',
+  tag: '<path d="M8.6 2.6H13v4.4l-6 6-4.4-4.4z"/><circle cx="10.4" cy="5.2" r="0.9"/>',
+  db: '<ellipse cx="8" cy="4.2" rx="5" ry="2"/><path d="M3 4.2v7.6c0 1.1 2.2 2 5 2s5-.9 5-2V4.2"/><path d="M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>',
+};
+
+function icon(name, cls) {
+  const path = ICON_PATHS[name] || ICON_PATHS.box;
+  return (
+    '<span class="' + (cls || "nav-icon") + '" aria-hidden="true">' +
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" ' +
+    'stroke-linecap="round" stroke-linejoin="round">' + path + "</svg></span>"
+  );
 }
 
+/* ------------------------------------------------------------
+   API 层
+   ------------------------------------------------------------ */
 function getBridge() {
   if (window.AstrBotPluginPage) return window.AstrBotPluginPage;
   try {
@@ -505,9 +153,167 @@ function getBridge() {
   return null;
 }
 
+function canUseHttpFallback() {
+  return ["http:", "https:"].includes(window.location.protocol) && typeof window.fetch === "function";
+}
+
+async function waitForBridge() {
+  for (let i = 0; i < 24; i += 1) {
+    const bridge = getBridge();
+    if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") return bridge;
+    await sleep(80);
+  }
+  return null;
+}
+
+async function apiGet(path) {
+  return apiRequest(path, { method: "GET" });
+}
+
+async function apiPost(path, payload) {
+  return apiRequest(path, { method: "POST", body: payload || {} });
+}
+
+async function apiRequest(path, options) {
+  const method = (options.method || "GET").toUpperCase();
+  // 2.6.0：危险动作的确认口令与写操作的 CSRF 令牌统一在这里补齐，调用点保持原样。
+  if (method !== "GET") {
+    options.body = await withCsrfToken(options.body);
+    options.body = await withConfirmation(path, options.body);
+  }
+  const httpAvailable = canUseHttpFallback();
+  const bridge = getBridge() || await waitForBridge();
+  let data;
+  if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
+    data = await bridgeRequest(bridge, path, method, options.body);
+  } else if (httpAvailable) {
+    data = await httpRequest(path, method, options.body);
+  } else {
+    throw new Error("未检测到 AstrBot 页面桥接，且当前页面不能使用同源 Web API");
+  }
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data);
+    } catch (error) {
+      throw new Error(data);
+    }
+  }
+  if (data && data.status === "error") {
+    throw new Error(data.message || data.error || "请求失败");
+  }
+  if (!data || data.success === false) throw new Error(data && data.error ? data.error : "请求失败");
+  return guardPayload(data.data !== undefined ? data.data : data, path);
+}
+
+// 与后端 _wrap_route 的确认口径一一对应：
+// 删除类 DELETE:<id>、清空类 CLEAR:<scope>、擦人类 ERASE:<user_id>、
+// 其余危险路由 CONFIRM:<route>。只有危险路由才注入，普通写入不受影响。
+const CONFIRMATION_ROUTES = new Set([
+  "/memory/delete",
+  "/core-memory/delete",
+  "/person/erase",
+  "/person/weight",
+  "/portrait/govern",
+  "/maintenance/audit/apply",
+  "/maintenance/audit/rollback",
+  "/data/import/run",
+  "/conversation-import/rollback",
+  "/maintenance/clear_all",
+  "/maintenance/clear_scope",
+  "/import/livingmemory/run",
+  "/config/module/update",
+]);
+
+function canonicalConfirmation(route, payload) {
+  if (route === "/memory/delete" || route === "/core-memory/delete") {
+    return "DELETE:" + (payload.id || "");
+  }
+  if (route === "/person/erase") {
+    return "ERASE:" + (payload.user_id || "");
+  }
+  if (route === "/maintenance/clear_all") {
+    return "CLEAR:all";
+  }
+  if (route === "/maintenance/clear_scope") {
+    return "CLEAR:" + (payload.target_type || payload.type || payload.scope || "");
+  }
+  return "CONFIRM:" + route;
+}
+
+// P13：写操作要带 CSRF 令牌。令牌由 GET /ui/csrf 下发（15 分钟有效）；
+// 桥接通道无法自定义请求头，所以统一放进 body.csrf_token，服务端两种都收。
+let csrfTokenCache = { token: "", expiresAt: 0 };
+
+function payloadOf(data) {
+  return data && data.data !== undefined ? data.data : data;
+}
+
+// 不经过 apiRequest 的底层请求：取令牌/取 nonce 时不能再次触发注入逻辑。
+async function rawApiRequest(path, method, body) {
+  const bridge = getBridge() || await waitForBridge();
+  if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
+    return bridgeRequest(bridge, path, method, body);
+  }
+  if (canUseHttpFallback()) return httpRequest(path, method, body);
+  return null;
+}
+
+async function ensureCsrfToken(force) {
+  const now = Date.now();
+  if (!force && csrfTokenCache.token && csrfTokenCache.expiresAt > now + 5000) {
+    return csrfTokenCache.token;
+  }
+  let data = null;
+  try {
+    data = await rawApiRequest("/ui/csrf", "GET", null);
+  } catch (error) {
+    return "";
+  }
+  const body = payloadOf(data);
+  const token = body && typeof body.token === "string" ? body.token : "";
+  if (!token) return "";
+  const ttl = Number(body.expires_in) > 0 ? Number(body.expires_in) : 900;
+  csrfTokenCache = { token: token, expiresAt: now + ttl * 1000 };
+  return token;
+}
+
+async function withCsrfToken(body) {
+  const payload = Object.assign({}, body || {});
+  const token = await ensureCsrfToken(false);
+  if (token) payload.csrf_token = token;
+  return payload;
+}
+
+async function requestConfirmationNonce(route, payload) {
+  let data = null;
+  try {
+    const token = await ensureCsrfToken(false);
+    const requestBody = { route: route, payload: payload || {} };
+    if (token) requestBody.csrf_token = token;
+    data = await rawApiRequest("/ui/confirm-nonce", "POST", requestBody);
+  } catch (error) {
+    return "";
+  }
+  const body = payloadOf(data);
+  return body && typeof body.confirm === "string" ? body.confirm : "";
+}
+
+// P9：确认串改为一次性 nonce——先向服务端要 "<canonical>:<nonce>"，取不到时
+// 回退到固定串（非浏览器上下文仍然接受，便于本地脚本与排查）。
+async function withConfirmation(path, body) {
+  const route = String(path || "").split("?")[0];
+  if (!CONFIRMATION_ROUTES.has(route)) return body;
+  const payload = Object.assign({}, body || {});
+  const canonical = canonicalConfirmation(route, payload);
+  const nonce = await requestConfirmationNonce(route, payload);
+  payload.confirm = nonce || canonical;
+  return payload;
+}
+
 async function bridgeRequest(bridge, path, method, body) {
-  const url = new URL(path, "https://astrbot-plugin-page.local/");
-  const endpoint = `${PAGE_ENDPOINT_PREFIX}/${url.pathname.replace(/^\/+/, "")}`.replace(/\/+/g, "/");
+  const url = new URL(String(path || ""), "https://astrbot-plugin-page.local/");
+  const endpoint = (PAGE_ENDPOINT_PREFIX + "/" + url.pathname.replace(/^\/+/, ""))
+    .replace(/\/{2,}/g, "/");
   if (method === "GET") {
     const params = Object.fromEntries(url.searchParams.entries());
     return bridge.apiGet(endpoint, Object.keys(params).length ? params : undefined);
@@ -516,7 +322,7 @@ async function bridgeRequest(bridge, path, method, body) {
 }
 
 async function httpRequest(path, method, body) {
-  const response = await fetch(`${API}${path}`, {
+  const response = await fetch(API + path, {
     method,
     cache: "no-store",
     credentials: "same-origin",
@@ -527,3172 +333,2047 @@ async function httpRequest(path, method, body) {
   try {
     data = await response.json();
   } catch (error) {
-    if (!response.ok) {
-      throw new Error(`请求失败（HTTP ${response.status}）`);
-    }
+    if (!response.ok) throw new Error("请求失败（HTTP " + response.status + "）");
     throw new Error("页面 API 返回了无效 JSON");
   }
-  if (!response.ok || data?.success === false) {
-    const error = new Error(data?.error || `请求失败（HTTP ${response.status}）`);
+  if (!response.ok || (data && data.success === false)) {
+    const error = new Error((data && data.error) || "请求失败（HTTP " + response.status + "）");
     error.status = response.status;
     throw error;
   }
   return data;
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+async function apiTry(fn, fallback) {
+  try {
+    return await fn();
+  } catch (error) {
+    return fallback;
+  }
 }
 
-function setMessage(text) {
-  $("#subtitle").textContent = text;
+/* ------------------------------------------------------------
+   字段护栏（只检测，不阻止）
+   开发模式下用 Proxy 包装 apiRequest 的返回值，读取响应里不存在的字段时
+   console.error 并上报，把「静默显示错误值」变成「可见错误」。开启方式：
+   window.__MC_FIELD_GUARD__ = true。它不阻止错误发生；编译期强制需要
+   JSDoc + tsc --checkJs 或迁移 TypeScript，成本远超收益，明确不做。
+   ------------------------------------------------------------ */
+const guardedFieldReads = new Set();
+
+function guardPayload(payload, path) {
+  if (typeof window === "undefined" || window.__MC_FIELD_GUARD__ !== true) return payload;
+  if (payload === null || typeof payload !== "object") return payload;
+  const endpoint = String(path || "").split("?")[0];
+  return new Proxy(payload, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && !(key in target)) {
+        const marker = endpoint + " · " + key;
+        if (!guardedFieldReads.has(marker)) {
+          guardedFieldReads.add(marker);
+          console.error(
+            "[记忆面板] 读取了响应中不存在的字段：" + marker +
+            "；字段归属以 page_api.ENDPOINT_FIELD_CONTRACT 为准。"
+          );
+          if (typeof window.__MC_FIELD_REPORT__ === "function") window.__MC_FIELD_REPORT__(marker);
+        }
+      }
+      return Reflect.get(target, key, receiver);
+    },
+  });
 }
 
-function setBusy(active, text = "正在处理...") {
-  const app = $("#app");
+/* ------------------------------------------------------------
+   陪伴插件联动状态的唯一取数入口
+   每个字段只从声明了它的端点读取，视图不再直接摸 caps.* / personal.*：
+     installed        ← /capabilities/bot-personal · companion_installed
+     pluginName       ← /companion/personal-memory · plugin_name
+     dailyPlanEnabled ← /companion/personal-memory · daily_plan_enabled
+     detailEnabled    ← /companion/personal-memory · detail_enabled
+     reason           ← /companion/personal-memory · reason / bridge_reason
+
+   **installed 不能读 caps.available。** 那个字段的含义是「记忆侧自己的 contract
+   自检通过」，也就是「我准备好了、可以跟陪伴侧对话」，跟对方装没装毫无关系，
+   它恒为 true。过去面板拿它当「已安装」显示，于是根本没装
+   astrbot_plugin_private_companion 的宿主上也显示「已连接」。
+   installed 只认 companion_installed —— 那个字段由后端真的去 import 陪伴插件的
+   运行时入口 get_private_companion_api() 得到，答的是「现在真的能用」。
+   ------------------------------------------------------------ */
+const REASON_TEXT = {
+  bridge_status_unavailable: "联动状态读取失败",
+  bridge_config_unavailable: "无法读取插件配置",
+  bridge_config_unreadable: "配置读取出错",
+  bridge_config_invalid: "配置格式不正确",
+  bridge_disabled: "联动已在配置中关闭",
+  companion_api_unavailable: "未检测到陪伴插件 astrbot_plugin_private_companion",
+  companion_p6_producer_unavailable: "陪伴插件未提供状态接口",
+  companion_p6_producer_unreadable: "陪伴插件状态接口读取失败",
+  companion_p6_producer_stale: "陪伴插件状态已过期",
+  companion_p6_unverifiable: "陪伴插件状态无法核实",
+  companion_bridge_available: "联动正常",
+  manifest_registry_unavailable: "扩展清单不可用",
+  coordination_input_unverifiable: "部分联动项无法核实",
+  coordination_degraded: "部分联动项降级",
+  coordination_ready: "联动正常",
+  runtime_compatible: "契约完全兼容",
+  runtime_degraded: "契约降级运行",
+  runtime_unsupported: "契约版本不受支持",
+  runtime_status_unavailable: "运行时状态不可读",
+};
+
+/* 内部原因码是给日志看的，直接甩到面板上等于让用户猜。认不出来的码原样返回，
+   宁可难看也不能吞掉——那说明后端又加了新码。 */
+function bridgeReasonText(code) {
+  const key = compact(code);
+  if (!key) return "";
+  return REASON_TEXT[key] || key;
+}
+
+const HEALTH_TEXT = { ready: "正常", degraded: "降级", unverifiable: "无法核实" };
+
+/* health 同样是内部词（ready/degraded/unverifiable），直接显示等于让用户查字典。
+   原始码仍保留在联动的 title 里，排查时看得到。 */
+function healthText(value) {
+  const key = compact(value);
+  return HEALTH_TEXT[key] || key || "未知";
+}
+
+function bridgeHealthText(bridge) {
+  if (!bridge || typeof bridge !== "object") return "未知";
+  return healthText(bridge.health);
+}
+
+function runtimeHealthText(runtime) {
+  if (!runtime || typeof runtime !== "object") return "未知";
+  const reason = bridgeReasonText(runtime.reason_code);
+  return reason ? healthText(runtime.health) + " · " + reason : healthText(runtime.health);
+}
+
+function companionStatus(capsPayload, personalPayload) {
+  const caps = capsPayload && typeof capsPayload === "object" ? capsPayload : {};
+  const personal = personalPayload && typeof personalPayload === "object" ? personalPayload : {};
+  const installed = caps.companion_installed === true;
+  const linked = personal.available === true;
+  return {
+    installed: installed,
+    available: installed && linked,
+    pluginName: compact(personal.plugin_name) || (installed ? compact(caps.companion_plugin_name) : ""),
+    dailyPlanEnabled: installed && linked && personal.daily_plan_enabled === true,
+    detailEnabled: installed && linked && personal.detail_enabled === true,
+    reason: !installed
+      ? "未安装陪伴插件 astrbot_plugin_private_companion"
+      : compact(personal.reason) || bridgeReasonText(personal.bridge_reason) || (linked ? "" : "陪伴插件已安装，桥接尚未就绪"),
+  };
+}
+
+/* ------------------------------------------------------------
+   全局状态
+   ------------------------------------------------------------ */
+const state = {
+  view: "overview",
+  group: "overview",
+  theme: document.documentElement.dataset.theme || "dark",
+  mode: document.documentElement.dataset.initialMode === "cinema" ? "cinema" : "standard",
+  ready: false,
+  stats: null,
+  buckets: [],
+  filters: { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", ownerBot: "" },
+  selected: null,
+  configSchema: null,
+  configModule: "appearance",
+  companion: null,
+  acl: null,
+  assemblyViewer: null,
+};
+
+/* ------------------------------------------------------------
+   提示 / 忙碌 / 抽屉
+   ------------------------------------------------------------ */
+let toastTimer = 0;
+let assemblyViewerTicket = 0;
+
+function toast(message, tone) {
+  const node = $("#toast");
+  if (!node) return;
+  node.textContent = message;
+  node.dataset.tone = tone || "";
+  node.classList.add("is-on");
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => node.classList.remove("is-on"), 2600);
+}
+
+let busyCount = 0;
+
+function busy(on, text) {
+  busyCount = Math.max(0, busyCount + (on ? 1 : -1));
   const layer = $("#busyLayer");
-  if (!app || !layer) return;
-  app.classList.toggle("is-busy", active);
-  layer.setAttribute("aria-hidden", active ? "false" : "true");
-  $("#busyText").textContent = text;
+  if (!layer) return;
+  if (text) $("#busyText").textContent = text;
+  layer.classList.toggle("is-on", busyCount > 0);
 }
 
-function normalizeTheme(theme) {
-  const value = String(theme || "").trim();
-  return THEME_OPTIONS.includes(value) ? value : (THEME_ALIASES[value] || DEFAULT_THEME);
-}
-
-function applyTheme(theme) {
-  const next = normalizeTheme(theme);
-  document.documentElement.dataset.theme = next;
-  $("#app")?.setAttribute("data-theme", next);
-}
-
-async function loadConfiguredTheme() {
-  applyTheme(DEFAULT_THEME);
+async function withBusy(text, fn, minMs) {
+  busy(true, text);
+  const startedAt = Date.now();
   try {
-    const data = await apiGet("/context/config");
-    applyTheme(data.appearance?.theme_key || data.appearance?.theme);
-    state.scopeControl = {
-      ...state.scopeControl,
-      ...(data.scope_control || {}),
+    return await fn();
+  } finally {
+    const remaining = (Number(minMs) || 0) - (Date.now() - startedAt);
+    if (remaining > 0) await new Promise((resolve) => window.setTimeout(resolve, remaining));
+    busy(false);
+  }
+}
+
+function setBusyText(text) {
+  const el = $("#busyText");
+  if (el && text) el.textContent = text;
+}
+
+function openDrawer(title, eyebrow, html) {
+  $("#drawerEyebrow").textContent = eyebrow || "记忆";
+  $("#drawerTitle").textContent = title || "未选择";
+  $("#drawerBody").innerHTML = html;
+  $("#drawer").classList.add("is-open");
+  $("#drawer").setAttribute("aria-hidden", "false");
+  $("#scrim").hidden = false;
+}
+
+function closeDrawer() {
+  $("#drawer").classList.remove("is-open");
+  $("#drawer").setAttribute("aria-hidden", "true");
+  $("#scrim").hidden = true;
+}
+
+function showInlineConfirmation(title, message, confirmLabel) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "inline-confirm-overlay";
+    overlay.innerHTML =
+      '<section class="inline-confirm" role="dialog" aria-modal="true" aria-labelledby="inlineConfirmTitle">' +
+      '<h2 id="inlineConfirmTitle">' + esc(title || "请确认") + "</h2>" +
+      '<p>' + esc(message || "确认继续此操作？") + "</p>" +
+      '<div class="inline-confirm-actions"><button type="button" data-confirm-cancel>取消</button><button type="button" class="is-danger" data-confirm-ok>' +
+      esc(confirmLabel || "继续") + "</button></div></section>";
+    const finish = (value) => {
+      overlay.remove();
+      resolve(value);
     };
-    renderScopeControls();
-    void loadScopeFeatureOverrides();
-  } catch (error) {
-    applyTheme(DEFAULT_THEME);
-    renderScopeControls();
-  }
-}
-
-function scopeControlTarget(key) {
-  const bucket = activeBucket();
-  const scope = key.startsWith("group_") ? "group" : key.startsWith("private_") ? "private" : "";
-  return scope && isWindowBucket(bucket) && bucket.scope === scope ? bucket : null;
-}
-
-function scopeControlFeature(key) {
-  return key.includes("capture") ? "capture" : key.includes("recall") ? "recall" : "";
-}
-
-function scopeControlValue(key) {
-  const target = scopeControlTarget(key);
-  const feature = scopeControlFeature(key);
-  const policy = target ? state.windowScopePolicies[`${target.scope}:${target.target_id}`] : null;
-  const override = policy && feature ? policy[`${feature}_enabled`] : null;
-  return override === null || override === undefined ? Boolean(state.scopeControl[key]) : Boolean(override);
-}
-
-function scopeControlStatus(key) {
-  const target = scopeControlTarget(key);
-  const feature = scopeControlFeature(key);
-  const policy = target ? state.windowScopePolicies[`${target.scope}:${target.target_id}`] : null;
-  const override = policy && feature ? policy[`${feature}_enabled`] : null;
-  return target && override !== null && override !== undefined
-    ? (override ? "本窗口已启用" : "本窗口已停用")
-    : (scopeControlValue(key) ? "已启用" : "已停用");
-}
-
-async function loadScopeFeatureOverrides() {
-  try {
-    const data = await apiGet("/acl/matrix");
-    state.windowScopePolicies = {};
-    for (const policy of data.policies || []) {
-      const scope = String(policy.window_scope || "").trim();
-      const id = String(policy.window_id || "").trim();
-      if (scope && id) state.windowScopePolicies[`${scope}:${id}`] = policy;
-    }
-    renderScopeControls();
-  } catch (_) {
-    // Global controls remain usable if per-window policy loading is unavailable.
-  }
-}
-
-function renderScopeControlHost(host, keys, options = {}) {
-  if (!host) return;
-  const title = String(options.title || "").trim();
-  const hint = String(options.hint || "").trim();
-  host.innerHTML = `
-    <div class="scope-control-shell">
-      ${title ? `<div class="scope-control-copy"><b>${escapeHtml(title)}</b>${hint ? `<small>${escapeHtml(hint)}</small>` : ""}</div>` : ""}
-      <div class="scope-control-grid">
-      ${keys.map((item) => `
-        <label class="scope-control-item">
-          <span>${escapeHtml(item.label)}<small data-scope-status="${escapeHtml(item.key)}">${scopeControlStatus(item.key)}</small></span>
-          <input type="checkbox" data-scope-control="${escapeHtml(item.key)}"${scopeControlValue(item.key) ? " checked" : ""} />
-        </label>
-      `).join("")}
-      </div>
-    </div>
-  `;
-  host.querySelectorAll("input[data-scope-control]").forEach((input) => {
-    input.addEventListener("change", () => updateScopeControl(input));
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay || event.target.closest("[data-confirm-cancel]")) finish(false);
+      if (event.target.closest("[data-confirm-ok]")) finish(true);
+    });
+    document.body.appendChild(overlay);
+    const ok = $("[data-confirm-ok]", overlay);
+    if (ok) ok.focus();
   });
 }
 
-function renderScopeControls() {
-  const groupTarget = scopeControlTarget("group_capture_enabled");
-  const privateTarget = scopeControlTarget("private_capture_enabled");
-  const groupLabel = groupTarget ? "本窗口记录" : "全局记录";
-  const groupRecallLabel = groupTarget ? "本窗口召回" : "全局召回";
-  const privateLabel = privateTarget ? "本窗口记录" : "全局记录";
-  const privateRecallLabel = privateTarget ? "本窗口召回" : "全局召回";
-  renderScopeControlHost($("#groupScopeControl"), [
-    { key: "group_capture_enabled", label: groupLabel },
-    { key: "group_recall_enabled", label: groupRecallLabel },
-  ], { title: groupTarget ? `当前窗口：${bucketLabel(groupTarget)}` : "群聊范围开关", hint: groupTarget ? "只控制当前选中的群聊" : "所有未单独覆盖的群聊窗口" });
-  renderScopeControlHost($("#privateScopeControl"), [
-    { key: "private_capture_enabled", label: privateLabel },
-    { key: "private_recall_enabled", label: privateRecallLabel },
-  ], { title: privateTarget ? `当前窗口：${bucketLabel(privateTarget)}` : "私聊范围开关", hint: privateTarget ? "只控制当前选中的私聊窗口" : "所有未单独覆盖的私聊窗口" });
-  renderScopeControlHost($("#privateLegacyScopeControl"), [
-    { key: "private_capture_enabled", label: privateLabel },
-    { key: "private_recall_enabled", label: privateRecallLabel },
-  ], { title: privateTarget ? `当前窗口：${bucketLabel(privateTarget)}` : "私聊范围开关", hint: privateTarget ? "只控制当前选中的私聊窗口" : "所有未单独覆盖的私聊窗口" });
-  renderScopeControlHost($("#topologyScopeControl"), [
-    { key: "group_topology_enabled", label: "群聊参与" },
-    { key: "private_topology_enabled", label: "私聊参与" },
-  ], { title: "拓扑参与范围", hint: "关闭后该范围不参与跨窗口权限" });
-}
+/* ------------------------------------------------------------
+   主题
+   ------------------------------------------------------------ */
+/* appearance.theme 过去是纯死配置：后端把 14 个中国传统色名映射成 key 传给前端，
+   前端谁都没读，配了也不变色。这里把 key 打到 <html> 上，由 app.css 的
+   [data-palette="…"] 规则接管。index.html 在跳转前也会打一次，避免首帧闪色。 */
+const PALETTE_KEYS = new Set([
+  "huangbaiyou", "tianpiao", "haitianxia", "yingying", "oubi", "qingming",
+  "zipu", "shanlan", "qielan", "tuihong", "congqing", "yuebai", "mocan", "gupiao",
+]);
 
-async function updateScopeControl(input) {
-  const key = input?.dataset?.scopeControl || "";
-  if (!key || !(key in state.scopeControl) || input.disabled) return;
-  const previous = scopeControlValue(key);
-  const next = Boolean(input.checked);
-  const target = scopeControlTarget(key);
-  const feature = scopeControlFeature(key);
-  input.disabled = true;
-  try {
-    if (target && feature) {
-      await apiPost("/acl/policy", {
-        scope: target.scope,
-        id: target.target_id,
-        [`${feature}_enabled`]: next,
-      });
-      const policyKey = `${target.scope}:${target.target_id}`;
-      state.windowScopePolicies[policyKey] = {
-        ...(state.windowScopePolicies[policyKey] || { window_scope: target.scope, window_id: target.target_id }),
-        [`${feature}_enabled`]: next,
-      };
-    } else {
-      await apiPost("/config/module/update", { module: "scope_control", values: { [key]: next } });
-      state.scopeControl[key] = next;
-    }
-    renderScopeControls();
-    if (key.endsWith("_topology_enabled")) {
-      await loadAclTopology();
-    }
-    showToast(`${target ? "已单独" : ""}${next ? "启用" : "停用"} ${target ? bucketLabel(target) : (key.startsWith("group_") ? "群聊" : "私聊")}${feature === "capture" ? "记录" : feature === "recall" ? "召回" : "拓扑参与"}`);
-  } catch (error) {
-    input.checked = previous;
-    showToast(error?.message || "开关保存失败", "error");
-  } finally {
-    input.disabled = false;
+function applyPalette(key) {
+  const value = compact(key).toLowerCase();
+  if (PALETTE_KEYS.has(value)) {
+    document.documentElement.dataset.palette = value;
+    try { window.localStorage.setItem(PALETTE_KEY, value); } catch (error) { /* 忽略存储禁用 */ }
+    return value;
   }
+  delete document.documentElement.dataset.palette;
+  try { window.localStorage.removeItem(PALETTE_KEY); } catch (error) { /* 忽略存储禁用 */ }
+  return "";
 }
 
-function showToast(text, tone = "info") {
-  const toast = $("#toast");
-  if (!toast) return;
-  toast.textContent = text;
-  toast.dataset.tone = tone;
-  toast.classList.add("is-visible");
-  window.clearTimeout(showToast.timer);
-  showToast.timer = window.setTimeout(() => {
-    toast.classList.remove("is-visible");
-  }, tone === "error" ? 4200 : 2400);
-}
-
-function renderUiCompatibilityBanner(message = "") {
-  const banner = $("#uiCompatibilityBanner");
-  if (!banner) return;
-  state.uiContractWarning = String(message || "");
-  banner.hidden = !state.uiContractWarning;
-  banner.classList.toggle("is-visible", Boolean(state.uiContractWarning));
-  banner.textContent = state.uiContractWarning;
-}
-
-async function loadUiCapabilities() {
-  try {
-    const data = await apiGet("/ui/capabilities");
-    state.uiCapabilities = data;
-    const modes = new Set((data.modes || []).map((item) => item.id));
-    const views = new Set((data.views || []).map((item) => item.id));
-    const endpoints = new Set((data.endpoints || []).map((item) => item.path));
-    const missingModes = ["standard", "cinema"].filter((item) => !modes.has(item));
-    const missingViews = ["overview", "users", "groups", "personal", "knowledge", "microscope", "archive"]
-      .filter((item) => !views.has(item));
-    const missingDynamic = [...UI_DYNAMIC_ENDPOINTS].filter((item) => !endpoints.has(item));
-    const compatible = data.contract_version === UI_CONTRACT_VERSION
-      && !missingModes.length
-      && !missingViews.length
-      && !missingDynamic.length;
-    document.documentElement.dataset.uiContract = compatible ? "ready" : "mismatch";
-    if (!compatible) {
-      renderUiCompatibilityBanner("界面与后端能力版本不一致，部分管理操作可能不可用。请刷新插件缓存或确认前后端版本一致。");
-      return false;
-    }
-    renderUiCompatibilityBanner("");
-    return true;
-  } catch (error) {
-    state.uiCapabilities = null;
-    document.documentElement.dataset.uiContract = "unavailable";
-    renderUiCompatibilityBanner(`无法校验界面功能：${error.message || "能力接口不可用"}。当前页面仅按已知安全功能运行。`);
-    return false;
-  }
-}
-
-function loadingState(text = state.overviewLayout === "cinema" ? "正在读取胶片..." : "正在读取数据...") {
-  return `<div class="loading-state"><span></span><b>${escapeHtml(text)}</b></div>`;
-}
-
-function panelError(error, retryLabel = "重试") {
-  return `
-    <div class="empty-state error-state">
-      <b>读取失败</b>
-      <span>${escapeHtml(error?.message || error || "未知错误")}</span>
-      <button data-retry-active type="button">${escapeHtml(retryLabel)}</button>
-    </div>
-  `;
-}
-
-async function withBusy(text, task) {
-  try {
-    setBusy(true, text);
-    return await task();
-  } catch (error) {
-    showToast(error.message || "操作失败", "error");
-    return undefined;
-  } finally {
-    setBusy(false);
-  }
-}
-
-async function withButton(button, text, task) {
-  const original = button.textContent;
-  button.disabled = true;
-  button.classList.add("is-loading");
-  button.textContent = text;
-  try {
-    return await task();
-  } catch (error) {
-    showToast(error.message || "操作失败", "error");
-    return undefined;
-  } finally {
-    button.disabled = false;
-    button.classList.remove("is-loading");
-    button.textContent = original;
-  }
-}
-
-function activeBucket() {
-  return state.buckets.find((bucket) => bucket.id === state.activeBucketId) || state.buckets[0];
-}
-
-function bucketLabel(bucket = activeBucket()) {
-  return bucket?.label || "全部记忆";
-}
-
-function isWindowBucket(bucket) {
-  return Boolean(bucket && ["group", "private"].includes(bucket.scope) && bucket.target_id);
-}
-
-function windowKindLabel(scope) {
-  return scope === "group" ? "群聊" : "私聊";
-}
-
-function bucketByWindow(scope, id) {
-  return state.buckets.find((bucket) => bucket.scope === scope && bucket.target_id === id);
-}
-
-function windowIdentifierLabel(scope, id, targetKind = "") {
-  if (!id) return scope === "group" ? "群号未知" : "会话 ID 未知";
-  if (scope === "group") return `群号 ${id}`;
-  if (targetKind === "legacy_live2d") return `Live2D 会话 ${id}`;
-  if (targetKind === "internal") return `内部会话 ${id}`;
-  if (targetKind === "legacy_session") return `旧会话 ${id}`;
-  if (targetKind === "qq" || /^\d+$/.test(String(id))) return `QQ ${id}`;
-  return `私聊会话 ${id}`;
-}
-
-function stripLabeledPrefix(value) {
-  return String(value ?? "")
-    .replace(/\b(?:Group\s*ID|Group\s*Name|Name|User\s*ID|User\s*Name|QQ)\s*[:：]\s*/gi, "")
-    .trim();
-}
-
-function cleanWindowDisplayName(value) {
-  return stripLabeledPrefix(value)
-    .replace(/\s+(?:Avatar|Owner\s*ID|Admin\s*IDs?|Member\s*Count|Max\s*Member\s*Count|Description)\s*[:：].*$/i, "")
-    .trim();
-}
-
-function splitWindowBucketTitle(bucket = {}) {
-  const scope = bucket.scope || "";
-  const targetId = compact(bucket.target_id || bucket.group_id, "");
-  const targetKind = compact(bucket.target_kind, "");
-  const rawLabel = cleanWindowDisplayName(bucket.label || "");
-  const rawSublabel = cleanWindowDisplayName(bucket.sublabel || "");
-  const escapedId = targetId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const nameFromLabel = escapedId
-    ? rawLabel.replace(new RegExp(`\\b${escapedId}\\b`, "g"), "").replace(/\s+/g, " ").trim()
-    : rawLabel;
-  const explicitName = cleanWindowDisplayName(bucket.target_name || bucket.display_name || "");
-  const inferredName = cleanWindowDisplayName(nameFromLabel || "");
-  const genericNames = new Set(["群聊", "私聊", "用户", "好友", "旧 Live2D 会话", "旧私聊会话", "内部会话", "私聊会话"]);
-  const name = explicitName || (genericNames.has(inferredName) ? "" : inferredName);
-  if (scope === "group") {
-    return {
-      primary: targetId ? `群号 ${targetId}` : "群号未知",
-      secondary: name && name !== targetId ? name : (rawSublabel && rawSublabel !== targetId ? rawSublabel : "未记录群名"),
-    };
-  }
-  if (scope === "private") {
-    if (targetKind === "legacy_live2d") {
-      return {
-        primary: "旧 Live2D 会话",
-        secondary: name && name !== targetId ? name : `ID ${targetId || "未知"}`,
-      };
-    }
-    if (targetKind === "internal") {
-      return {
-        primary: "内部会话",
-        secondary: name && name !== targetId ? name : (targetId || "未记录标识"),
-      };
-    }
-    if (targetKind === "legacy_session") {
-      return {
-        primary: "旧私聊会话",
-        secondary: name && name !== targetId ? name : `ID ${targetId || "未知"}`,
-      };
-    }
-    if (targetKind !== "qq" && !/^\d+$/.test(String(targetId))) {
-      return {
-        primary: "私聊会话",
-        secondary: name && name !== targetId ? name : (targetId || "未记录标识"),
-      };
-    }
-    return {
-      primary: targetId ? `QQ ${targetId}` : "QQ 未知",
-      secondary: name && name !== targetId ? name : (rawSublabel && rawSublabel !== targetId ? rawSublabel : "未记录昵称"),
-    };
-  }
-  return { primary: rawLabel || bucket.label || "未命名", secondary: rawSublabel || "" };
-}
-
-function windowDisplayLabel(scope, id, name = "", targetKind = "") {
-  const displayName = compact(name, "");
-  if (displayName && displayName !== id) return displayName;
-  if (scope === "group") return `群聊 ${id || "未知群聊"}`;
-  if (targetKind === "legacy_live2d") return "旧 Live2D 会话";
-  if (targetKind === "internal") return "内部会话";
-  if (targetKind === "legacy_session") return "旧私聊会话";
-  return `私聊 ${id || "未知用户"}`;
-}
-
-function secondaryNavItems(view = state.activeView) {
-  return SECONDARY_NAV[view] || [];
-}
-
-function defaultSecondaryNav(view = state.activeView) {
-  return secondaryNavItems(view)[0]?.id || "";
-}
-
-function activeSecondaryNav(view = state.activeView) {
-  const items = secondaryNavItems(view);
-  if (!items.length) return "";
-  const active = state.secondaryNav[view];
-  if (view === "archive" && active === "repair") {
-    state.secondaryNav[view] = "maintenance";
-    return "maintenance";
-  }
-  if (view === "archive" && CONFIG_ADVANCED_FALLBACKS[active]) {
-    state.secondaryNav[view] = CONFIG_ADVANCED_FALLBACKS[active];
-    return state.secondaryNav[view];
-  }
-  if (items.some((item) => item.id === active)) return active;
-  state.secondaryNav[view] = items[0].id;
-  return items[0].id;
-}
-
-function activeSecondaryItem(view = state.activeView) {
-  const active = activeSecondaryNav(view);
-  return secondaryNavItems(view).find((item) => item.id === active) || null;
-}
-
-function secondaryNavRenderItems(view = state.activeView) {
-  const items = secondaryNavItems(view);
-  const active = activeSecondaryNav(view);
-  return items.map((item, index) => ({
-    ...item,
-    renderKey: `${item.id}-${index}`,
-    isActiveLoopItem: item.id === active,
-  }));
-}
-
-function renderSecondaryNav(view = state.activeView, immediate = false) {
-  if (view === "review") return;
-  const items = secondaryNavItems(view);
-  if (!items.length) {
-    renderBuckets();
+async function syncPalette() {
+  const payload = await apiTry(() => apiGet("/ui-preferences"), null);
+  if (payload) {
+    applyPalette(payload.palette);
     return;
   }
-  const rail = document.querySelector(".object-rail");
-  const railTitle = document.querySelector(".rail-head b");
-  const clearButton = $("#clearTargetBtn");
-  rail?.classList.remove("is-scoped-rail");
-  rail?.classList.add("is-secondary-nav", "is-looped-secondary-nav");
-  if (railTitle) railTitle.textContent = view === "archive" ? "维护与配置" : "二级导航";
-  if (clearButton) clearButton.textContent = view === "archive" ? "回到顶部" : "默认";
-  const renderItems = secondaryNavRenderItems(view);
-  $("#bucketList").innerHTML = renderItems.map((item) => `
-    <button class="bucket secondary-nav-item${item.isActiveLoopItem ? " is-active" : ""}" data-secondary-nav="${escapeHtml(item.id)}" data-loop-key="${escapeHtml(item.renderKey)}" type="button" aria-current="${item.isActiveLoopItem ? "true" : "false"}">
-      <b>${escapeHtml(item.label)}</b>
-      <small>${escapeHtml(item.sublabel)}</small>
-      <div class="badges"><span class="badge blue">${escapeHtml(item.badge)}</span></div>
-    </button>
-  `).join("");
-  $$("#bucketList [data-secondary-nav]").forEach((item) => {
-    item.addEventListener("click", () => selectSecondaryNav(item.dataset.secondaryNav));
-  });
-  const activeItem = activeSecondaryItem(view);
-  $("#activeTarget").textContent = activeItem ? `${VIEWS[view]?.title || "二级页"} · ${activeItem.label}` : (VIEWS[view]?.title || "二级页");
-  resetRailCoverflow();
-  requestAnimationFrame(() => moveSecondaryNavToStandard(immediate));
-}
-
-async function selectSecondaryNav(id) {
-  const view = state.activeView;
-  if (!secondaryNavItems(view).some((item) => item.id === id)) return;
-  const prevActive = state.secondaryNav[view];
-  if (prevActive === id || state.secondaryNavSwitching) return;
-  state.secondaryNav[view] = id;
+  // 后端暂时不可达时退回上次缓存，避免面板莫名变回默认紫色
   try {
-    state.secondaryNavSwitching = true;
-    const list = $("#bucketList");
-    if (list) {
-      list.querySelectorAll(".secondary-nav-item").forEach((el) => {
-        const isActive = el.dataset.secondaryNav === id;
-        el.classList.toggle("is-active", isActive);
-        el.setAttribute("aria-current", isActive ? "true" : "false");
-      });
-      const activeItem = activeSecondaryItem(view);
-      $("#activeTarget").textContent = activeItem ? `${VIEWS[view]?.title || "二级页"} · ${activeItem.label}` : (VIEWS[view]?.title || "二级页");
-    }
-    moveSecondaryNavToStandard(false);
-    clearDetail();
-    await loadActiveView();
-    scrollActiveWorkspaceToTop({ immediate: true });
-  } finally {
-    state.secondaryNavSwitching = false;
+    const cached = window.localStorage.getItem(PALETTE_KEY);
+    if (cached) applyPalette(cached);
+  } catch (error) { /* 忽略存储禁用 */ }
+}
+
+function applyTheme(theme, options = {}) {
+  state.theme = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = state.theme;
+  const label = $("#themeToggleLabel");
+  if (label) label.textContent = state.theme === "dark" ? "深色" : "浅色";
+  try {
+    window.localStorage.setItem(THEME_KEY, state.theme);
+  } catch (error) {
+    /* 忽略存储禁用 */
+  }
+  window.dispatchEvent(new CustomEvent("mc:theme", { detail: state.theme }));
+  // 2.6.6：localStorage 在部分 WebView 里会被清掉，主题再落一份到插件数据目录
+  if (options.persist !== false) {
+    apiPost("/ui-preferences/save", { dark_mode: state.theme === "dark" }).catch(() => {});
   }
 }
 
-function moveSecondaryNavToStandard(immediate = false) {
-  if (state.activeView === "review") return;
-  const app = $("#app");
-  const list = $("#bucketList");
-  const rail = document.querySelector(".object-rail.is-secondary-nav");
-  if (!app || !list || !rail) return;
-  const items = Array.from(list.querySelectorAll(".secondary-nav-item"));
-  const active = list.querySelector(".secondary-nav-item.is-active");
-  if (!active || !items.length) return;
-  const currentShift = parseFloat(getComputedStyle(app).getPropertyValue("--secondary-nav-shift")) || 0;
-  const standard = items[Math.min(1, items.length - 1)];
-  const activeTop = active.getBoundingClientRect().top - currentShift;
-  const standardTop = standard.getBoundingClientRect().top - currentShift;
-  list.style.transition = immediate ? "none" : "";
-  app.style.setProperty("--secondary-nav-shift", `${Math.round(standardTop - activeTop)}px`);
-  if (immediate) {
-    list.offsetHeight;
-    list.style.transition = "";
+/* ------------------------------------------------------------
+   导航结构
+   ------------------------------------------------------------ */
+const NAV = [
+  { id: "overview", label: "总览", icon: "gauge", views: ["overview"] },
+  {
+    id: "library",
+    label: "记忆库",
+    icon: "library",
+    views: ["navigate", "inspect", "core", "botlife"],
+  },
+  {
+    id: "insight",
+    label: "洞察",
+    icon: "spark",
+    views: ["microscope", "synergy"],
+  },
+  {
+    id: "bridge",
+    label: "联动",
+    icon: "link",
+    views: ["companion", "external"],
+  },
+  {
+    id: "import",
+    label: "导入",
+    icon: "download",
+    views: ["chatimport", "migrate", "queue", "quarantine", "processed"],
+  },
+  {
+    id: "settings",
+    label: "设置",
+    icon: "sliders",
+    views: ["config", "acl"],
+  },
+];
+
+const VIEWS = {};
+
+function defineView(id, config) {
+  VIEWS[id] = Object.assign({ id }, config);
+}
+
+function findGroupOf(viewId) {
+  for (const group of NAV) {
+    if (group.views.includes(viewId)) return group.id;
   }
+  return "overview";
 }
 
-function scrollActiveWorkspaceToTop(options = {}) {
-  const behavior = options.immediate || prefersReducedMotion() ? "auto" : "smooth";
-  const activeView = document.querySelector(`#view-${state.activeView}`);
-  const candidates = [
-    activeView?.querySelector(".archive-grid"),
-    activeView?.querySelector(".config-panel-stack"),
-    activeView?.querySelector(".page-panel-stack"),
-    activeView?.querySelector(".row-list"),
-    activeView?.querySelector(".track-strip"),
-    activeView,
-    document.querySelector(".workspace-main"),
-  ].filter(Boolean);
-  const seen = new Set();
-  candidates.forEach((element) => {
-    if (seen.has(element)) return;
-    seen.add(element);
-    if (typeof element.scrollTo === "function") {
-      element.scrollTo({ top: 0, left: 0, behavior });
-    }
-  });
-}
-
-function contextParams(extra = {}) {
-  const bucket = activeBucket();
-  const params = new URLSearchParams();
-  Object.entries(extra).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && String(value).trim()) {
-      params.set(key, String(value).trim());
-    }
-  });
-  if (!bucket || bucket.id === "all") return params;
-  if (bucket.id === "self") {
-    params.set("visibility", "bot_self");
-    return params;
-  }
-  if (bucket.scope) params.set("scope", bucket.scope);
-  if (bucket.scope === "private") {
-    if (bucket.target_id) params.set("entity_id", bucket.target_id);
-    if (bucket.session_id) params.set("session_id", bucket.session_id);
-  } else if (bucket.scope === "group") {
-    if (bucket.group_id) {
-      params.set("group_id", bucket.group_id);
-    } else if (bucket.target_id) {
-      params.set("entity_id", bucket.target_id);
-    }
-    if (bucket.session_id) params.set("session_id", bucket.session_id);
-  }
-  return params;
-}
-
-function microscopeContextId(bucket, botId = "") {
-  if (!bucket || bucket.id === "all" || !botId) return bucket?.id || "all";
-  return JSON.stringify([bucket.id, botId]);
-}
-
-function microscopeBuckets() {
-  const contexts = [];
-  state.buckets.filter(isWindowBucket).forEach((bucket) => {
-    const samples = (bucket.microscope_contexts || []).filter(
-      (item) => Number(item.searchable_count || 0) > 0,
+/* ------------------------------------------------------------
+   侧栏渲染
+   ------------------------------------------------------------ */
+function renderRail() {
+  const host = $("#railNav");
+  host.innerHTML = NAV.map((group) => {
+    const isOpen = group.id === state.group;
+    const groupIcon = icon(group.icon);
+    const subs = group.views
+      .map((viewId) => {
+        const view = VIEWS[viewId];
+        if (!view || view.hidden) return "";
+        const active = state.view === viewId ? " is-active" : "";
+        return (
+          '<button class="nav-sub' + active + '" type="button" data-view="' + viewId + '">' +
+          esc(view.navLabel || view.title) +
+          "</button>"
+        );
+      })
+      .join("");
+    const hasSubs = subs.trim().length > 0;
+    const item =
+      '<button class="nav-item' + (group.id === state.group ? " is-active" : "") + '" type="button" ' +
+      'data-group="' + group.id + '" data-view="' + group.views[0] + '">' +
+      groupIcon +
+      '<span class="nav-label">' + esc(group.label) + "</span>" +
+      (hasSubs
+        ? '<span class="nav-chevron" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg></span>'
+        : "") +
+      "</button>";
+    return (
+      '<div class="nav-group' + (isOpen ? " is-open" : "") + '" data-group-wrap="' + group.id + '">' +
+      item +
+      (hasSubs ? '<div class="nav-subs"><div class="nav-subs-inner">' + subs + "</div></div>" : "") +
+      "</div>"
     );
-    const botSamples = samples.filter((item) => item.bot_id);
-    const selectable = botSamples.length ? botSamples : samples.slice(0, 1);
-    selectable.forEach((sample) => {
-      contexts.push({
-        ...bucket,
-        microscope_id: microscopeContextId(bucket, sample.bot_id),
-        session_id: sample.session_id || bucket.session_id || "",
-        group_id: sample.group_id || bucket.group_id || "",
-        bot_id: sample.bot_id || "",
-        searchable_count: Number(sample.searchable_count || 0),
-      });
-    });
-  });
-  return contexts;
-}
-
-function microscopeBucket() {
-  return microscopeBuckets().find((bucket) => (
-    bucket.microscope_id === state.microscopeBucketId
-  )) || state.buckets.find((bucket) => bucket.id === "all") || {
-    id: "all",
-    label: "全部可检索记忆",
-  };
-}
-
-function microscopeBucketLabel(bucket = microscopeBucket()) {
-  if (!bucket || bucket.id === "all") return "全部可检索记忆";
-  const title = splitWindowBucketTitle(bucket);
-  return [title.primary, title.secondary, bucket.bot_id ? `Bot ${bucket.bot_id}` : ""]
-    .filter(Boolean)
-    .join(" · ");
-}
-
-function updateMicroscopeContextMeta() {
-  const meta = $("#microscopeContextMeta");
-  if (!meta) return;
-  const bucket = microscopeBucket();
-  if (bucket.id === "all") {
-    meta.textContent = "管理检索 · 全部可检索记忆";
-    return;
-  }
-  meta.textContent = `${windowKindLabel(bucket.scope)}上下文 · ${microscopeBucketLabel(bucket)}`;
-}
-
-function renderMicroscopeContexts() {
-  const select = $("#microscopeContext");
-  if (!select) return;
-  const windows = microscopeBuckets();
-  if (!windows.some((bucket) => bucket.microscope_id === state.microscopeBucketId)) {
-    state.microscopeBucketId = "all";
-  }
-  const groups = ["private", "group"].map((scope) => {
-    const options = windows.filter((bucket) => bucket.scope === scope);
-    if (!options.length) return "";
-    return `
-      <optgroup label="${scope === "group" ? "群聊" : "私聊"}">
-        ${options.map((bucket) => `
-          <option value="${escapeHtml(bucket.microscope_id)}">${escapeHtml(`${microscopeBucketLabel(bucket)} · ${bucket.searchable_count || 0} 条候选`)}</option>
-        `).join("")}
-      </optgroup>
-    `;
-  }).join("");
-  select.innerHTML = `<option value="all">全部可检索记忆（管理检索）</option>${groups}`;
-  select.value = state.microscopeBucketId;
-  updateMicroscopeContextMeta();
-}
-
-function clearMicroscopeResults(message = "选择范围并输入内容后开始检索。") {
-  const result = $("#searchResult");
-  if (!result) return;
-  result.setAttribute("aria-busy", "false");
-  result.innerHTML = `<div class="empty-state">${escapeHtml(message)}</div>`;
-}
-
-function setMicroscopeSearchBusy(busy) {
-  const button = $("#runSearchBtn");
-  if (!button) return;
-  button.disabled = Boolean(busy);
-  button.classList.toggle("is-loading", Boolean(busy));
-  button.textContent = busy ? "检索中" : "开始检索";
-}
-
-function invalidateMicroscopeSearch(message) {
-  state.microscopeSearchToken += 1;
-  setMicroscopeSearchBusy(false);
-  clearMicroscopeResults(message);
-}
-
-function contextPayload(query, bucket = microscopeBucket()) {
-  const payload = { query, top_k: 8, context_mode: "all" };
-  if (!bucket || bucket.id === "all") return payload;
-  payload.context_mode = "session";
-  payload.scope = bucket.scope || "unknown";
-  payload.session_id = bucket.session_id || "";
-  payload.bot_id = bucket.bot_id || "";
-  if (bucket.scope === "private") {
-    payload.user_id = bucket.target_id || "";
-  }
-  if (bucket.scope === "group") {
-    payload.group_id = bucket.group_id || bucket.target_id || "";
-  }
-  return payload;
-}
-
-function normalizeOverviewLayout(layout) {
-  return layout === "cinema" ? "cinema" : "standard";
-}
-
-function syncOverviewLayoutControls() {
-  const layout = normalizeOverviewLayout(state.overviewLayout);
-  state.overviewLayout = layout;
-  document.documentElement.dataset.overviewLayout = layout;
-  $("#app")?.setAttribute("data-ui-mode", layout);
-  const eyebrow = $("#workspaceEyebrow");
-  if (eyebrow) eyebrow.textContent = layout === "cinema" ? "Locked Frame" : "Memory Management";
-  $$(".overview-layout-option").forEach((button) => {
-    const active = button.dataset.overviewLayout === layout;
-    button.classList.toggle("is-active", active);
-    button.setAttribute("aria-checked", active ? "true" : "false");
-    button.tabIndex = active ? 0 : -1;
-  });
-}
-
-function setOverviewLayout(layout, { persist = true, announce = true } = {}) {
-  const next = normalizeOverviewLayout(layout);
-  const changed = next !== state.overviewLayout;
-  state.overviewLayout = next;
-  if (persist) {
-    try {
-      window.localStorage.setItem(OVERVIEW_LAYOUT_KEY, next);
-    } catch (_) {
-      // 本地存储不可用时，本次页面内的切换仍然有效。
-    }
-  }
-  syncOverviewLayoutControls();
-  if (!changed) return;
-
-  const app = $("#app");
-  app?.classList.remove("is-overview-restoring", "is-overview-booting", "is-standard-overview-entering");
-  if (app && !app.classList.contains("is-workspace")) {
-    if (next === "cinema") {
-      playInitialOverviewEntrance();
-    } else if (!prefersReducedMotion()) {
-      app.classList.add("is-standard-overview-entering");
-      window.setTimeout(() => app.classList.remove("is-standard-overview-entering"), 420);
-    }
-  }
-  if (app?.classList.contains("is-workspace") && state.activeView === "review") {
-    syncPersonalLayoutForUiMode();
-  }
-  if (announce) {
-    const live = $("#overviewLayoutAnnouncement");
-    if (live) live.textContent = next === "cinema" ? "已切换到放映馆界面" : "已切换到简洁管理界面";
-  }
-}
-
-function memoryStatsItems(stats) {
-  const currentFiles = stats.memory_storage || stats.wal?.current_files || stats.wal || {};
-  const databaseBytes = Math.max(0, Number(currentFiles.database_bytes ?? currentFiles.db_bytes ?? 0));
-  const walBytes = Math.max(0, Number(currentFiles.wal_bytes ?? 0));
-  const shmBytes = Math.max(0, Number(currentFiles.shm_bytes ?? 0));
-  const reportedBytes = Number(stats.memory_storage_bytes ?? currentFiles.total_bytes);
-  const storageBytes = Number.isFinite(reportedBytes)
-    ? Math.max(0, reportedBytes)
-    : databaseBytes + walBytes + shmBytes;
-  return [
-    { key: "memory-count", label: "记忆", value: stats.total_memories ?? 0 },
-    {
-      key: "memory-storage",
-      label: "记忆大小",
-      value: formatFileSize(storageBytes),
-      title: `数据库 ${formatFileSize(databaseBytes)} · WAL ${formatFileSize(walBytes)} · SHM ${formatFileSize(shmBytes)}`,
-    },
-    { key: "private-memory", label: "私聊记忆", value: stats.by_scope?.private ?? 0 },
-    { key: "group-memory", label: "群聊记忆", value: stats.by_scope?.group ?? 0 },
-  ];
-}
-
-function renderStats(stats) {
-  const items = memoryStatsItems(stats);
-  const filmStats = $("#stats");
-  if (filmStats) filmStats.innerHTML = items.map(({ key, label, value, title = "" }) => `
-    <article class="stat ${key === "memory-storage" ? "is-storage" : ""}" data-stat="${escapeHtml(key)}"${title ? ` title="${escapeHtml(title)}"` : ""}>
-      <b>${escapeHtml(value)}</b><span>${escapeHtml(label)}</span>
-    </article>
-  `).join("");
-  const standardStats = $("#standardStats");
-  if (standardStats) standardStats.innerHTML = items.map(({ key, label, value, title = "" }) => `
-    <article class="overview-kpi ${key === "memory-storage" ? "is-storage" : ""}" data-stat="${escapeHtml(key)}"${title ? ` title="${escapeHtml(title)}"` : ""}>
-      <span>${escapeHtml(label)}</span><b>${escapeHtml(value)}</b>
-    </article>
-  `).join("");
-}
-
-function normalizeBuckets(rawBuckets) {
-  const normalized = [
-    {
-      id: "all",
-      label: "全部记忆",
-      sublabel: "不限定对象",
-      memory_count: state.stats.total_memories || 0,
-      latest_at: "",
-    },
-    {
-      id: "self",
-      label: "Bot 自己",
-      sublabel: "行动、创作、搜索、阅读",
-      memory_count: 0,
-      latest_at: "",
-    },
-  ];
-  for (const item of rawBuckets || []) {
-    const scope = compact(item.scope, "unknown");
-    const targetId = compact(item.target_id, "");
-    if (!targetId) continue;
-    const targetKind = compact(item.target_kind, "");
-    const name = cleanWindowDisplayName(item.target_name || item.display_name || "");
-    const label = windowDisplayLabel(scope, targetId, name, targetKind);
-    const identifierLabel = windowIdentifierLabel(scope, targetId, targetKind);
-    const microscopeContexts = (Array.isArray(item.sample_contexts) ? item.sample_contexts : []).map((context) => ({
-      bot_id: compact(context.bot_id, ""),
-      session_id: compact(context.session_id, ""),
-      group_id: compact(context.group_id, ""),
-      memory_count: Number(context.memory_count || 0),
-      archived_count: Number(context.archived_count || 0),
-      searchable_count: Number(
-        context.searchable_count
-        ?? Math.max(0, Number(context.memory_count || 0) - Number(context.archived_count || 0)),
-      ),
-    }));
-    if (!microscopeContexts.length) {
-      microscopeContexts.push({
-        bot_id: compact(item.sample_bot_id, ""),
-        session_id: compact(item.sample_session_id, ""),
-        group_id: compact(item.sample_group_id, ""),
-        memory_count: Number(item.memory_count || 0),
-        archived_count: Number(item.archived_count || 0),
-        searchable_count: Number(
-          item.searchable_count
-          ?? Math.max(0, Number(item.memory_count || 0) - Number(item.archived_count || 0)),
-        ),
-      });
-    }
-    normalized.push({
-      id: `${scope}:${targetId}`,
-      scope,
-      target_id: targetId,
-      target_kind: targetKind,
-      display_name: name,
-      identifier_label: identifierLabel,
-      group_id: item.sample_group_id || (scope === "group" ? targetId : ""),
-      session_id: item.sample_session_id || "",
-      bot_id: item.sample_bot_id || "",
-      microscope_contexts: microscopeContexts,
-      label,
-      sublabel: identifierLabel,
-      memory_count: item.memory_count || 0,
-      archived_count: item.archived_count || 0,
-      latest_at: item.latest_at || "",
-    });
-  }
-  return normalized;
-}
-
-function renderStandardRecentBuckets() {
-  const host = $("#standardRecentBuckets");
-  const meta = $("#overviewScopeMeta");
-  if (!host) return;
-  const windows = state.buckets.filter(isWindowBucket);
-  const privateCount = windows.filter((bucket) => bucket.scope === "private").length;
-  const groupCount = windows.filter((bucket) => bucket.scope === "group").length;
-  if (meta) meta.textContent = `${privateCount} 个私聊 · ${groupCount} 个群聊`;
-
-  const recent = [...windows]
-    .sort((left, right) => String(right.latest_at || "").localeCompare(String(left.latest_at || "")))
-    .slice(0, 5);
-  if (!recent.length) {
-    host.innerHTML = '<p class="overview-empty">还没有私聊或群聊记忆</p>';
-    return;
-  }
-  host.innerHTML = recent.map((bucket) => {
-    const view = bucket.scope === "group" ? "film" : "maintain";
-    const kind = bucket.scope === "group" ? "群" : "私";
-    return `
-      <button class="overview-scope-row" data-overview-view="${view}" data-overview-bucket="${escapeHtml(bucket.id)}" type="button">
-        <span class="overview-scope-kind is-${escapeHtml(bucket.scope)}" aria-hidden="true">${kind}</span>
-        <span class="overview-scope-copy">
-          <b>${escapeHtml(bucket.label)}</b>
-          <small>${escapeHtml(formatTime(bucket.latest_at))}</small>
-        </span>
-        <span class="overview-scope-count">${escapeHtml(bucket.memory_count || 0)} 条</span>
-      </button>
-    `;
   }).join("");
 }
 
-function bucketCard(bucket) {
-  const active = bucket.id === state.activeBucketId ? " is-active" : "";
-  const windowTitle = isWindowBucket(bucket) ? splitWindowBucketTitle(bucket) : null;
-  const title = windowTitle ? `
-      <span class="bucket-title-lines">
-        <b>${escapeHtml(windowTitle.primary)}</b>
-        <em>${escapeHtml(windowTitle.secondary)}</em>
-      </span>
-    ` : `<b>${escapeHtml(bucket.label)}</b>`;
-  return `
-    <article class="bucket${active}${windowTitle ? " bucket-window-card" : ""}" data-bucket-id="${escapeHtml(bucket.id)}" role="button" tabindex="0" aria-current="${bucket.id === state.activeBucketId ? "true" : "false"}">
-      ${title}
-      ${windowTitle ? "" : `<small>${escapeHtml(bucket.sublabel || "")}</small>`}
-      <div class="badges">
-        <span class="badge blue">${escapeHtml(bucket.memory_count || 0)} 条</span>
-      </div>
-    </article>
-  `;
+function setRailStatus(kind, text) {
+  const node = $("#railStatus");
+  if (!node) return;
+  node.className = "rail-status" + (kind ? " is-" + kind : "");
+  const label = $("#railStatusText");
+  if (label) label.textContent = text;
 }
 
-function scopedRailConfig(scope) {
-  if (scope === "group") {
-    return { title: "群聊列表", clear: "全部群聊", label: "全部群聊", sublabel: "不限定群聊", badge: "群聊" };
-  }
-  return { title: "私聊用户", clear: "全部私聊", label: "全部私聊", sublabel: "不限定用户", badge: "私聊" };
-}
+/* ------------------------------------------------------------
+   路由
+   ------------------------------------------------------------ */
+let renderToken = 0;
 
-function bindBucketListInteractions() {
-  $$("#bucketList [data-bucket-id]").forEach((item) => {
-    item.addEventListener("click", (event) => {
-      selectBucket(item.dataset.bucketId);
-    });
-    item.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        selectBucket(item.dataset.bucketId);
-      }
-    });
-  });
-}
-
-function currentRailScope() {
-  if (state.activeView === "film") return "group";
-  if (state.activeView === "relations") return "private";
-  if (state.activeView === "maintain") return "private";
-  return "";
-}
-
-function scopedViewScope(view = state.activeView) {
-  if (view === "film") return "group";
-  if (view === "relations") return "private";
-  if (view === "maintain") return "private";
-  return "";
-}
-
-function scopedViewTarget(view = state.activeView) {
-  if (view === "film") return "#groupMemoryList";
-  if (view === "relations") return "#relationList";
-  if (view === "maintain") return "#privateMemoryList";
-  return "";
-}
-
-function renderScopedModeControls(view = state.activeView) {
-  const scope = scopedViewScope(view);
-  if (!scope) return;
-  const title = view === "film" ? $("#groupMemoryTitle") : view === "relations" ? $("#userMemoryTitle") : $("#privateMemoryTitle");
-  const hint = view === "film" ? $("#groupMemoryHint") : view === "relations" ? $("#userMemoryHint") : $("#privateMemoryHint");
-  if (title) title.textContent = view === "relations" ? "用户档案与记忆" : `${windowKindLabel(scope)}记忆`;
-  if (hint) hint.textContent = VIEWS[view]?.hint || "";
-  updateScopedClearButton(view);
-}
-
-function updateScopedClearButton(view = state.activeView) {
-  const button = view === "film" ? $("#clearCurrentGroupMemoryBtn") : ["relations", "maintain"].includes(view) ? $("#clearCurrentPrivateMemoryBtn") : null;
-  const bucket = activeBucket();
-  const scope = scopedViewScope(view);
-  const canClear = Boolean(bucket && bucket.id !== "all" && bucket.scope === scope && bucket.target_id);
-  if (button) {
-    button.disabled = !canClear;
-    button.title = canClear ? `清空 ${bucket.label} 的记忆` : `请先选择具体${scope === "group" ? "群聊" : "私聊用户"}`;
-  }
-  if (view === "film") {
-    const memberInput = $("#clearGroupMemberUserId");
-    const memberButton = $("#clearGroupMemberMemoryBtn");
-    if (memberInput) {
-      memberInput.disabled = !canClear;
-      memberInput.placeholder = canClear ? "群成员 QQ" : "先选择具体群聊";
-    }
-    if (memberButton) {
-      memberButton.disabled = !canClear;
-      memberButton.title = canClear ? `清空 ${bucket.label} 中某个成员的记忆` : "请先选择具体群聊";
-    }
-  }
-}
-
-function renderScopedBucketRail(scope) {
-  const rail = document.querySelector(".object-rail");
-  rail?.classList.remove("is-secondary-nav", "is-looped-secondary-nav");
-  rail?.classList.add("is-scoped-rail");
-  $("#app")?.style.removeProperty("--secondary-nav-shift");
-  renderScopedModeControls();
-  const config = scopedRailConfig(scope);
-  const railTitle = document.querySelector(".rail-head b");
-  const clearButton = $("#clearTargetBtn");
-  if (railTitle) railTitle.textContent = config.title;
-  if (clearButton) clearButton.textContent = config.clear;
-
-  const scopedBuckets = state.buckets.filter((bucket) => bucket.scope === scope);
-  if (state.activeBucketId !== "all" && !scopedBuckets.some((bucket) => bucket.id === state.activeBucketId)) {
-    state.activeBucketId = "all";
-  }
-  renderScopeControls();
-  const totalCount = scopedBuckets.reduce((sum, bucket) => sum + Number(bucket.memory_count || 0), 0);
-  const allBucket = {
-    id: "all",
-    label: config.label,
-    sublabel: config.sublabel,
-    memory_count: totalCount,
-  };
-  $("#bucketList").innerHTML = [allBucket, ...scopedBuckets].map((bucket) => bucketCard(bucket)).join("");
-  bindBucketListInteractions();
-  $("#activeTarget").textContent = state.activeBucketId === "all" ? config.label : bucketLabel();
-  updateScopedClearButton();
-  requestRailCoverflow();
-  centerActiveBucket();
-}
-
-function renderBuckets() {
-  const rail = document.querySelector(".object-rail");
-  rail?.classList.remove("is-secondary-nav", "is-looped-secondary-nav");
-  rail?.classList.remove("is-scoped-rail");
-  $("#app")?.style.removeProperty("--secondary-nav-shift");
-  const railTitle = document.querySelector(".rail-head b");
-  const clearButton = $("#clearTargetBtn");
-  if (railTitle) railTitle.textContent = "观察对象";
-  if (clearButton) clearButton.textContent = "全部";
-  $("#bucketList").innerHTML = state.buckets.map(bucketCard).join("");
-  const objectCards = $("#objectCards");
-  if (objectCards) {
-    objectCards.innerHTML = state.buckets.map((bucket) => `
-      <article class="object-card${bucket.id === state.activeBucketId ? " is-active" : ""}" data-bucket-id="${escapeHtml(bucket.id)}" role="button" tabindex="0" aria-current="${bucket.id === state.activeBucketId ? "true" : "false"}">
-        <span class="item-title">${escapeHtml(bucket.label)}</span>
-        <div class="item-meta">${escapeHtml(bucket.sublabel || "全局范围")} · 最近 ${escapeHtml(formatTime(bucket.latest_at))}</div>
-        <div class="badges">
-          <span class="badge blue">${escapeHtml(bucket.memory_count || 0)} 条记忆</span>
-        </div>
-      </article>
-    `).join("");
-  }
-  bindBucketListInteractions();
-  // Event delegation: single handler for all bucket cards
-  if (objectCards) {
-    objectCards.onclick = (event) => {
-      const card = event.target.closest("[data-bucket-id]");
-      if (card && objectCards.contains(card)) {
-        selectBucket(card.dataset.bucketId);
-      }
-    };
-    objectCards.onkeydown = (event) => {
-      const card = event.target.closest("[data-bucket-id]");
-      if (card && objectCards.contains(card) && (event.key === "Enter" || event.key === " ")) {
-        event.preventDefault();
-        selectBucket(card.dataset.bucketId);
-      }
-    };
-  }
-  $("#activeTarget").textContent = bucketLabel();
-  requestRailCoverflow();
-  centerActiveBucket();
-}
-
-function renderPersonalDateRail(dates, selectedDate) {
-  const app = $("#app");
-  const list = $("#bucketList");
-  const rail = document.querySelector(".object-rail");
-  rail?.classList.remove("is-secondary-nav", "is-looped-secondary-nav");
-  rail?.classList.remove("is-scoped-rail");
-  app?.style.removeProperty("--secondary-nav-shift");
-  const animate = state.animatePersonalDateRail && !prefersReducedMotion();
-  const keepReelMotion = state.animatePersonalViewportRail && !prefersReducedMotion();
-  if (app && list && !animate && !keepReelMotion) {
-    list.style.transition = "none";
-    app.style.removeProperty("--personal-reel-shift");
-    list.offsetHeight;
-    list.style.transition = "";
-  }
-  state.personalDates = Array.isArray(dates) ? dates : [];
-  state.selectedPersonalDate = selectedDate || state.personalDates[0] || "";
-  const railTitle = document.querySelector(".rail-head b");
-  const clearButton = $("#clearTargetBtn");
-  if (railTitle) railTitle.textContent = "日期胶卷";
-  if (clearButton) clearButton.textContent = "今天";
-  $("#bucketList").innerHTML = state.personalDates.length ? state.personalDates.map((date) => {
-    const active = date === state.selectedPersonalDate ? " is-active" : "";
-    const label = date === todayKey() ? "今天" : formatDateLabel(date);
-    return `
-      <button class="bucket date-reel${active}" data-personal-date="${escapeHtml(date)}" type="button" aria-current="${date === state.selectedPersonalDate ? "true" : "false"}">
-        <b>${escapeHtml(label)}</b>
-        <small>${escapeHtml(date)}</small>
-      </button>
-    `;
-  }).join("") : `<div class="empty-state">还没有可选择的日期。</div>`;
-  $$("#bucketList [data-personal-date]").forEach((item) => {
-    item.addEventListener("click", () => withBusy("正在切换个人记忆日期...", () => selectPersonalDate(item.dataset.personalDate)));
-  });
-  $("#activeTarget").textContent = state.selectedPersonalDate ? `个人记忆 · ${state.selectedPersonalDate}` : "个人记忆";
-  resetRailCoverflow();
-  state.pendingPersonalFilmReveal = animate;
-  state.animatePersonalDateRail = false;
-  requestAnimationFrame(() => movePersonalDateToStandard(!animate));
-}
-
-async function selectPersonalDate(date) {
-  const nextDate = date || "";
-  const changed = nextDate && nextDate !== state.selectedPersonalDate;
-  if (!changed) return;
-  const previous = {
-    date: state.selectedPersonalDate,
-    schedule: state.selectedScheduleIndex,
-    album: state.selectedPersonalAlbumIndex,
-    subjective: state.selectedSubjectiveMemoryIndex,
-    snapshot: state.personalSnapshot,
-    data: state.personalData,
-  };
+async function go(viewId, options) {
+  const view = VIEWS[viewId];
+  if (!view || view.hidden) return;
+  const opts = options || {};
+  state.view = viewId;
+  state.group = findGroupOf(viewId);
   try {
-    if (state.personalViewport !== "album") {
-      await retractScheduleFilmBeforeDateMove();
-    }
-    state.selectedPersonalDate = nextDate;
-    state.selectedScheduleIndex = "";
-    state.selectedPersonalAlbumIndex = "";
-    state.selectedSubjectiveMemoryIndex = "";
-    state.animatePersonalDateRail = true;
-    if (state.personalViewport === "album") {
-      await switchPersonalAlbumDate();
-      resetRailCoverflow();
+    window.localStorage.setItem(NAV_KEY, viewId);
+  } catch (error) {
+    /* 忽略 */
+  }
+
+  const cinemaOverview = state.mode === "cinema" && viewId === "overview";
+  $("#viewEyebrow").textContent = cinemaOverview ? "MEMORY COMPANION / ARCHIVE OS" : (view.eyebrow || "Memory Companion");
+  $("#viewTitle").textContent = cinemaOverview ? "记忆终端" : view.title;
+  $("#viewHint").textContent = cinemaOverview ? "档案阵列、通道筛选与实时记忆状态" : (view.hint || "");
+  document.title = (cinemaOverview ? "记忆终端" : view.title) + " · 记忆面板";
+  renderRail();
+
+  const token = renderToken + 1;
+  renderToken = token;
+  const host = $("#content");
+  host.innerHTML = '<div class="skeleton" style="height:220px;border-radius:13px"></div>';
+
+  try {
+    const payload = await view.load(opts);
+    if (token !== renderToken) return;
+    host.innerHTML = "";
+    const node = document.createElement("div");
+    node.innerHTML = view.render(payload, opts);
+    host.appendChild(node);
+    if (typeof view.mount === "function") view.mount(node, payload, opts);
+  } catch (error) {
+    if (token !== renderToken) return;
+    host.innerHTML =
+      '<div class="empty"><b>这个视图没能加载出来</b><span>' + esc(error.message || "未知错误") + "</span></div>";
+  }
+}
+
+function refresh() {
+  go(state.view, { silent: true });
+}
+
+/* ------------------------------------------------------------
+   组件片段
+   ------------------------------------------------------------ */
+function kpi(label, value, foot, tone, goto, iconName, filter) {
+  const inner =
+    (iconName ? icon(iconName, "kpi-icon") : "") +
+    '<span class="kpi-label">' + esc(label) + "</span>" +
+    '<span class="kpi-value">' + esc(value) + "</span>" +
+    (foot ? '<span class="kpi-foot">' + esc(foot) + "</span>" : "");
+  const toneAttr = tone ? ' data-tone="' + esc(tone) + '"' : "";
+  if (goto) {
+    return (
+      '<button class="kpi is-link" type="button"' + toneAttr +
+      ' data-goto="' + esc(goto) + '"' +
+      (filter ? ' data-filter="' + esc(filter) + '"' : "") + ">" +
+      inner +
+      '<span class="kpi-go" aria-hidden="true">›</span></button>'
+    );
+  }
+  return '<article class="kpi"' + toneAttr + ">" + inner + "</article>";
+}
+
+function badge(text, tone) {
+  return '<span class="badge' + (tone ? '" data-tone="' + esc(tone) : "") + '">' + esc(text) + "</span>";
+}
+
+function emptyState(title, text) {
+  return '<div class="empty"><b>' + esc(title) + "</b><span>" + esc(text) + "</span></div>";
+}
+
+function card(title, sub, bodyHtml, actionsHtml, extraClass) {
+  return (
+    '<section class="card ' + (extraClass || "") + '">' +
+    '<div class="card-head"><div><h3>' + esc(title) + "</h3>" +
+    (sub ? '<div class="card-sub">' + esc(sub) + "</div>" : "") +
+    "</div>" +
+    (actionsHtml ? '<div class="card-head-actions">' + actionsHtml + "</div>" : "") +
+    "</div>" +
+    (bodyHtml || "") +
+    "</section>"
+  );
+}
+
+function meter(label, value, max) {
+  const pct = clamp(((Number(value) || 0) / (Number(max) || 1)) * 100, 0, 100);
+  return (
+    '<div class="meter"><div class="meter-head"><span>' + esc(label) + "</span><b>" + esc(num(value)) + "</b></div>" +
+    '<div class="meter-track"><div class="meter-fill" style="width:' + pct.toFixed(1) + '%"></div></div></div>'
+  );
+}
+
+const SCOPE_META = {
+  private: { label: "私聊", tone: "private", icon: "chat", desc: "一对一会话中沉淀的记忆" },
+  group: { label: "群聊", tone: "group", icon: "users", desc: "群窗口内的公共与成员记忆" },
+  profile: { label: "用户档案", tone: "relation", icon: "user", desc: "画像 / 偏好 / 关系的统一档案" },
+  personal: { label: "Bot 个人记忆", tone: "personal", icon: "sun", desc: "Bot 自身日程、相册与主观记忆" },
+  core: { label: "核心记忆", tone: "gold", icon: "star", desc: "强制注入的稳定事实与规则" },
+  external: { label: "外部接口", tone: "external", icon: "plug", desc: "由其他插件经 bridge 写入" },
+};
+
+const TYPE_LABEL = {
+  profile: "画像",
+  user_profile: "画像",
+  user_habit: "习惯",
+  preference: "偏好",
+  user_preference: "偏好",
+  relationship: "关系",
+  relationship_claim: "关系",
+  relationship_phase_summary: "关系阶段",
+  fact: "事实",
+  stable_fact: "稳定事实",
+  user_fact: "用户事实",
+  manual_memory: "手动记忆",
+  explicit_memory: "明确记忆",
+  event: "事件",
+  conversation_event: "会话事件",
+  important_event: "重要事件",
+  timeline_event: "时间线事件",
+  state: "稳定状态",
+  current_state: "当前状态",
+  stable_state: "稳定状态",
+  plan: "计划",
+  promise: "承诺",
+  emotion: "情绪",
+  schedule: "日程",
+  schedule_fragment: "日程片段",
+  daily_digest: "每日摘要",
+  action: "行为",
+  image_action: "图像行为",
+  thought: "想法",
+  companion_note: "陪伴想法",
+  internal_note: "内部想法",
+  summary: "摘要",
+  note: "备注",
+  rule: "规则",
+  boundary: "边界",
+};
+
+const VISIBILITY_LABEL = {
+  public: "公开",
+  private: "私有",
+  group_shared: "群内共享",
+  bot_self: "仅 Bot 自身",
+  restricted: "受限",
+};
+
+const LIFECYCLE_LABEL = {
+  active: "活跃",
+  stable: "稳定",
+  fading: "淡出",
+  archived: "归档",
+  expired: "过期",
+};
+
+const VALIDITY_LABEL = {
+  current: "当前有效",
+  historical: "历史有效",
+  unknown: "待确认",
+  superseded: "已被取代",
+};
+
+const DURABILITY_LABEL = { permanent: "永久", durable: "长期", transient: "短期" };
+const SENSITIVITY_LABEL = { low: "低", normal: "普通", high: "高", critical: "敏感" };
+const REALITY_LABEL = { real: "真实", fictional: "虚构", uncertain: "不确定" };
+
+const WEIGHT_LABEL = {
+  persona_importance: "人格重要性",
+  relationship_weight: "关系",
+  emotional_weight: "情绪",
+  promise_weight: "承诺",
+  open_loop_weight: "未完成",
+  creative_weight: "创作",
+  preference_weight: "偏好",
+  self_continuity_weight: "自我连续",
+  freshness_weight: "新鲜度",
+  scar_weight: "伤痕",
+  emotional_debt_weight: "情绪债",
+  intimacy_weight: "亲密度",
+  vulnerability_weight: "脆弱",
+};
+
+function memoryTone(memory) {
+  const scope = compact(memory.scope);
+  if (scope === "private") return "private";
+  if (scope === "group") return "group";
+  const type = compact(memory.memory_type);
+  if (type === "relationship") return "relation";
+  if (type === "preference" || type === "profile") return "relation";
+  if (type === "fact" || type === "state") return "fact";
+  if (compact(memory.source_plugin) && compact(memory.source_plugin) !== "self") return "external";
+  return "";
+}
+
+function memoryTitle(memory) {
+  const summary = compact(memory.canonical_summary);
+  if (summary) return summary;
+  const content = compact(memory.content);
+  if (!content) return "（空内容）";
+  const firstLine = content.split(/\r?\n/)[0].trim();
+  return firstLine || content.slice(0, 60);
+}
+
+function memoryRow(memory, index) {
+  const tone = memoryTone(memory);
+  const title = memoryTitle(memory);
+  const typeLabel = TYPE_LABEL[compact(memory.memory_type)] || compact(memory.memory_type) || "记忆";
+  const scopeLabel = SCOPE_META[compact(memory.scope)] ? SCOPE_META[compact(memory.scope)].label : compact(memory.scope) || "未分类";
+  const parts = [typeLabel, scopeLabel];
+  if (compact(memory.subject && memory.subject.name)) parts.push(compact(memory.subject.name));
+  if (compact(memory.updated_at_local)) parts.push(compact(memory.updated_at_local));
+  return (
+    '<button class="row" type="button" data-memory="' + esc(memory.id) + '">' +
+    '<div class="row-main"><div class="row-title">' + esc(clip(title, 96)) + "</div>" +
+    '<div class="row-sub">' + esc(parts.join(" · ")) + "</div></div>" +
+    '<div class="row-meta">' +
+    (tone ? badge(scopeLabel, tone) : "") +
+    badge("重要 " + num(compact(memory.importance, 0)), "accent") +
+    "</div></button>"
+  );
+}
+
+/* ============================================================
+   记忆详情抽屉
+   ============================================================ */
+function memoryDetailHtml(memory) {
+  const type = compact(memory.memory_type);
+  const scope = compact(memory.scope);
+  const tone = memoryTone(memory);
+  const weights = memory.persona_weights && typeof memory.persona_weights === "object" ? memory.persona_weights : {};
+  const weightKeys = Object.keys(weights).filter((key) => Number.isFinite(Number(weights[key])));
+  const tags = Array.isArray(memory.tags) ? memory.tags : [];
+  const topics = Array.isArray(memory.topics) ? memory.topics : [];
+  const facts = Array.isArray(memory.key_facts) ? memory.key_facts : [];
+  const range = memory.time_range && typeof memory.time_range === "object" ? memory.time_range : {};
+
+  const section = (title, body) =>
+    body ? '<div class="drawer-section"><h4>' + esc(title) + "</h4>" + body + "</div>" : "";
+
+  const kv = (pairs) =>
+    '<dl class="kv">' +
+    pairs
+      .filter((pair) => compact(pair[1]) !== "")
+      .map((pair) => "<dt>" + esc(pair[0]) + "</dt><dd>" + esc(pair[1]) + "</dd>")
+      .join("") +
+    "</dl>";
+
+  const rows = [
+    section(
+      "内容",
+      '<div class="drawer-content">' + esc(compact(memory.content, "（空）")) + "</div>"
+    ),
+    section(
+      "摘要",
+      compact(memory.canonical_summary)
+        ? '<div class="drawer-content">' + esc(memory.canonical_summary) + "</div>"
+        : ""
+    ),
+    facts.length
+      ? section(
+          "关键事实",
+          '<div class="row-list">' +
+            facts.map((fact) => '<div class="row" style="cursor:default"><div class="row-main"><div class="row-title" style="white-space:normal">' + esc(fact) + "</div></div></div>").join("") +
+            "</div>"
+        )
+      : "",
+    section("证据", compact(memory.evidence_preview) ? '<div class="drawer-content">' + esc(memory.evidence_preview) + "</div>" : ""),
+    section(
+      "分类与来源",
+      kv([
+        ["记忆 ID", compact(memory.id)],
+        ["类型", (TYPE_LABEL[type] || type || "-") + (type ? "（" + type + "）" : "")],
+        ["范围", (SCOPE_META[scope] ? SCOPE_META[scope].label : scope || "-")],
+        ["会话", compact(memory.session_id)],
+        ["群 ID", compact(memory.group_id)],
+        ["来源插件", compact(memory.source_plugin) || "本插件"],
+        ["导入批次", compact(memory.import_batch_id)],
+        ["主体", compact(memory.subject && memory.subject.name) + (compact(memory.subject && memory.subject.role) ? "（" + compact(memory.subject.role) + "）" : "")],
+        ["客体", compact(memory.object && memory.object.name)],
+        ["人格 ID", compact(memory.persona_id)],
+        ["归属 Bot", compact(memory.owner_bot_id)],
+      ])
+    ),
+    section(
+      "权重",
+      kv([
+        ["重要性", num(memory.importance)],
+        ["置信度", num(memory.confidence)],
+        ["显著性", num(memory.salience)],
+        ["强化分", num(memory.reinforcement_score)],
+        ["注入次数", String(int(memory.injection_count))],
+        ["最近注入", fmtTime(memory.last_injected_at)],
+      ]) +
+        (weightKeys.length
+          ? '<div class="tag-row" style="margin-top:9px">' +
+            weightKeys
+              .slice(0, 12)
+              .map((key) => badge((WEIGHT_LABEL[key] || key) + " " + num(weights[key]), "accent"))
+              .join("") +
+            "</div>"
+          : "")
+    ),
+    section(
+      "生命周期",
+      kv([
+        ["可见性", (VISIBILITY_LABEL[compact(memory.visibility)] || compact(memory.visibility) || "-")],
+        ["可说性", compact(memory.sayability)],
+        ["现实层级", (REALITY_LABEL[compact(memory.reality_level)] || compact(memory.reality_level) || "-")],
+        ["生命周期", (LIFECYCLE_LABEL[compact(memory.lifecycle)] || compact(memory.lifecycle) || "-")],
+        ["时效状态", (VALIDITY_LABEL[compact(memory.validity_status)] || compact(memory.validity_status) || "-")],
+        ["有效区间", (compact(memory.valid_from) || "…") + " → " + (compact(memory.valid_to) || "…")],
+        ["持久度", (DURABILITY_LABEL[compact(memory.durability)] || compact(memory.durability) || "-")],
+        ["敏感度", (SENSITIVITY_LABEL[compact(memory.sensitivity)] || compact(memory.sensitivity) || "-")],
+        ["记忆理由", compact(memory.memory_reason)],
+        ["提及策略", compact(memory.mention_policy)],
+        ["可提及分", memory.mentionability_score === null || memory.mentionability_score === undefined ? "" : num(memory.mentionability_score)],
+        ["关系阶段", compact(memory.relationship_phase)],
+        ["衰减模式", compact(memory.decay_mode)],
+        ["时间范围", compact(range.start_at_local) ? compact(range.start_at_local) + " → " + compact(range.end_at_local) : ""],
+      ])
+    ),
+    section(
+      "时间",
+      kv([
+        ["创建", fmtTime(memory.created_at) + "（" + compact(memory.created_at_local) + "）"],
+        ["更新", fmtTime(memory.updated_at) + "（" + compact(memory.updated_at_local) + "）"],
+        ["发生", fmtTime(memory.occurred_at) + "（" + compact(memory.occurred_at_local) + "）"],
+      ])
+    ),
+    section(
+      "标签与主题",
+      (tags.length ? '<div class="tag-row">' + tags.map((tag) => badge(tag, "fact")).join("") + "</div>" : "") +
+        (topics.length ? '<div class="tag-row" style="margin-top:6px">' + topics.map((tag) => badge(tag, "gold")).join("") + "</div>" : "")
+    ),
+    section(
+      "去重与合并",
+      kv([
+        ["规范键", compact(memory.canonical_key)],
+        ["合并条数", String(int(memory.merged_count))],
+        ["内容指纹", compact(memory.content_fingerprint)],
+        ["复核状态", compact(memory.review_status)],
+      ])
+    ),
+  ].join("");
+
+  const actions =
+    '<div class="drawer-section"><h4>操作</h4>' +
+    '<div class="card is-tight" style="background:var(--surface-2)">' +
+    '<div class="config-form">' +
+    '<button class="btn is-sm assembly-open-btn" type="button" id="openAssemblyViewerBtn">打开三维结构</button>' +
+    '<div class="field"><span>内容</span><textarea id="editContent" rows="5">' + esc(compact(memory.content)) + "</textarea></div>" +
+    '<div class="field is-inline"><span>重要性</span><input id="editImportance" type="number" step="0.01" min="0" max="1" value="' + esc(num(memory.importance, 2) === "-" ? "0.5" : num(memory.importance, 2)) + '" /></div>' +
+    '<div class="field is-inline"><span>置信度</span><input id="editConfidence" type="number" step="0.01" min="0" max="1" value="' + esc(num(memory.confidence, 2) === "-" ? "0.5" : num(memory.confidence, 2)) + '" /></div>' +
+    '<div class="field is-inline"><span>显著性</span><input id="editSalience" type="number" step="0.01" min="0" max="1" value="' + esc(num(memory.salience, 2) === "-" ? "0.5" : num(memory.salience, 2)) + '" /></div>' +
+    '<div class="field is-inline"><span>可见性</span><select id="editVisibility">' +
+      Object.keys(VISIBILITY_LABEL).map((key) => '<option value="' + key + '"' + (compact(memory.visibility) === key ? " selected" : "") + ">" + VISIBILITY_LABEL[key] + "</option>").join("") +
+    "</select></div>" +
+    '<div class="field is-inline"><span>生命周期</span><select id="editLifecycle">' +
+      Object.keys(LIFECYCLE_LABEL).map((key) => '<option value="' + key + '"' + (compact(memory.lifecycle) === key ? " selected" : "") + ">" + LIFECYCLE_LABEL[key] + "</option>").join("") +
+    "</select></div>" +
+    '<div class="pill-row" style="justify-content:flex-end;margin-top:4px">' +
+      '<button class="btn is-sm is-danger" type="button" id="deleteMemoryBtn">删除</button>' +
+      '<button class="btn is-sm is-primary" type="button" id="saveMemoryBtn">保存修改</button>' +
+    "</div></div></div></div>";
+
+  return rows + actions;
+}
+
+function bindMemoryActions(memoryId) {
+  const viewerBtn = $("#openAssemblyViewerBtn");
+  if (viewerBtn) viewerBtn.addEventListener("click", () => openAssemblyViewer(memoryId));
+  const saveBtn = $("#saveMemoryBtn");
+  if (saveBtn) {
+    saveBtn.addEventListener("click", async () => {
+      const payload = {
+        id: memoryId,
+        content: $("#editContent").value,
+        importance: Number($("#editImportance").value),
+        confidence: Number($("#editConfidence").value),
+        salience: Number($("#editSalience").value),
+        visibility: $("#editVisibility").value,
+        lifecycle: $("#editLifecycle").value,
+      };
+      await withBusy("正在保存…", async () => {
+        await apiPost("/memory/update", payload);
+        invalidatePool();
+        toast("记忆已更新", "ok");
+        closeDrawer();
+        refresh();
+      });
+    });
+  }
+  const delBtn = $("#deleteMemoryBtn");
+  if (delBtn) {
+    delBtn.addEventListener("click", async () => {
+      const confirmed = await showInlineConfirmation("删除记忆", "确定删除这条记忆？该操作不可撤销。", "删除");
+      if (!confirmed) return;
+      await withBusy("正在删除…", async () => {
+        await apiPost("/memory/delete", { id: memoryId });
+        invalidatePool();
+        toast("记忆已删除", "ok");
+        closeDrawer();
+        refresh();
+      });
+    });
+  }
+}
+
+async function openMemory(memoryId) {
+  await withBusy("正在读取记忆…", async () => {
+    const response = await apiGet("/memory?id=" + encodeURIComponent(memoryId));
+    // The page API wraps detail responses as { memory: ... }; normalize it
+    // here so all detail renderers receive the actual memory object.
+    const memory = response && response.memory ? response.memory : response;
+    if (!memory || typeof memory !== "object") throw new Error("记忆详情为空");
+    openDrawer(clip(memoryTitle(memory), 42), "记忆详情", memoryDetailHtml(memory));
+    bindMemoryActions(memoryId);
+  });
+}
+
+async function openAssemblyViewer(memoryId) {
+  const viewer = $("#assemblyViewer");
+  const canvas = $("#assemblyViewerCanvas");
+  if (!viewer || !canvas) return;
+  const ticket = ++assemblyViewerTicket;
+  const title = $("#drawerTitle")?.textContent || "档案结构";
+  $("#assemblyViewerTitle").textContent = title;
+  $("#assemblyViewerFile").textContent = "FILE " + compact(memoryId) + " / INTERNAL DATABASE";
+  viewer.hidden = false;
+  viewer.setAttribute("aria-hidden", "false");
+  document.body.classList.add("assembly-viewer-open");
+  $("#assemblyViewerLoading").hidden = false;
+  $("#assemblyViewerRetry").hidden = true;
+  const mount = () => window.MemoryCinema3D?.mountAssemblyViewer(canvas, {
+    onState: (value) => { const node = $("#assemblyViewerState"); if (node) node.textContent = value; },
+    onError: () => { const node = $("#assemblyViewerRetry"); if (node) node.hidden = false; },
+  });
+  let mounted;
+  if (window.MemoryCinema3D?.mountAssemblyViewer) mounted = await mount();
+  else {
+    await Promise.race([
+      new Promise((resolve) => window.addEventListener("memory-cinema-ready", resolve, { once: true })),
+      sleep(8000),
+    ]);
+    if (!window.MemoryCinema3D?.mountAssemblyViewer) {
+      canvas.innerHTML = '<span class="scene-loading">ASSEMBLY VIEWER / UNAVAILABLE</span>';
+      $("#assemblyViewerLoading").hidden = true;
+      $("#assemblyViewerRetry").hidden = false;
       return;
     }
-    clearDetail();
-    await loadPersonalMemory();
-    resetRailCoverflow();
-  } catch (error) {
-    state.selectedPersonalDate = previous.date;
-    state.selectedScheduleIndex = previous.schedule;
-    state.selectedPersonalAlbumIndex = previous.album;
-    state.selectedSubjectiveMemoryIndex = previous.subjective;
-    state.personalSnapshot = previous.snapshot;
-    state.personalData = previous.data;
-    state.animatePersonalDateRail = false;
-    renderPersonalDateRail(state.personalDates, previous.date);
-    const target = $("#personalMemoryList");
-    if (target && previous.snapshot && previous.data) {
-      target.innerHTML = renderPersonalMemoryWorkspace(previous.snapshot, previous.data);
-      bindPersonalMemoryWorkspace(target, previous.snapshot, previous.data);
-      hydratePersonalAlbumImages(target);
-    }
-    throw error;
+    mounted = await mount();
   }
-}
-
-function movePersonalDateToStandard(immediate = false) {
-  if (state.activeView !== "review") return;
-  const app = $("#app");
-  const list = $("#bucketList");
-  if (!app || !list) return;
-  const reels = Array.from(list.querySelectorAll(".bucket.date-reel"));
-  const active = list.querySelector(".bucket.date-reel.is-active");
-  if (!active || !reels.length) return;
-  const currentShift = parseFloat(getComputedStyle(app).getPropertyValue("--personal-reel-shift")) || 0;
-  const standard = reels[Math.min(1, reels.length - 1)];
-  const activeTop = active.getBoundingClientRect().top - currentShift;
-  const standardTop = standard.getBoundingClientRect().top - currentShift;
-  list.style.transition = immediate ? "none" : "";
-  app.style.setProperty("--personal-reel-shift", `${Math.round(standardTop - activeTop)}px`);
-  if (immediate) {
-    list.offsetHeight;
-    list.style.transition = "";
-  }
-  schedulePersonalScheduleAlign(immediate);
-}
-
-function schedulePersonalScheduleAlign(immediate = false) {
-  const list = $("#bucketList");
-  window.clearTimeout(state.personalAlignTimer);
-  if (immediate || !list) {
-    requestAnimationFrame(alignPersonalScheduleToReel);
+  if (ticket !== assemblyViewerTicket || viewer.hidden) {
+    mounted?.dispose?.();
     return;
   }
-  const finish = (event) => {
-    if (event.target !== list || event.propertyName !== "transform") return;
-    window.clearTimeout(state.personalAlignTimer);
-    alignPersonalScheduleToReel();
-  };
-  list.addEventListener("transitionend", finish, { once: true });
-  state.personalAlignTimer = window.setTimeout(alignPersonalScheduleToReel, 780);
+  state.assemblyViewer = mounted;
+  $("#assemblyViewerLoading").hidden = true;
 }
 
-function todayKey() {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function formatDateLabel(date) {
-  const parsed = new Date(`${date}T00:00:00`);
-  if (Number.isNaN(parsed.getTime())) return date || "-";
-  return parsed.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
-}
-
-function centerActiveBucket() {
-  const active = $("#bucketList .bucket.is-active");
-  if (!active || !$("#app").classList.contains("is-workspace") || state.activeView === "review" || document.querySelector(".object-rail")?.classList.contains("is-secondary-nav")) return;
-  window.setTimeout(() => {
-    if (state.activeView === "review" || document.querySelector(".object-rail")?.classList.contains("is-secondary-nav")) return;
-    active.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
-    requestRailCoverflow();
-  }, 40);
-}
-
-function requestRailCoverflow() {
-  const rail = document.querySelector(".object-rail");
-  if (
-    state.activeView === "review"
-    || rail?.classList.contains("is-secondary-nav")
-    || rail?.classList.contains("is-scoped-rail")
-  ) {
-    resetRailCoverflow();
-    return;
+function closeAssemblyViewer() {
+  assemblyViewerTicket += 1;
+  state.assemblyViewer?.dispose?.();
+  state.assemblyViewer = null;
+  const viewer = $("#assemblyViewer");
+  if (viewer) {
+    viewer.hidden = true;
+    viewer.setAttribute("aria-hidden", "true");
   }
-  if (railCoverflowFrame) return;
-  railCoverflowFrame = window.requestAnimationFrame(() => {
-    railCoverflowFrame = 0;
-    updateRailCoverflow();
-  });
+  document.body.classList.remove("assembly-viewer-open");
 }
 
-function resetRailCoverflow() {
-  $("#bucketList")?.querySelectorAll(".bucket").forEach((bucket) => {
-    ["--cf-rot", "--cf-scale", "--cf-z", "--cf-x", "--cf-opacity"].forEach((name) => {
-      bucket.style.removeProperty(name);
-    });
-    bucket.style.removeProperty("z-index");
-    bucket.classList.remove("is-cover-center");
-  });
-}
-
-function updateRailCoverflow() {
-  const list = $("#bucketList");
-  if (!list || !$("#app").classList.contains("is-workspace") || state.activeView === "review") return;
-  const listRect = list.getBoundingClientRect();
-  const centerY = listRect.top + listRect.height / 2;
-  const half = listRect.height / 2 || 1;
-  list.querySelectorAll(".bucket").forEach((bucket) => {
-    const rect = bucket.getBoundingClientRect();
-    const bucketY = rect.top + rect.height / 2;
-    const distance = Math.max(-1, Math.min(1, (bucketY - centerY) / half));
-    const amount = Math.abs(distance);
-    const rotate = Math.max(-58, Math.min(58, distance * 62));
-    const scale = 1.08 - amount * 0.22;
-    const depth = -amount * 110;
-    const shift = -amount * 12;
-    bucket.style.setProperty("--cf-rot", `${rotate.toFixed(2)}deg`);
-    bucket.style.setProperty("--cf-scale", scale.toFixed(3));
-    bucket.style.setProperty("--cf-z", `${depth.toFixed(1)}px`);
-    bucket.style.setProperty("--cf-x", `${shift.toFixed(1)}px`);
-    bucket.style.setProperty("--cf-opacity", String((1 - amount * 0.42).toFixed(3)));
-    bucket.style.zIndex = String(1000 - Math.round(amount * 900));
-    bucket.classList.toggle("is-cover-center", amount < 0.23);
-  });
-}
-
-async function loadStats() {
-  const data = await apiGet("/stats");
-  state.stats = data.stats || {};
-  renderStats(state.stats);
-  setMessage("");
-}
-
-async function loadBuckets() {
-  const loadToken = ++state.bucketLoadToken;
-  const hadLoadedBuckets = state.buckets.length > 0;
-  const data = await apiGet("/buckets?limit=180");
-  if (loadToken !== state.bucketLoadToken) return false;
-  state.buckets = normalizeBuckets(data.buckets || []);
-  if (!state.buckets.some((bucket) => bucket.id === state.activeBucketId)) {
-    state.activeBucketId = "all";
-  }
-  const microscopeContextStillAvailable = state.microscopeBucketId === "all"
-    || microscopeBuckets().some((bucket) => bucket.microscope_id === state.microscopeBucketId);
-  if (!microscopeContextStillAvailable) state.microscopeBucketId = "all";
-  if (hadLoadedBuckets) {
-    invalidateMicroscopeSearch(
-      microscopeContextStillAvailable
-        ? "记忆范围已刷新，请重新检索。"
-        : "原检索范围已失效，请重新选择。",
-    );
-  }
-  const scope = currentRailScope();
-  if ($("#app")?.classList.contains("is-workspace") && scope) {
-    renderScopedBucketRail(scope);
-  } else if ($("#app")?.classList.contains("is-workspace") && state.activeView !== "review") {
-    renderSecondaryNav(state.activeView, true);
-  } else if (state.activeView !== "review") {
-    renderBuckets();
-  }
-  renderMicroscopeContexts();
-  renderStandardRecentBuckets();
-  return true;
-}
-
-async function selectBucket(id) {
-  state.activeBucketId = id || "all";
-  const scope = currentRailScope();
-  if (scope) {
-    renderScopedBucketRail(scope);
-  } else {
-    renderBuckets();
-  }
-  clearDetail();
-  await loadActiveView();
-  requestRailCoverflow();
-}
-
-function prepareOverviewStripReturn() {
-  $$(".filmstrip").forEach((strip, index) => {
-    const style = strip.getAttribute("style") || "";
-    const off = parseFloat((style.match(/--off:\s*(-?[\d.]+)px/) || [0, 0])[1]);
-    const direction = off < 0 ? -1 : 1;
-    strip.style.removeProperty("transition");
-    strip.style.removeProperty("transform");
-    strip.style.removeProperty("--exit-axis");
-    strip.style.removeProperty("--exit-y");
-    strip.style.removeProperty("--exit-delay");
-    strip.style.setProperty("--return-from-off", `${off + direction * 720}px`);
-    strip.style.setProperty("--return-delay", `${Math.min(index * 42, 260)}ms`);
-  });
-}
-
-function prepareOverviewStripExit(view) {
-  const distance = Math.max(window.innerWidth || 0, window.innerHeight || 0, 960) + 5200;
-  $$(".filmstrip").forEach((strip) => {
-    const style = strip.getAttribute("style") || "";
-    const axis = parseFloat((style.match(/--tx:\s*(-?[\d.]+)px/) || [0, 0])[1]);
-    strip.style.removeProperty("transition");
-    strip.style.removeProperty("transform");
-    strip.style.setProperty("--exit-axis", `${axis + distance}px`);
-    strip.style.removeProperty("--exit-y");
-    strip.style.setProperty("--exit-delay", "0ms");
-  });
-}
-
-function playInitialOverviewEntrance() {
-  const app = $("#app");
-  if (!app || state.overviewLayout !== "cinema" || prefersReducedMotion() || app.classList.contains("is-workspace")) return;
-  prepareOverviewStripReturn();
-  app.classList.add("is-overview-restoring", "is-overview-booting");
-  window.setTimeout(() => {
-    app.classList.remove("is-overview-restoring", "is-overview-booting");
-  }, 1180);
-}
-
-async function playOverviewToWorkspace(view) {
-  const app = $("#app");
-  if (!app || state.overviewLayout !== "cinema" || prefersReducedMotion()) return;
-  prepareOverviewStripExit(view);
-  refreshTransitionFace();
-  app.offsetHeight;
-  app.classList.add("is-overview-exiting", "is-workspace-wipe");
-  await waitForMotion(OVERVIEW_TO_WORKSPACE_WIPE_WAIT_MS);
-}
-
-async function playWorkspaceSwitchOut() {
-  const app = $("#app");
-  const rail = document.querySelector(".object-rail");
-  if (!app || state.overviewLayout !== "cinema" || prefersReducedMotion()) return;
-  app.classList.add("is-view-switching", "is-view-exiting");
-  rail?.classList.add("is-reel-rolling-out");
-  await waitForMotion(210);
-  app.classList.remove("is-view-exiting");
-  rail?.classList.remove("is-reel-rolling-out");
-}
-
-function playWorkspaceSwitchIn() {
-  const app = $("#app");
-  const rail = document.querySelector(".object-rail");
-  if (!app || state.overviewLayout !== "cinema" || prefersReducedMotion()) return;
-  app.classList.add("is-view-entering");
-  rail?.classList.add("is-reel-rolling-in");
-  window.setTimeout(() => {
-    app.classList.remove("is-view-entering", "is-view-switching");
-    rail?.classList.remove("is-reel-rolling-in");
-  }, 560);
-}
-
-async function playScopedRailSwitchOut() {
-  const app = $("#app");
-  const rail = document.querySelector(".object-rail");
-  if (!app || state.overviewLayout !== "cinema" || prefersReducedMotion()) return;
-  app.classList.add("is-scoped-view-switching", "is-scoped-view-exiting");
-  rail?.classList.add("is-reel-rolling-out");
-  await waitForMotion(210);
-  app.classList.remove("is-scoped-view-exiting");
-  rail?.classList.remove("is-reel-rolling-out");
-}
-
-function playScopedRailSwitchIn() {
-  const app = $("#app");
-  const rail = document.querySelector(".object-rail");
-  if (!app || state.overviewLayout !== "cinema" || prefersReducedMotion()) return;
-  app.classList.add("is-scoped-view-entering");
-  rail?.classList.add("is-reel-rolling-in");
-  window.setTimeout(() => {
-    app.classList.remove("is-scoped-view-entering", "is-scoped-view-switching");
-    rail?.classList.remove("is-reel-rolling-in");
-  }, 560);
-}
-
-async function playRailRefreshTransition(task) {
-  const app = $("#app");
-  const button = $("#refreshBtn");
-  const isWorkspace = app?.classList.contains("is-workspace");
-  const cinemaMotion = isWorkspace && state.overviewLayout === "cinema" && !prefersReducedMotion();
-  const isPersonalRefresh = cinemaMotion && state.activeView === "review";
-  let armedPersonalRefresh = false;
-  button.disabled = true;
-  button.classList.add("is-loading");
+function applyMode(mode) {
+  state.mode = mode === "cinema" ? "cinema" : "standard";
+  document.documentElement.dataset.uiMode = state.mode;
+  const button = $("#modeToggle");
+  const label = $("#modeToggleLabel");
+  if (button) button.setAttribute("aria-pressed", state.mode === "cinema" ? "true" : "false");
+  if (label) label.textContent = state.mode === "cinema" ? "标准模式" : "终端模式";
   try {
-    if (isPersonalRefresh) {
-      await retractScheduleFilmBeforeDateMove();
-      state.animatePersonalDateRail = true;
-      armedPersonalRefresh = true;
-    }
-    if (cinemaMotion) {
-      document.querySelector(".object-rail")?.classList.add("is-reel-refreshing-out");
-      await waitForMotion(180);
-    }
-    await task();
-    armedPersonalRefresh = false;
-    if (cinemaMotion) {
-      const rail = document.querySelector(".object-rail");
-      rail?.classList.remove("is-reel-refreshing-out");
-      rail?.classList.add("is-reel-refreshing-in");
-      requestRailCoverflow();
-      await waitForMotion(540);
-      rail?.classList.remove("is-reel-refreshing-in");
-      if (isPersonalRefresh) requestAnimationFrame(alignPersonalScheduleToReel);
-    }
-    showToast(state.overviewLayout === "cinema" ? "胶卷已刷新" : "数据已刷新");
+    window.localStorage.setItem(MODE_KEY, state.mode);
   } catch (error) {
-    showToast(error.message || "刷新失败", "error");
-  } finally {
-    if (armedPersonalRefresh) state.animatePersonalDateRail = false;
-    button.disabled = false;
-    button.classList.remove("is-loading");
-    document.querySelector(".object-rail")?.classList.remove("is-reel-refreshing-out", "is-reel-refreshing-in");
+    /* 忽略存储禁用 */
   }
 }
 
-async function openView(view, { preserveBucket = false } = {}) {
-  if (view === "maintain") {
-    view = "relations";
-    state.userMemoryFilter = "private";
-    preserveBucket = true;
-  }
-  const app = $("#app");
-  const wasWorkspace = app.classList.contains("is-workspace");
-  const switchingWorkspaceView = wasWorkspace && state.activeView !== view;
-  const scopedRailSwitch = switchingWorkspaceView && Boolean(scopedViewScope(state.activeView)) && Boolean(scopedViewScope(view));
-  const enteringPersonalMemory = view === "review" && (!wasWorkspace || state.activeView !== "review");
-  const token = ++workspaceTransitionToken;
-  if (wasWorkspace && state.activeView === view) return;
-  if (!wasWorkspace) {
-    await playOverviewToWorkspace(view);
-    if (token !== workspaceTransitionToken) return;
-  } else if (scopedRailSwitch) {
-    await playScopedRailSwitchOut();
-    if (token !== workspaceTransitionToken) return;
-  } else if (switchingWorkspaceView) {
-    await playWorkspaceSwitchOut();
-    if (token !== workspaceTransitionToken) return;
-  }
-  if (view !== "review") removeRailMountedScheduleFilm();
-  state.personalEntranceRevealRequested = enteringPersonalMemory;
-  state.activeView = view;
-  if (view !== "review" && !preserveBucket) state.activeBucketId = "all";
-  app.classList.add("is-workspace");
-  app.classList.toggle("is-workspace-entering", !wasWorkspace);
-  app.classList.remove("is-workspace-ready");
-  if (!wasWorkspace) app.classList.remove("is-workspace-settled");
-  app.classList.toggle("is-personal-memory", view === "review");
-  app.dataset.workspaceView = view;
-  $("#backHomeBtn").classList.remove("hidden");
-  $$(".filmstrip").forEach((strip) => {
-    strip.classList.toggle("is-locked", strip.dataset.view === view);
-  });
-  $$(".view").forEach((panel) => {
-    panel.classList.toggle("is-active", panel.id === `view-${view}`);
-  });
-  $("#workspaceTitle").textContent = VIEWS[view]?.title || "记忆面板";
-  $("#workspaceHint").textContent = VIEWS[view]?.hint || "";
-  renderScopedModeControls(view);
-  if (view === "film") {
-    renderScopedBucketRail("group");
-  } else if (view === "relations" || view === "maintain") {
-    renderScopedBucketRail("private");
-  } else if (view !== "review") {
-    renderSecondaryNav(view, !switchingWorkspaceView);
-  }
-  const loading = loadActiveView();
-  requestRailCoverflow();
-  await loading;
-  if (!wasWorkspace) {
-    app.offsetHeight;
-    app.classList.add("is-workspace-ready", "is-workspace-settled");
-  }
-  if (scopedRailSwitch) {
-    playScopedRailSwitchIn();
-  } else if (switchingWorkspaceView) {
-    playWorkspaceSwitchIn();
-  }
-  if (!wasWorkspace) {
-    window.setTimeout(() => {
-      app.classList.remove("is-overview-exiting", "is-workspace-wipe", "is-workspace-entering", "is-workspace-ready");
-    }, prefersReducedMotion() ? 0 : WORKSPACE_WIPE_CLEANUP_MS);
-  }
-}
-  
-async function returnHome() {
-  const app = $("#app");
-  if (!app.classList.contains("is-workspace") || homeReturnRunning) return;
-  const cinemaMotion = state.overviewLayout === "cinema" && !prefersReducedMotion();
-  homeReturnRunning = true;
-  workspaceTransitionToken++;
-  $("#backHomeBtn").disabled = true;
-  if (cinemaMotion) {
-    refreshTransitionFace();
-    app.classList.add("is-home-wipe");
-    await waitForMotion(HOME_WIPE_SWAP_WAIT_MS);
-  }
-  removeRailMountedScheduleFilm();
-  app.classList.remove("is-workspace");
-  app.classList.remove("is-personal-memory");
-  app.classList.remove("is-conversation-import");
-  app.classList.remove("is-workspace-entering", "is-workspace-ready", "is-workspace-settled");
-  app.classList.remove("is-view-switching", "is-view-exiting", "is-view-entering");
-  app.classList.remove("is-scoped-view-switching", "is-scoped-view-exiting", "is-scoped-view-entering");
-  app.style.removeProperty("--secondary-nav-shift");
-  delete app.dataset.workspaceView;
-  if (cinemaMotion) prepareOverviewStripReturn();
-  $("#backHomeBtn").classList.add("hidden");
-  $("#backHomeBtn").disabled = false;
-  $$(".filmstrip").forEach((strip) => strip.classList.remove("is-locked"));
-  requestRailCoverflow();
-  if (cinemaMotion) {
-    app.classList.add("is-overview-restoring");
-    await waitForMotion(HOME_WIPE_TOTAL_WAIT_MS);
-  }
-  app.classList.remove("is-overview-restoring", "is-home-wipe");
-  homeReturnRunning = false;
+/* ============================================================
+   视图：总览
+   ============================================================ */
+function summaryWaitDuration(seconds) {
+  const value = Math.max(0, int(seconds));
+  if (value === 0) return "无";
+  if (value < 60) return "不足 1 分钟";
+  if (value >= 86400) return Math.floor(value / 86400) + " 天 " + Math.floor(value % 86400 / 3600) + " 小时";
+  if (value >= 3600) return Math.floor(value / 3600) + " 小时 " + Math.floor(value % 3600 / 60) + " 分钟";
+  return Math.floor(value / 60) + " 分钟";
 }
 
-async function loadActiveView() {
-  try {
-    if (state.activeView === "objects") {
-      await loadContextPanel();
-    } else if (state.activeView === "film") {
-      await loadScopedMemories("#groupMemoryList", "group", "正在读取群聊记忆...", "还没有群聊范围内的记忆。");
-    } else if (state.activeView === "microscope") {
-      applyMicroscopeView();
-    } else if (state.activeView === "relations") {
-      await loadUserMemory();
-    } else if (state.activeView === "review") {
-      await loadPersonalMemory();
-    } else if (state.activeView === "maintain") {
-      await loadScopedMemories("#privateMemoryList", "private", "正在读取私聊记忆...", "还没有私聊范围内的记忆。");
-    } else if (state.activeView === "archive") {
-      await loadArchive();
-    }
-  } catch (error) {
-    renderViewError(error);
-    showToast(error.message || "读取失败", "error");
-  }
+function summaryWaitTone(key) {
+  if (key === "identity" || key === "retry" || key === "paused" || key === "disabled") return "warn";
+  if (key === "call_limit") return "danger";
+  if (key === "running") return "ok";
+  return "fact";
 }
 
-function renderViewError(error) {
-  const targets = {
-    objects: "#contextPanel",
-    film: "#groupMemoryList",
-    relations: "#relationList",
-    review: "#personalMemoryList",
-    maintain: "#privateMemoryList",
-    archive: "#importResult",
+function summaryRecoveryCard(status) {
+  if (!status || typeof status !== "object") {
+    return card("记忆整理进度", "只读状态", emptyState("状态暂不可用", "请使用已登录的管理员面板刷新。"), "", "recovery-card");
+  }
+  const waits = status.waits || {};
+  const originals = status.unbatched || {};
+  const progress = status.progress || {};
+  const labels = status.wait_labels || {};
+  const rows = Object.keys(labels).filter((key) => int(waits[key]) > 0).map((key) =>
+    '<div class="row"><div class="row-main"><div class="row-title" title="' + esc(labels[key]) + '">' + esc(labels[key]) +
+    '</div></div><div class="row-meta">' + badge(fmtInt(waits[key]) + " 批", summaryWaitTone(key)) + "</div></div>"
+  ).join("");
+  const originalWaits = Object.keys(labels).filter((key) => int((originals.waits || {})[key]) > 0)
+    .map((key) => labels[key] + " " + fmtInt(originals.waits[key]) + " 个窗口").join(" · ");
+  const mode = !status.summary_enabled ? "自动总结已关闭"
+    : status.admission !== "normal" ? "已暂停常规整理"
+    : !status.recovery_enabled ? "后台恢复已关闭，聊天仍可触发整理"
+    : status.dispatcher_state === "degraded" ? "后台恢复已开启（调度器异常）"
+    : "后台恢复已开启";
+  return card("记忆整理进度", mode,
+    '<div class="pill-row">' +
+      badge("待处理 " + fmtInt(status.pending_batches) + " 批", "accent") +
+      badge("最老等待 " + summaryWaitDuration(status.oldest_wait_seconds), "fact") +
+      badge("每会话每小时 " + ((status.limits || {}).calls_per_session_hour === 0 ? "不限" : fmtInt((status.limits || {}).calls_per_session_hour) + " 次")) +
+      badge("全局并发 " + fmtInt((status.limits || {}).global_concurrency)) +
+    '</div><div class="row-list">' + (rows || emptyState("没有有效待处理批次", "空白历史行不计入积压。")) + '</div>' +
+    '<p class="section-note">未分批原文 ' + fmtInt(originals.events) + " 条；下一轮达到条件且身份有效 " +
+      fmtInt(originals.eligible_events) + " 条（" + fmtInt(originals.eligible_windows) + " 个窗口）。这些原文尚未计入批次。" +
+      (originalWaits ? " 当前：" + esc(originalWaits) + "。" : "") + '</p>' +
+    '<p class="section-note">正式会话记忆 ' + fmtInt(progress.adopted_memories) + " 条 · 待审候选 " +
+      fmtInt(progress.review_candidates) + " 条 · 已处理批次 " + fmtInt(progress.completed_batches) +
+      " 批 · 无新增记忆 " + fmtInt(progress.no_memory_batches) + " 批 · 隔离批次 " +
+      fmtInt(progress.quarantined_batches) + ' 批。</p>' +
+    '<p class="section-note">可以尝试整理表示队列条件已满足；模型是否可用会在实际整理时检查。查看状态不会发起模型调用或通过候选。</p>',
+    "", "recovery-card");
+}
+
+function renderCinemaOverview(data) {
+  const stats = data.stats || {};
+  const memories = Array.isArray(data.memories) ? data.memories : [];
+  const coreRecords = (data.core || []).map((block) => ({
+    id: block.id,
+    scope: "core",
+    memory_type: block.kind || "fact",
+    canonical_summary: block.label || "核心记忆",
+    content: block.content,
+    isCore: true,
+  }));
+  const buckets = Array.isArray(data.buckets) ? data.buckets : [];
+  const records = memories.length ? memories.slice(0, 32).concat(coreRecords.slice(0, 8)) : buckets.slice(0, 24).map((bucket, index) => ({
+    id: "bucket-" + index,
+    scope: bucket.scope,
+    target_id: bucket.target_id,
+    canonical_summary: bucket.label || bucket.target_name || bucket.target_id,
+    content: bucket.sample_session_id || "此档案窗口暂未提供摘要",
+    memory_count: bucket.memory_count,
+    updated_at_local: bucket.last_activity_at || bucket.updated_at,
+    isBucket: true,
+  }));
+  const cinemaChannel = (memory) => {
+    const scope = compact(memory.scope);
+    const type = compact(memory.memory_type);
+    const visibility = compact(memory.visibility);
+    if (scope === "core") return "core";
+    if (scope === "personal" || visibility === "bot_self" || type === "companion_note" || type === "schedule") return "personal";
+    if (scope === "profile" || type === "profile" || type === "preference" || type === "user_profile") return "profile";
+    if (type === "relationship" || type === "relationship_claim" || type === "relationship_phase_summary") return "relationship";
+    return "session";
   };
-  const selector = targets[state.activeView];
-  if (!selector) return;
-  const target = $(selector);
-  if (!target) return;
-  if (target.hidden) target.hidden = false;
-  target.innerHTML = panelError(error);
-  const retry = target.querySelector("[data-retry-active]");
-  if (retry) retry.addEventListener("click", () => loadActiveView());
-}
-
-function memoryRow(memory) {
-  const content = compact(memory.content, "(空内容)");
-  const canonical = compact(memory.canonical_summary, "");
-  const keyFacts = Array.isArray(memory.key_facts) ? memory.key_facts.filter(Boolean).slice(0, 2) : [];
-  const evidence = compact(memory.evidence_preview, "");
-  const previewParts = [];
-  if (canonical && canonical !== content) previewParts.push(canonical);
-  keyFacts.forEach((fact) => {
-    if (fact && fact !== content && !previewParts.includes(fact)) previewParts.push(fact);
-  });
-  if (evidence && evidence !== content && !previewParts.includes(evidence)) previewParts.push(evidence);
-  const preview = previewParts.join(" / ");
-  const topicTags = Array.isArray(memory.topics) ? memory.topics.filter(Boolean).slice(0, 2) : [];
-  return `
-    <article class="row-item memory-frame" data-memory-id="${escapeHtml(memory.id)}">
-      <div class="memory-frame-time">
-        <b>${escapeHtml(formatTime(memory.occurred_at || memory.created_at))}</b>
-        <span>${escapeHtml(shortId(memory.id))}</span>
-      </div>
-      <div class="memory-frame-main">
-        <div class="memory-frame-text">
-          <span class="item-title">${escapeHtml(content)}</span>
-          ${preview ? `<p class="memory-preview">${escapeHtml(preview)}</p>` : ""}
-        </div>
-        <div class="badges">
-          <span class="badge teal">${escapeHtml(memory.memory_type)}</span>
-          <span class="badge blue">${escapeHtml(memory.visibility)}</span>
-          <span class="badge gold">${escapeHtml(memory.reality_level)}</span>
-          ${memorySignalBadges(memory, 3)}
-          ${topicTags.map((tag) => `<span class="badge blue">${escapeHtml(tag)}</span>`).join("")}
-        </div>
-      </div>
-    </article>
-  `;
-}
-
-async function loadMemories(extra = {}) {
-  const query = $("#globalSearch").value.trim();
-  const params = contextParams({ limit: extra.limit || 80, q: query, ...extra });
-  const data = await apiGet(`/memories?${params.toString()}`);
-  return data.memories || [];
-}
-
-function scopedMemoryParams(scope, extra = {}) {
-  const query = $("#globalSearch").value.trim();
-  const params = new URLSearchParams();
-  params.set("limit", String(extra.limit || 100));
-  if (query) params.set("q", query);
-  if (scope) params.set("scope", scope);
-  Object.entries(extra).forEach(([key, value]) => {
-    if (key !== "limit" && value !== undefined && value !== null && String(value).trim()) {
-      params.set(key, String(value).trim());
-    }
-  });
-
-  const bucket = activeBucket();
-  if (!bucket || bucket.id === "all") return { params, incompatible: false };
-  if (bucket.id === "self") return { params, incompatible: Boolean(scope) };
-  if (scope && bucket.scope && bucket.scope !== scope) return { params, incompatible: true };
-
-  if (bucket.scope) params.set("scope", bucket.scope);
-  if (bucket.scope === "private") {
-    if (bucket.target_id) params.set("entity_id", bucket.target_id);
-    if (bucket.session_id) params.set("session_id", bucket.session_id);
-  } else if (bucket.scope === "group") {
-    if (bucket.group_id) params.set("group_id", bucket.group_id);
-    if (bucket.session_id) params.set("session_id", bucket.session_id);
-  }
-  return { params, incompatible: false };
-}
-
-const MEMORY_RENDER_BATCH = 20;
-
-function renderMemoryList(selector, memories, emptyText) {
-  const target = $(selector);
-  if (!target) return;
-  target.className = "row-list";
-  if (!memories.length) {
-    target.innerHTML = `<div class="empty-state">${escapeHtml(emptyText)}</div>`;
-    return;
-  }
-  // Progressive rendering: render first batch, then load more on scroll
-  let renderedCount = 0;
-  target.innerHTML = "";
-  // Event delegation: single click listener on container
-  target.onclick = (event) => {
-    const row = event.target.closest("[data-memory-id]");
-    if (row && target.contains(row)) {
-      showMemory(row.dataset.memoryId);
-    }
-  };
-
-  const sentinel = document.createElement("div");
-  sentinel.className = "progressive-sentinel";
-  sentinel.style.minHeight = "1px";
-
-  function renderBatch() {
-    const end = Math.min(renderedCount + MEMORY_RENDER_BATCH, memories.length);
-    const html = memories.slice(renderedCount, end).map(memoryRow).join("");
-    if (renderedCount === 0) {
-      target.innerHTML = html;
-    } else {
-      target.insertAdjacentHTML("beforeend", html);
-    }
-    renderedCount = end;
-    // Add or remove sentinel
-    if (renderedCount < memories.length) {
-      if (!target.contains(sentinel)) {
-        target.appendChild(sentinel);
-      }
-    } else if (target.contains(sentinel)) {
-      sentinel.remove();
-    }
-  }
-
-  renderBatch();
-
-  // Observe sentinel to load more when scrolled into view
-  if (renderedCount < memories.length) {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting) && renderedCount < memories.length) {
-          renderBatch();
-        }
-      },
-      { rootMargin: "200px" },
-    );
-    observer.observe(sentinel);
-    // Store observer for cleanup
-    target._progressiveObserver = observer;
-  } else if (target._progressiveObserver) {
-    target._progressiveObserver.disconnect();
-    target._progressiveObserver = null;
-  }
-}
-
-function relationTypesForSecondary() {
-  const active = state.userMemoryFilter || "all";
-  const map = {
-    profile: ["user_profile"],
-    preference: ["user_preference"],
-    relationship: ["relationship_claim"],
-    explicit: ["explicit_memory"],
-  };
-  return map[active] || [];
-}
-
-function syncUserMemoryFilterControls() {
-  $$('[data-user-memory-filter]').forEach((button) => {
-    if (!button.closest('#view-relations')) return;
-    const active = button.dataset.userMemoryFilter === state.userMemoryFilter;
-    button.classList.toggle('is-active', active);
-    button.setAttribute('aria-selected', active ? 'true' : 'false');
-  });
-}
-
-async function selectUserMemoryFilter(filter) {
-  const allowed = new Set(['all', 'profile', 'preference', 'relationship', 'explicit', 'private']);
-  state.userMemoryFilter = allowed.has(filter) ? filter : 'all';
-  syncUserMemoryFilterControls();
-  if (state.activeView === 'relations') await loadUserMemory();
-}
-
-async function loadScopedMemories(selector, scope, loadingText, emptyText, extra = {}) {
-  const target = $(selector);
-  if (!target) return;
-  target.className = "row-list";
-  target.innerHTML = loadingState(loadingText);
-  const { params, incompatible } = scopedMemoryParams(scope, { limit: 120, ...extra });
-  if (incompatible) {
-    const label = scope === "group" ? "群聊" : "私聊";
-    target.innerHTML = `<div class="empty-state">当前观察对象不属于${escapeHtml(label)}范围。请选择${escapeHtml(label)}对象或切回全部。</div>`;
-    return;
-  }
-  const data = await apiGet(`/memories?${params.toString()}`);
-  renderMemoryList(selector, data.memories || [], emptyText);
-}
-
-function hasMemoryType(memory, types) {
-  return types.includes(memory.memory_type);
-}
-
-function isUserMemory(memory) {
-  return hasMemoryType(memory, ["user_profile", "user_preference", "explicit_memory", "relationship_claim"]);
-}
-
-function isPersonalMemory(memory) {
-  return memory.visibility === "bot_self"
-    && (
-      hasMemoryType(memory, [
-        "schedule_fragment",
-        "persona_life",
-        "self_action",
-        "proactive_message",
-        "search_action",
-        "creative_work",
-        "image_action",
-        "qzone_action",
-        "reading_memory",
-      ])
-      || memory.source_plugin === "private_companion"
-      || (memory.tags || []).includes("schedule")
-      || (memory.tags || []).includes("persona_life")
-      || (memory.tags || []).includes("qzone")
-      || (memory.tags || []).includes("qzone_publish")
-    );
-}
-
-async function loadContextPanel() {
-  const target = $("#contextPanel");
-  if (!target) return;
-  target.className = "page-panel-stack";
-  const section = activeSecondaryNav("objects");
-  target.innerHTML = loadingState("正在读取知识图谱...");
-  const params = contextParams({ limit: section === "overview" ? 8 : 60 });
-  if (section === "relations") {
-    const data = await apiGet(`/graph?${params.toString()}`);
-    target.innerHTML = renderKnowledgeGraphEdges(data.items || []);
-  } else if (section === "threads") {
-    params.set("status", "all");
-    const data = await apiGet(`/threads?${params.toString()}`);
-    target.innerHTML = renderKnowledgeThreads(data.items || []);
-  } else if (section === "timeline") {
-    const data = await apiGet(`/timeline?${params.toString()}`);
-    target.innerHTML = renderKnowledgeTimeline(data.items || []);
-  } else if (section === "persona") {
-    target.innerHTML = `<div id="personaStatePanel" class="persona-state-panel"></div>`;
-    await loadPersonaState();
-  } else {
-    const results = await Promise.allSettled([
-      apiGet(`/graph?${params.toString()}`),
-      apiGet(`/relations?${params.toString()}`),
-      apiGet(`/threads?${new URLSearchParams({ ...Object.fromEntries(params), status: "all" }).toString()}`),
-      apiGet(`/timeline?${params.toString()}`),
-      apiGet(`/logs?${params.toString()}`),
-    ]);
-    const settled = (idx) => {
-      const result = results[idx];
-      if (result.status === "fulfilled") {
-        return { items: Array.isArray(result.value?.items) ? result.value.items : [], error: "" };
-      }
-      return { items: [], error: result.reason?.message || "读取失败，请稍后重试" };
-    };
-    const sections = results.map((_, idx) => settled(idx));
-    const failures = sections.filter((item) => item.error);
-    if (failures.length === results.length) {
-      throw results[0].reason || new Error("所有知识图谱 API 请求失败");
-    }
-    target.innerHTML = renderKnowledgeOverview({
-      graph: sections[0].items,
-      relations: sections[1].items,
-      threads: sections[2].items,
-      timeline: sections[3].items,
-      logs: sections[4].items,
-      errors: {
-        graph: sections[0].error,
-        relations: sections[1].error,
-        threads: sections[2].error,
-        timeline: sections[3].error,
-        logs: sections[4].error,
-      },
-    });
-    if (failures.length > 0) {
-      const failedNames = ["图谱边", "身份关系", "跨窗口线程", "时间线", "注入日志"].filter((_, i) => sections[i].error);
-      showToast(`${failedNames.join("、")}加载失败，已显示可用数据`, "error");
-    }
-  }
-  bindKnowledgeGraphRows(target);
-}
-
-function bindKnowledgeGraphRows(target) {
-  target.querySelectorAll("[data-thread-id]").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      withButton(button, "更新中", () => updateThreadStatus(button.dataset.threadId, button.dataset.threadNextStatus));
-    });
-  });
-  target.querySelectorAll("[data-raw]").forEach((row) => {
-    row.addEventListener("click", () => {
-      const title = row.dataset.detailTitle || "图谱节点";
-      showGenericDetail(title, JSON.parse(row.dataset.raw || "{}"));
-    });
-  });
-}
-
-async function updateThreadStatus(id, status) {
-  const result = await apiPost("/thread/status", { id, status });
-  if (!result.updated) throw new Error("线程不存在或状态未更新");
-  showToast(status === "closed" ? "线程已标记完成" : "线程已重新打开");
-  await loadContextPanel();
-}
-
-function rawAttr(value) {
-  return escapeHtml(JSON.stringify(value || {}));
-}
-
-function renderContextPanelErrors(errors = {}) {
-  const labels = { graph: "图谱边", relations: "身份关系", threads: "跨窗口线程", timeline: "时间线", logs: "注入日志" };
-  const rows = Object.entries(errors)
-    .filter(([, message]) => message)
-    .map(([key, message]) => `<div class="empty-state error-state"><b>${escapeHtml(labels[key] || key)}读取失败</b><span>${escapeHtml(message)}</span></div>`)
-    .join("");
-  return rows ? `<section class="context-section film-panel"><h4>部分数据暂不可用</h4>${rows}</section>` : "";
-}
-
-function renderKnowledgeOverview({ graph = [], relations = [], threads = [], timeline = [], logs = [], errors = {} } = {}) {
-  const activeThreads = threads.filter((item) => (item.status || "open") === "open").length;
-  return `
-    <section class="context-section film-panel">
-      <h4>知识图谱总览</h4>
-      <div class="config-grid">
-        ${configCard("图谱边", `${graph.length} 条`, "从阶段性记忆抽出的节点关联", "teal", "图谱")}
-        ${configCard("身份关系", `${relations.length} 条`, "明确关系声明和身份边界", "violet", "关系")}
-        ${configCard("开放线程", `${activeThreads} 条`, "需要跨私聊/群聊承接的线索", "gold", "线程")}
-        ${configCard("时间线节点", `${timeline.length} 条`, "最近记录的事件、消息和整理结果", "blue", "时间")}
-      </div>
-    </section>
-    ${renderContextPanelErrors(errors)}
-    ${renderKnowledgeGraphEdges(graph, "最近图谱边")}
-    ${renderKnowledgeRelations(relations, "最近身份关系")}
-    ${renderKnowledgeThreads(threads, "最近跨窗口线程")}
-    ${renderKnowledgeTimeline(timeline, "最近时间线")}
-    ${renderContextLogs(logs)}
-  `;
-}
-
-function renderKnowledgeGraphEdges(items, title = "图谱边") {
-  return `
-    <section class="context-section film-panel">
-      <h4>${escapeHtml(title)}</h4>
-      <div class="row-list compact">
-        ${items.length ? items.map((item) => `
-          <article class="row-item memory-frame" data-raw="${rawAttr(item)}" data-detail-title="知识图谱边详情">
-            <div class="memory-frame-time">
-              <b>${escapeHtml(formatTime(item.updated_at || item.created_at))}</b>
-              <span>${escapeHtml(shortId(item.id))}</span>
-            </div>
-            <div class="memory-frame-main">
-              <span class="item-title">${escapeHtml(compact(item.source_label, "未知节点"))} -> ${escapeHtml(compact(item.target_label, "未知节点"))}</span>
-              <p>${escapeHtml(compact(item.evidence, "暂无证据文本"))}</p>
-              <div class="badges">
-                <span class="badge teal">${escapeHtml(compact(item.relation_type, "edge"))}</span>
-                <span class="badge blue">${escapeHtml(compact(item.source_type, "node"))} -> ${escapeHtml(compact(item.target_type, "node"))}</span>
-                <span class="badge gold">置信 ${escapeHtml(Math.round(Number(item.confidence || 0) * 100))}%</span>
-              </div>
-            </div>
-          </article>
-        `).join("") : `<div class="empty-state">当前范围还没有图谱边。阶段性总结生成后会自动建立。</div>`}
-      </div>
-    </section>
-  `;
-}
-
-function renderKnowledgeRelations(items, title = "关系边") {
-  return `
-    <section class="context-section film-panel">
-      <h4>${escapeHtml(title)}</h4>
-      <div class="row-list compact">
-        ${items.length ? items.map((item) => `
-          <article class="row-item memory-frame" data-raw="${rawAttr(item)}" data-detail-title="关系边详情">
-            <div class="memory-frame-time">
-              <b>${escapeHtml(formatTime(item.updated_at || item.created_at))}</b>
-              <span>${escapeHtml(shortId(item.id))}</span>
-            </div>
-            <div class="memory-frame-main">
-              <span class="item-title">${escapeHtml(compact(item.subject_name || item.subject_id, "未知对象"))} -> ${escapeHtml(compact(item.object_name || item.object_id, "未知对象"))}</span>
-              <p>${escapeHtml(compact(item.evidence, "暂无证据文本"))}</p>
-              <div class="badges">
-                <span class="badge teal">${escapeHtml(compact(item.relation_type, "relation"))}</span>
-                <span class="badge blue">${escapeHtml(compact(item.scope, "scope"))}</span>
-                <span class="badge gold">置信 ${escapeHtml(Math.round(Number(item.confidence || 0) * 100))}%</span>
-              </div>
-            </div>
-          </article>
-        `).join("") : `<div class="empty-state">当前范围还没有关系边。</div>`}
-      </div>
-    </section>
-  `;
-}
-
-function renderKnowledgeThreads(items, title = "跨窗口线程") {
-  return `
-    <section class="context-section film-panel">
-      <h4>${escapeHtml(title)}</h4>
-      <div class="row-list compact">
-        ${items.length ? items.map((item) => `
-          <article class="row-item memory-frame" data-raw="${rawAttr(item)}" data-detail-title="跨窗口线程详情">
-            <div class="memory-frame-time">
-              <b>${escapeHtml(formatTime(item.updated_at || item.created_at))}</b>
-              <span>${escapeHtml(shortId(item.id))}</span>
-            </div>
-            <div class="memory-frame-main">
-              <span class="item-title">${escapeHtml(compact(item.topic, "未命名线程"))}</span>
-              <p>${escapeHtml(compact(item.content, "暂无线程内容"))}</p>
-              <div class="badges">
-                <span class="badge ${item.status === "closed" ? "violet" : "teal"}">${escapeHtml(item.status || "open")}</span>
-                <span class="badge blue">${escapeHtml(shortId(item.from_session))} -> ${escapeHtml(shortId(item.to_session))}</span>
-                <span class="badge gold">${escapeHtml(item.visibility || "shareable")}</span>
-              </div>
-              <div class="thread-actions">
-                <button class="subtle" data-thread-id="${escapeHtml(item.id)}" data-thread-next-status="${item.status === "closed" ? "open" : "closed"}" type="button">
-                  ${item.status === "closed" ? "重新打开" : "标记完成"}
-                </button>
-              </div>
-            </div>
-          </article>
-        `).join("") : `<div class="empty-state">当前范围还没有跨窗口线程。</div>`}
-      </div>
-    </section>
-  `;
-}
-
-function renderKnowledgeTimeline(items, title = "时间线") {
-  return `
-    <section class="context-section film-panel">
-      <h4>${escapeHtml(title)}</h4>
-      <div class="row-list compact">
-        ${items.length ? items.map((item) => `
-          <article class="row-item memory-frame" data-raw="${rawAttr(item)}" data-detail-title="时间线节点详情">
-            <div class="memory-frame-time">
-              <b>${escapeHtml(formatTime(item.occurred_at || item.created_at))}</b>
-              <span>${escapeHtml(shortId(item.id))}</span>
-            </div>
-            <div class="memory-frame-main">
-              <span class="item-title">${escapeHtml(compact(item.content, "空时间线节点"))}</span>
-              <div class="badges">
-                <span class="badge teal">${escapeHtml(compact(item.event_type, "event"))}</span>
-                <span class="badge blue">${escapeHtml(compact(item.scope, "scope"))}</span>
-                <span class="badge gold">${escapeHtml(shortId(item.session_id))}</span>
-              </div>
-            </div>
-          </article>
-        `).join("") : `<div class="empty-state">当前范围还没有时间线节点。</div>`}
-      </div>
-    </section>
-  `;
-}
-
-function boolLabel(value) {
-  return value ? "开启" : "关闭";
-}
-
-function queryModeLabel(mode) {
-  if (mode === "guarded_companion") return "受保护陪伴";
-  if (mode === "companion_augmented") return "增强检索";
-  return "当前消息";
-}
-
-function queryModeNote(mode) {
-  if (mode === "guarded_companion") return "线索与当前消息重叠时才扩展检索";
-  if (mode === "companion_augmented") return "直接拼接陪伴线索，适合强联动场景";
-  return "只用当前用户消息检索，记忆作为附加资料";
-}
-
-function queryModeTone(mode) {
-  if (mode === "companion_augmented") return "gold";
-  if (mode === "guarded_companion") return "teal";
-  return "blue";
-}
-
-function retrievalModeLabel(mode) {
-  if (mode === "basic") return "本地检索";
-  if (mode === "rerank") return "强制重排";
-  return "自动选择";
-}
-
-function retrievalModeNote(retrieval = {}) {
-  const mode = retrieval.mode || "auto";
-  const provider = retrieval.rerank_provider_id || "自动探测";
-  const limit = retrieval.rerank_candidate_limit ?? 32;
-  if (mode === "basic") return "不额外调用重排模型，完全使用本地可解释排序";
-  if (mode === "rerank") return `Provider ${provider} · 候选上限 ${limit}`;
-  return `有 rerank provider 时二阶段重排，否则回退本地 · 候选上限 ${limit}`;
-}
-
-function retrievalModeTone(mode) {
-  if (mode === "basic") return "blue";
-  if (mode === "rerank") return "violet";
-  return "teal";
-}
-
-function providerStateLabel(current, hasProvider, enabled = true) {
-  if (!enabled) return "未启用";
-  if (current) return current;
-  return hasProvider ? "自动探测" : "未检测到";
-}
-
-function configCard(title, value, note, tone = "blue", badge = "配置") {
-  return `
-    <article class="config-card">
-      <div class="config-card-top">
-        <span class="item-title">${escapeHtml(title)}</span>
-        <span class="badge ${escapeHtml(tone)}">${escapeHtml(badge)}</span>
-      </div>
-      <b>${escapeHtml(value)}</b>
-      <small>${escapeHtml(note)}</small>
-    </article>
-  `;
-}
-
-function contextSwitch(name, checked = false) {
-  return `
-    <label class="context-switch">
-      <input name="${escapeHtml(name)}" type="checkbox"${checked ? " checked" : ""} />
-      <span></span>
-    </label>
-  `;
-}
-
-function contextField({ label, hint, control, wide = false }) {
-  return `
-    <div class="context-form-row${wide ? " is-wide" : ""}">
-      <span>
-        <b>${escapeHtml(label)}</b>
-        <small>${escapeHtml(hint)}</small>
-      </span>
-      <div class="context-control">${control}</div>
-    </div>
-  `;
-}
-
-function blockedReasonLabel(reason) {
-  const text = String(reason || "");
-  if (text.includes("private_pair_not_current_private")) return "私聊隔离";
-  if (text.includes("other_group_public")) return "其他群聊";
-  if (text.includes("prefiltered_out_of_search_range")) return "范围外";
-  if (text.includes("companion_current_state_overlap")) return "陪伴状态重叠";
-  if (text.includes("mention_policy")) return "提及边界";
-  if (text.includes("current_state_relevance_guard")) return "当前状态保护";
-  if (text.includes("not_visible") || text.includes("visibility")) return "可见性";
-  if (text.includes("duplicate") || text.includes("redundant")) return "重复折叠";
-  return text.split(":")[0].replaceAll("_", " ") || "过滤";
-}
-
-function blockedReasonBadges(blocked = []) {
-  const counts = new Map();
-  blocked.forEach((item) => {
-    const label = blockedReasonLabel(item.reason || item);
-    counts.set(label, (counts.get(label) || 0) + 1);
-  });
-  return Array.from(counts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 4)
-    .map(([label, count]) => `<span class="badge ${count > 20 ? "red" : "teal"}">${escapeHtml(label)} ${escapeHtml(count)}</span>`)
-    .join("");
-}
-
-function renderSelectedMemoryChips(memories = [], limit = 4) {
-  return memories.slice(0, limit).map((memory) => {
-    const title = compact(memory.canonical_summary || memory.content, memory.id);
-    const policy = memory.mention_policy || "";
-    return `
-      <span class="memory-chip" title="${escapeHtml(title)}">
-        ${escapeHtml(compact(memory.memory_type, "memory"))}
-        ${policy ? `<small>${escapeHtml(mentionPolicyLabel(policy))}</small>` : ""}
-      </span>
-    `;
+  const channelLabels = { session: "会话存档", profile: "用户画像", relationship: "关系脉络", core: "核心记忆", personal: "Bot 生活" };
+  const recordButtons = records.map((memory, index) => {
+    const scope = compact(memory.scope) || "private";
+    const channel = cinemaChannel(memory);
+    const type = compact(memory.memory_type) || (memory.isBucket ? "archive" : "memory");
+    const title = memoryTitle(memory);
+    const detail = memory.isBucket
+      ? (compact(memory.target_id) || "未命名窗口") + " · " + fmtInt(memory.memory_count) + " 条记录"
+      : (TYPE_LABEL[type] || type) + " · " + (SCOPE_META[scope] ? SCOPE_META[scope].label : scope);
+    return '<button class="terminal-record" type="button" data-terminal-index="' + index + '" data-memory="' + esc(memory.isBucket || memory.isCore ? "" : memory.id) + '" data-core="' + esc(memory.isCore ? memory.id : "") + '" data-terminal-channel="' + esc(channel) + '" data-terminal-text="' + esc(title + " " + detail) + '">' +
+      '<span class="terminal-record-id mono">' + String(index + 1).padStart(3, "0") + '</span><span class="terminal-record-channel">' + esc(channelLabels[channel] || channel) + '</span><strong>' + esc(clip(title, 72)) + '</strong><span class="terminal-record-meta">' + esc(detail) + '</span><i class="terminal-record-signal">●</i></button>';
   }).join("");
+  return '<section class="terminal-stage" aria-label="Rhine Lab 记忆终端">' +
+    '<div class="terminal-stage-top"><span class="terminal-kicker">RHINE LAB / MEMORY ARCHIVE</span><span class="terminal-session mono">SESSION M-' + String(int(stats.total_memories)).padStart(6, "0") + ' <i></i> AUTHORIZED</span></div>' +
+    '<div class="terminal-scene-wrap"><div class="cinema-scene" id="cinemaScene" aria-label="三维档案阵列"><span class="scene-loading">ARCHIVE SCENE / LOADING</span></div><div class="terminal-scanline" aria-hidden="true"></div></div>' +
+    '<div class="terminal-callout"><div class="terminal-label">INTERNAL DATABASE <span>/</span> <b id="terminalCategory">记忆档案</b></div><button class="terminal-file-title" id="terminalFileTitle" type="button"><span>FILE NUMBER: </span><strong id="terminalFileId">M-001</strong><span>↗</span></button><div class="terminal-rule"><i></i></div><div class="terminal-summary"><strong id="terminalSelectedTitle">等待档案</strong><span id="terminalSelectedMeta">MEMORY CHANNEL</span></div><button class="terminal-access" id="terminalAccess" type="button">ACCESS MEMORY <span>→</span></button></div>' +
+    '<div class="terminal-feed-head"><span class="terminal-label">ARCHIVE STREAM / 记录带</span><label><span>/</span><input id="terminalSearch" type="search" placeholder="检索记录" autocomplete="off" /></label><b id="terminalResultCount">' + fmtInt(records.length) + ' RECORDS</b></div>' +
+    '<div class="terminal-feed" id="terminalFeed">' + (recordButtons || emptyState("暂无记录", "连接后会在这里展开记忆流。")) + '</div>' +
+    '<div class="terminal-controls"><div class="terminal-counter"><span>ARCHIVE / SELECT</span><strong><b id="terminalSelectedNumber">01</b><i>/</i><b>' + String(Math.max(records.length, 1)).padStart(2, "0") + '</b></strong></div><div class="terminal-arrows"><button type="button" data-terminal-prev aria-label="上一个记忆">↑</button><button type="button" data-terminal-next aria-label="下一个记忆">↓</button></div><div class="terminal-column"><button type="button" data-terminal-column-prev aria-label="上一记忆通道">←</button><span><small>MEMORY CHANNEL</small><b id="terminalChannel">ALL RECORDS</b></span><button type="button" data-terminal-column-next aria-label="下一记忆通道">→</button></div><span class="terminal-hint"><kbd>←</kbd><kbd>→</kbd> 通道 <span>/</span> <kbd>↑</kbd><kbd>↓</kbd> 档案 <span>/</span> <kbd>ENTER</kbd> 读取</span></div>' +
+    '<div class="terminal-marquee"><span>ARCHIVE CHANNEL CONNECTED</span><i>●</i><span>PERSONAL CONTEXT READY</span><i>●</i><span>RECALL ENGINE STANDBY</span><i>●</i><span>ARCHIVE CHANNEL CONNECTED</span></div>' +
+    '</section>' + summaryRecoveryCard(data.recovery);
 }
 
-function renderContextLogs(logs) {
-  return `
-    <section class="context-section context-logs film-panel">
-      <div class="personal-zone-head">
-        <h4>最近注入记录</h4>
-        <span>${escapeHtml(logs.length)} Frames</span>
-      </div>
-      <div class="row-list">
-        ${logs.length ? logs.map((item) => `
-          <article class="row-item memory-frame" data-raw="${escapeHtml(JSON.stringify(item))}" data-detail-title="注入记录详情">
-            <div class="memory-frame-time">
-              <b>${escapeHtml(formatTime(item.created_at))}</b>
-              <span>${escapeHtml(item.scope || "unknown")}</span>
-            </div>
-            <div class="memory-frame-main">
-              <div class="memory-frame-text">
-                <span class="item-title">${escapeHtml(item.query || "未记录查询文本")}</span>
-                <div class="memory-chip-row">${renderSelectedMemoryChips(item.selected_memories || [])}</div>
-              </div>
-              <div class="badges">
-                <span class="badge blue">选中 ${escapeHtml((item.selected_memory_ids || []).length)} 条</span>
-                <span class="badge teal">过滤 ${escapeHtml((item.blocked_reasons || []).length)} 条</span>
-                <span class="badge gold">${escapeHtml(shortId(item.session_id || "-"))}</span>
-                ${blockedReasonBadges(item.blocked_reasons || [])}
-              </div>
-            </div>
-          </article>
-        `).join("") : `<div class="empty-state">当前范围还没有注入日志。</div>`}
-      </div>
-    </section>
-  `;
-}
+defineView("overview", {
+  title: "总览",
+  navLabel: "总览",
+  eyebrow: "Overview",
+  hint: "记忆库规模、范围分布与联动状态的整体快照",
+  async load() {
+    const [statsPayload, buckets, core, caps, coord, memories, personal, injectionLogs, botsPayload, recoveryPayload] = await Promise.all([
+      apiGet("/stats"),
+      apiTry(() => apiGet("/buckets?limit=160"), { buckets: [] }),
+      apiTry(() => apiGet("/core-memory"), { blocks: [] }),
+      apiTry(() => apiGet("/capabilities/bot-personal"), {}),
+      apiTry(() => apiGet("/coordination/status"), { status: {} }),
+      // 列表接口必须带范围；总览用显式的 scope=all 表示“所有范围”。
+      apiTry(() => apiGet("/memories?scope=all&limit=80"), { memories: [] }),
+      apiTry(() => apiGet("/companion/personal-memory?limit=1"), null),
+      apiTry(() => apiGet("/logs?limit=12"), { items: [] }),
+      apiTry(() => apiGet("/bots"), { bots: [] }),
+      apiTry(() => apiGet("/maintenance/summary_status"), null),
+    ]);
+    const stats = (statsPayload && statsPayload.stats) || {};
+    state.stats = stats;
+    state.buckets = Array.isArray(buckets.buckets) ? buckets.buckets : [];
+    return {
+      stats,
+      recovery: recoveryPayload && recoveryPayload.status,
+      buckets: state.buckets,
+      core: core.blocks || [],
+      caps,
+      personal,
+      coord: coord.status || {},
+      memories: memories.memories || [],
+      injectionLogs: Array.isArray(injectionLogs.items) ? injectionLogs.items : [],
+      bots: Array.isArray(botsPayload.bots) ? botsPayload.bots : [],
+    };
+  },
+  render(data) {
+    if (state.mode === "cinema") return renderCinemaOverview(data);
+    const stats = data.stats || {};
+    const byScope = stats.by_scope || {};
+    const recovery = data.recovery && typeof data.recovery === "object" ? data.recovery : null;
+    const recoveryProgress = recovery && recovery.progress && typeof recovery.progress === "object" ? recovery.progress : null;
+    const storageMb = (int(stats.memory_storage_bytes) / 1048576).toFixed(1);
+    const privateCount = int(byScope.private);
+    const groupCount = int(byScope.group);
 
-async function loadUserMemory() {
-  const target = $("#relationList");
-  if (!target) return;
-  syncUserMemoryFilterControls();
-  target.innerHTML = loadingState("正在读取用户档案与记忆...");
-  await loadPortraitGovernance();
-  const types = relationTypesForSecondary();
-  const { params, incompatible } = scopedMemoryParams("private", { limit: 180 });
-  if (incompatible) {
-    target.innerHTML = '<div class="empty-state">当前对象不是私聊用户，请从左侧选择用户。</div>';
-    return;
-  }
-  // 用户工作区按精确用户身份聚合其全部私聊窗口；会话 ID 只用于旧私聊入口，
-  // 不能把同一用户在其他私聊窗口中的画像/偏好切掉。
-  if (activeBucket()?.target_id) params.delete("session_id");
-  const data = await apiGet(`/memories?${params.toString()}`);
-  const allMemories = data.memories || [];
-  let memories = allMemories;
-  if (types.length) memories = allMemories.filter((memory) => hasMemoryType(memory, types));
-  if (state.userMemoryFilter === 'private') {
-    memories = allMemories.filter((memory) => memory.scope === 'private');
-  }
-  renderMemoryList("#relationList", memories, "当前用户在这个分类下还没有记忆。");
-}
+    const kpis = [
+      kpi("记忆总量", fmtInt(stats.total_memories), storageMb + " MB 存储", "accent", "inspect", "db"),
+      kpi("私聊记忆", fmtInt(privateCount), "一对一会话", "private", "inspect", "user", "scope:private"),
+      kpi("群聊记忆", fmtInt(groupCount), "群窗口沉淀", "group", "inspect", "users", "scope:group"),
+      kpi("用户档案", fmtInt(stats.identities), "已识别身份", "relation", "inspect", "tag", "profile"),
+      kpi("核心记忆", fmtInt((data.core || []).length), "强制注入块", "gold", "core", "star"),
+      kpi("开放线程", fmtInt(stats.open_threads), "跨窗口续接", "fact", "navigate", "link"),
+      kpi("原文已记录", recoveryProgress ? fmtInt(recoveryProgress.raw_events) : "—", "不含空白历史行", "group", "inspect", "library"),
+      kpi("正式会话记忆", recoveryProgress ? fmtInt(recoveryProgress.adopted_memories) : "—", "待审候选另列", "fact", "inspect", "chat"),
+      kpi("待处理批次", recovery ? fmtInt(recovery.pending_batches) : "—", "等待原因见整理进度", "accent", "queue", "clock"),
+      kpi("待修复批次", recoveryProgress ? fmtInt(recoveryProgress.quarantined_batches) : "—", "总结失败被隔离", "gold", "quarantine", "shield"),
+      kpi("已处理，无新增记忆", recoveryProgress ? fmtInt(recoveryProgress.no_memory_batches) : "—", "原文保留，不重复总结", "private", "processed", "box"),
+    ].join("");
 
-function portraitModeText(value) {
-  return {
-    disabled: "关闭",
-    use_existing: "仅使用已有",
-    learn_and_use: "学习并使用",
-  }[String(value || "")] || "关闭";
-}
+    const entries = [
+      ["navigate", "记忆导航", "按私聊 / 群聊 / 个人等范围进入", "scope"],
+      ["inspect", "记忆检视", "逐条查看并修正记忆参数", "db"],
+      ["microscope", "记忆显微镜", "模拟一次真实召回", "scope"],
+      ["botlife", "Bot 日程与相册", "Bot 自身的生活记录", "camera"],
+      ["config", "模块配置", "按模块调整检索与注入策略", "sliders"],
+    ]
+      .map(
+        (item) =>
+          '<button class="row" type="button" data-goto="' + item[0] + '">' +
+          icon(item[3], "scope-icon") +
+          '<div class="row-main"><div class="row-title">' + esc(item[1]) + "</div>" +
+          '<div class="row-sub">' + esc(item[2]) + "</div></div>" +
+          '<div class="row-meta"><span class="badge">进入 ›</span></div></button>'
+      )
+      .join("");
 
-function renderPortraitProfileList(items) {
-  if (!items.length) return '<p class="persona-empty">尚无已同步的统一画像。画像不会从昵称猜测创建，需由 Companion 提供精确身份投影。</p>';
-  return `<div class="row-list compact portrait-profile-list">${items.map((item) => {
-    const selected = String(item.person_id || "") === state.selectedPortraitPersonId;
-    const capabilities = item.capability_summary && typeof item.capability_summary === "object" ? item.capability_summary : {};
-    return `<button type="button" class="memory-row ${selected ? "is-selected" : ""}" aria-pressed="${selected ? "true" : "false"}" data-portrait-person="${escapeHtml(item.person_id || "")}"><div><b>${escapeHtml(shortId(item.person_id || ""))}</b><small>身份 ${escapeHtml(item.identity_assurance || "unknown")} · 同步 ${escapeHtml(formatTime(item.last_synced_at || ""))}</small></div><span class="memory-type-pill">事实 ${number(item.fact_count || 0)} · 证据 ${number(item.evidence_count || 0)} · ${escapeHtml(portraitModeText(capabilities.portrait_mode))}</span></button>`;
-  }).join("")}</div>`;
-}
+    const recent = (data.buckets || [])
+      .slice()
+      .sort((a, b) => String(b.last_activity_at || b.updated_at || "").localeCompare(String(a.last_activity_at || a.updated_at || "")))
+      .slice(0, 8)
+      .map((bucket) => {
+        const scope = compact(bucket.scope);
+        const meta = SCOPE_META[scope] || { label: scope || "未分类", tone: "" };
+        return (
+          '<button class="row" type="button" data-goto="inspect" data-scope="' + esc(scope) + '" data-target="' + esc(compact(bucket.target_id)) + '">' +
+          '<div class="row-main"><div class="row-title">' + esc(compact(bucket.label) || compact(bucket.target_name) || compact(bucket.target_id) || "未命名窗口") + "</div>" +
+          '<div class="row-sub">' + esc(compact(bucket.sample_session_id) || compact(bucket.target_id) || "-") + "</div></div>" +
+          '<div class="row-meta">' + badge(meta.label, meta.tone) + badge(fmtInt(bucket.memory_count) + " 条") + "</div></button>"
+        );
+      })
+      .join("");
 
-function renderPortraitModeNotice(items) {
-  if (!items.length || !items.every((item) => item?.capability_summary?.portrait_mode === "disabled")) return "";
-  return '<p class="portrait-mode-notice" role="status">当前同步结果显示统一画像能力全部关闭。这不影响私聊记忆；请在 Companion 配置中将“全局智能画像模式”设为“学习并使用”或“仅使用已有”，保存后等待下一次身份同步。</p>';
-}
+    const bridges = [];
+    const coordStatus = data.coord || {};
+    const personalStatus = companionStatus(data.caps, data.personal);
+    const bridgeHealth = compact(coordStatus.bridge && coordStatus.bridge.health) || "unknown";
+    /* 联动要分三态，别把「没装」画成「坏了」：没装是与用户无关的中性灰点，
+       装了但桥接降级才是需要去看的黄点，全红留给真出错。 */
+    bridges.push([
+      !personalStatus.installed ? "is-off" : bridgeHealth === "ready" ? "is-ok" : bridgeHealth === "degraded" ? "is-warn" : "is-bad",
+      "陪伴插件联动",
+      !personalStatus.installed
+        ? "未安装陪伴插件"
+        : bridgeHealth === "ready" ? "已连接" : bridgeReasonText(coordStatus.bridge && coordStatus.bridge.reason_code) || "未连接",
+    ]);
+    bridges.push([
+      !personalStatus.installed ? "is-off" : personalStatus.available ? "is-ok" : "is-warn",
+      "Bot 个人记忆",
+      !personalStatus.installed
+        ? "装上陪伴插件后可用"
+        : personalStatus.available
+          ? (personalStatus.dailyPlanEnabled ? "日程已启用" : "日程未启用") + " · " + (personalStatus.detailEnabled ? "细化已启用" : "细化未启用")
+          : personalStatus.reason || "不可用",
+    ]);
+    const injectionLogCount = Number(stats.injection_logs) || 0;
+    bridges.push([
+      injectionLogCount > 0 ? "is-ok" : "is-off",
+      "外部写入接口",
+      injectionLogCount > 0 ? injectionLogCount + " 条注入日志" : "暂无注入日志",
+    ]);
+    const linkageNote = personalStatus.installed
+      ? ""
+      : '<p class="section-note">未检测到 astrbot_plugin_private_companion。<b>记忆功能不受影响</b>，'
+        + '装上陪伴插件后这里会显示它的日程、相册与表达权威归属。'
+        + '<button class="btn is-sm" type="button" data-goto="companion" style="margin-left:8px">查看联动页</button></p>';
 
-function renderPortraitGovernanceDetail(detail, loading = false) {
-  if (loading) return '<div class="portrait-governance-detail-slot" aria-live="polite"><div class="empty-state">正在读取画像详情...</div></div>';
-  if (!detail?.ok) {
-    const message = detail
-      ? `画像详情读取失败：${detail.code === "bridge_unavailable" ? "统一画像服务不可用" : (detail.code || "未知错误")}`
-      : "选择画像后可查看脱敏事实摘要、证据计数和抑制记录。";
-    return `<div class="portrait-governance-detail-slot" aria-live="polite"><p class="persona-empty">${escapeHtml(message)}</p></div>`;
-  }
-  const facts = Array.isArray(detail.facts) ? detail.facts : [];
-  const suppressions = Array.isArray(detail.suppressions) ? detail.suppressions : [];
-  const person = detail.person && typeof detail.person === "object" ? detail.person : {};
-  return `
-    <section class="context-section film-panel portrait-governance-detail">
-      <div class="section-head compact"><div><h4>画像治理</h4><p>管理员可冻结或忘记一条结论。操作立即在写入和读取前生效，不保存聊天正文。</p></div><span class="memory-type-pill">r${escapeHtml(person.portrait_revision || 0)}</span></div>
-      <div class="config-grid">
-        ${configCard("低敏事实", `${facts.filter((item) => item.sensitivity === "low").length} 条`, "事实与推断分层保留", "teal", "画像")}
-        ${configCard("抑制标记", `${suppressions.length} 条`, "删除和否认优先于旧证据", "violet", "治理")}
-      </div>
-      <div class="row-list compact portrait-fact-list">
-        ${facts.length ? facts.map((fact) => `<article class="memory-row"><div><b>${escapeHtml(fact.claim_summary || fact.dimension || "未命名结论")}</b><small>${escapeHtml(fact.portrait_tier || "")} · ${escapeHtml(fact.epistemic_status || "")} · ${escapeHtml(fact.source_scope || "source_only")} · 置信 ${escapeHtml(Number(fact.confidence || 0).toFixed(2))}</small></div><div class="memory-row-actions"><button type="button" class="danger subtle" data-portrait-govern="suppress" data-portrait-fact-id="${escapeHtml(fact.id || "")}">忘记</button><button type="button" class="subtle" data-portrait-govern="freeze" data-portrait-fact-id="${escapeHtml(fact.id || "")}">冻结 7 天</button></div></article>`).join("") : '<p class="persona-empty">暂无画像事实。</p>'}
-      </div>
-      <details class="context-section"><summary>抑制与待确认记录 ${escapeHtml(suppressions.length)}</summary><div class="row-list compact">${suppressions.map((item) => `<article class="memory-row"><div><b>${escapeHtml(item.dimension || "结论")}</b><small>${escapeHtml(item.status || "active")} · ${escapeHtml(item.reason || "")} · ${escapeHtml(formatTime(item.updated_at || ""))}</small></div></article>`).join("") || '<p class="persona-empty">暂无抑制记录。</p>'}</div></details>
-    </section>`;
-}
+    const injectionLogs = Array.isArray(data.injectionLogs) ? data.injectionLogs : [];
+    const injectionRows = injectionLogs
+      .slice(0, 12)
+      .map((item) => {
+        const selected = Array.isArray(item.selected_memories) ? item.selected_memories : [];
+        const blocked = Array.isArray(item.blocked_reasons) ? item.blocked_reasons : [];
+        const retrieval = item.retrieval_info && typeof item.retrieval_info === "object" ? item.retrieval_info : {};
+        const slotCounts = retrieval.slot_counts && typeof retrieval.slot_counts === "object" ? retrieval.slot_counts : {};
+        const slotLimits = retrieval.slot_limits && typeof retrieval.slot_limits === "object" ? retrieval.slot_limits : {};
+        const slotSummary = Object.keys(slotCounts)
+          .map((slot) => slot + " " + Number(slotCounts[slot] || 0) + "/" +
+            (slotLimits[slot] == null ? "-" : Number(slotLimits[slot] || 0)))
+          .join(" · ");
+        const capped = Array.isArray(retrieval.capped_slots) ? retrieval.capped_slots : [];
+        const cappedCandidates = blocked
+          .filter((entry) => String(entry.reason || "").startsWith("slot_capped:"))
+          .map((entry) => String(entry.id || "") + (entry.score == null ? "" : " (" + entry.score + ")"))
+          .filter(Boolean)
+          .slice(0, 3);
+        const query = compact(item.query) || "无检索词";
+        const scopeTag = (memory) => {
+          const key = compact(memory.scope);
+          if (key === "group") return "群聊·";
+          if (key === "private") return "私聊·";
+          if (key === "profile") return "档案·";
+          if (key === "personal") return "Bot·";
+          return "";
+        };
+        const selectedText = selected.length
+          ? selected
+              .slice(0, 2)
+              .map((memory) => {
+                const logSession = compact(item.session_id);
+                const memorySession = compact(memory.session_id);
+                const cross = logSession && memorySession && logSession !== memorySession ? "↔跨窗口 " : "";
+                return cross + scopeTag(memory) + memoryTitle(memory);
+              })
+              .join("；")
+          : blocked.length
+            ? "未注入记忆 · 过滤 " + blocked.length + " 项"
+            : "未注入记忆";
+        const detailText = [
+          selectedText,
+          slotSummary ? "槽位 " + slotSummary : "",
+          capped.length ? "受限 " + capped.join(", ") : "",
+          cappedCandidates.length ? "限流候选 " + cappedCandidates.join(", ") : "",
+        ].filter(Boolean).join(" · ");
+        return (
+          '<div class="row" style="cursor:default;align-items:flex-start">' +
+            '<div class="row-main" style="min-width:0">' +
+              '<div class="row-title" title="' + esc(query) + '">' + esc(clip(query, 72)) + "</div>" +
+              '<div class="row-sub">' + esc(fmtTime(item.created_at)) + " · " +
+                esc(selected.length + " 条记忆 · " + int(item.injection_chars) + " 字") + "</div>" +
+              '<div class="section-note" style="margin-top:5px;white-space:normal">' + esc(clip(detailText, 280)) + "</div>" +
+            "</div>" +
+            '<div class="row-meta">' +
+              badge(selected.length ? "已注入" : "未注入", selected.length ? "ok" : "warn") +
+              (blocked.length ? badge("过滤 " + blocked.length, "") : "") +
+            "</div>" +
+          "</div>"
+        );
+      })
+      .join("");
+    const fallbackOwners = (stats && stats.by_owner_bot) || {};
+    const botOwners = Array.isArray(data.bots) && data.bots.length
+      ? data.bots
+      : Object.keys(fallbackOwners).map((key) => ({
+          id: key === "<empty>" ? "" : key,
+          name: "",
+          count: int(fallbackOwners[key]),
+        }));
+    const personaName = compact(data.persona);
+    const botTotal = botOwners.reduce((sum, item) => sum + int(item.count), 0) || 1;
+    const botRows = botOwners
+      .map((item) => {
+        const count = int(item.count);
+        const botId = compact(item.id);
+        const ownerKey = botId || "__empty__";
+        const title = compact(item.name) || personaName || (botId ? "Bot " + botId : "未标记归属");
+        const sub = botId && compact(item.name) ? botId : "";
+        return (
+          '<button class="row is-clickable" type="button" data-goto="inspect" data-owner-bot="' + esc(ownerKey) + '">' +
+            '<div class="row-main" style="min-width:0">' +
+              '<div class="row-title">' + esc(title) + (sub ? ' <span class="bot-id">' + esc(sub) + "</span>" : "") + "</div>" +
+              '<div class="bot-bar"><span style="width:' + Math.max(3, Math.round((count / botTotal) * 100)) + '%"></span></div>' +
+            "</div>" +
+            '<div class="row-meta">' + badge(fmtInt(count) + " 条", "fact") + "</div>" +
+          "</button>"
+        );
+      })
+      .join("");
+    const botCard = botOwners.length
+      ? card("Bot 记忆分布", "共 " + botOwners.length + " 个归属 · 点名字看这个 Bot 的记忆", '<div class="row-list">' + botRows + "</div>", '<button class="btn is-sm is-ghost" type="button" data-goto="inspect" data-filter="all">全部记忆</button>')
+      : card("Bot 记忆分布", "还没有归属数据", emptyState("暂无归属", "记忆写入后会按 Bot 归属统计。"));
 
-async function loadPortraitGovernance() {
-  const target = $("#portraitGovernance");
-  if (!target) return;
-  target.innerHTML = loadingState("正在读取统一画像治理状态...");
-  try {
-    const data = await apiGet("/portrait/profiles?limit=100");
-    const items = Array.isArray(data.items) ? data.items : [];
-    state.portraitProfiles = items;
-    if (state.selectedPortraitPersonId && !items.some((item) => String(item.person_id || "") === state.selectedPortraitPersonId)) {
-      state.selectedPortraitPersonId = "";
-      state.portraitGovernanceDetail = null;
+    const drainInfo = (stats && stats.summary_drain) || {};
+    const drainLabel =
+      drainInfo.state === "running" ? "正在消化积压"
+      : drainInfo.state === "degraded" ? "上一轮出错"
+      : drainInfo.state === "scheduled" ? "等待下一轮"
+      : "未启动";
+    const drainCard = card(
+      "自动消化",
+      "后台定时扫未总结的原文",
+      '<div class="row-list">' +
+        '<div class="row"><div class="row-main"><div class="row-title">' + esc(drainLabel) + "</div>" +
+          '<div class="row-sub">' + esc(compact(drainInfo.last_result) || "还没有跑过") + "</div></div>" +
+          '<div class="row-meta">' + esc(compact(drainInfo.last_completed_at) || "—") + "</div></div>" +
+        (compact(drainInfo.last_error)
+          ? '<div class="row"><div class="row-main"><div class="row-title">最近错误</div><div class="row-sub">' + esc(drainInfo.last_error) + "</div></div></div>"
+          : "") +
+      "</div>",
+      '<button class="btn is-sm is-ghost" type="button" data-goto="queue">看排队中</button>'
+    );
+
+    const injectionCard = card(
+      "最近注入",
+      injectionLogs.length ? "最近 12 轮主链注入记录" : "暂无可展示的注入记录",
+      injectionRows || emptyState("暂无注入记录", "开启记忆注入并产生请求后，这里会显示最近轮次。"),
+      '<button class="btn is-sm is-ghost" type="button" data-refresh-injection>刷新</button>'
+    );
+
+    return (
+      '<div class="grid" style="gap:16px">' +
+      '<div class="kpi-row">' + kpis + "</div>" +
+      '<div class="grid split-2">' +
+        card("功能入口", "六个常用工作区", '<div class="row-list">' + entries + "</div>") +
+        '<div style="display:grid;gap:16px">' +
+          card("最近活跃范围", (data.buckets || []).length + " 个窗口", '<div class="row-list">' + (recent || emptyState("暂无范围", "还没有可展示的记忆窗口。")) + "</div>") +
+          card(
+            "联动状态",
+            "陪伴插件与外部接口",
+            '<div class="row-list" style="gap:6px">' +
+              bridges.map((item) => '<div class="link-item ' + item[0] + '"><span class="link-dot"></span><b>' + esc(item[1]) + "</b><span>" + esc(item[2]) + "</span></div>").join("") +
+              "</div>" + linkageNote
+          ) +
+        "</div>" +
+      "</div>" +
+      botCard +
+      drainCard +
+      summaryRecoveryCard(recovery) +
+      '<div class="grid g4">' +
+        kpi("稳定记忆", fmtInt(stats.stable_memories), "lifecycle=stable_memory", "fact", "inspect", "heart") +
+        kpi("时间线事件", fmtInt(stats.timeline_events), "结构化事件流", "group", "navigate", "clock") +
+        kpi("关系边", fmtInt(stats.relationships), "实体间关系", "relation", "navigate", "link") +
+        kpi("ACL 规则", fmtInt(stats.acl_rules), "跨窗口读写授权", "gold", "acl", "shield") +
+      "</div>" +
+      injectionCard +
+      "</div>"
+    );
+  },
+  mount(node) {
+    $("[data-refresh-injection]", node)?.addEventListener("click", () => refresh());
+    const sceneRoot = $("#cinemaScene", node);
+    if (sceneRoot) {
+      const mountScene = () => window.MemoryCinema3D && window.MemoryCinema3D.mountArchiveScene(sceneRoot);
+      if (window.MemoryCinema3D) mountScene();
+      else window.addEventListener("memory-cinema-ready", mountScene, { once: true });
+      if (!window.MemoryCinema3D) sceneRoot.dataset.waitingForScene = "true";
+      /* Static module loading is rewritten by AstrBot to include its asset token. */
+      window.setTimeout(() => {
+        if (!window.MemoryCinema3D && sceneRoot.isConnected) sceneRoot.innerHTML = '<span class="scene-loading">ARCHIVE SCENE / UNAVAILABLE</span>';
+      }, 8000);
     }
-    target.innerHTML = `<section class="context-section film-panel"><div class="section-head compact"><div><h4>统一用户画像</h4><p>事实、证据、敏感等级、作用域、纠错和遗忘由 Memory 管理；关系和私聊权限仍由 Companion 管理。</p></div><span class="memory-type-pill">${escapeHtml(items.length)} 人</span></div>${renderPortraitModeNotice(items)}${renderPortraitGovernanceDetail(state.portraitGovernanceDetail, state.portraitGovernanceLoading)}${renderPortraitProfileList(items)}</section>`;
-    target.querySelectorAll("[data-portrait-person]").forEach((button) => {
-      button.addEventListener("click", async () => {
-        state.selectedPortraitPersonId = String(button.dataset.portraitPerson || "");
-        state.portraitGovernanceDetail = null;
-        state.portraitGovernanceLoading = true;
-        target.querySelectorAll("[data-portrait-person]").forEach((item) => {
-          const selected = item === button;
-          item.classList.toggle("is-selected", selected);
-          item.setAttribute("aria-pressed", selected ? "true" : "false");
-        });
-        const slot = target.querySelector(".portrait-governance-detail-slot");
-        if (slot) slot.outerHTML = renderPortraitGovernanceDetail(null, true);
-        await loadPortraitGovernanceDetail();
+    const records = $$(".terminal-record", node);
+    const search = $("#terminalSearch", node);
+    const resultCount = $("#terminalResultCount", node);
+    const channels = ["all", "session", "profile", "relationship", "core", "personal"];
+    let selectedIndex = 0;
+    let channelIndex = 0;
+    const select = (index, focus = false) => {
+      if (!records.length) return;
+      selectedIndex = (index + records.length) % records.length;
+      const record = records[selectedIndex];
+      records.forEach((item) => item.classList.toggle("is-selected", item === record));
+      if (sceneRoot) sceneRoot.dataset.selectedIndex = String(selectedIndex);
+      const title = $("#terminalSelectedTitle", node);
+      const meta = $("#terminalSelectedMeta", node);
+      const id = $("#terminalFileId", node);
+      const number = $("#terminalSelectedNumber", node);
+      const category = $("#terminalCategory", node);
+      const channel = $("#terminalChannel", node);
+      if (title) title.textContent = $("strong", record)?.textContent || "等待档案";
+      if (meta) meta.textContent = $(".terminal-record-meta", record)?.textContent || "MEMORY CHANNEL";
+      if (id) id.textContent = "M-" + String(selectedIndex + 1).padStart(3, "0");
+      if (number) number.textContent = String(selectedIndex + 1).padStart(2, "0");
+      if (category) category.textContent = $(".terminal-record-channel", record)?.textContent || "记忆档案";
+      if (channel) channel.textContent = $(".terminal-record-channel", record)?.textContent || "ALL RECORDS";
+      if (focus) record.focus({ preventScroll: true });
+    };
+    const applySearch = () => {
+      const query = compact(search?.value).toLowerCase();
+      let visible = 0;
+      records.forEach((record) => {
+        const shown = !query || compact(record.dataset.terminalText).toLowerCase().includes(query);
+        record.hidden = !shown;
+        if (shown) visible += 1;
+      });
+      if (resultCount) resultCount.textContent = visible + " RECORDS";
+    };
+    search?.addEventListener("input", applySearch);
+    records.forEach((record, index) => record.addEventListener("click", () => {
+      select(index);
+      if (record.dataset.memory) openMemory(record.dataset.memory);
+      else if (record.dataset.core) go("core");
+      else go("inspect");
+    }));
+    $("#terminalFileTitle", node)?.addEventListener("click", () => records[selectedIndex]?.click());
+    $("#terminalAccess", node)?.addEventListener("click", () => records[selectedIndex]?.click());
+    $("[data-terminal-prev]", node)?.addEventListener("click", () => select(selectedIndex - 1, true));
+    $("[data-terminal-next]", node)?.addEventListener("click", () => select(selectedIndex + 1, true));
+    $("[data-terminal-column-prev]", node)?.addEventListener("click", () => {
+      channelIndex = (channelIndex + channels.length - 1) % channels.length;
+      const target = channels[channelIndex];
+      const index = target === "all" ? 0 : records.findIndex((record) => record.dataset.terminalChannel === target);
+      if (index >= 0) select(index, true);
+    });
+    $("[data-terminal-column-next]", node)?.addEventListener("click", () => {
+      channelIndex = (channelIndex + 1) % channels.length;
+      const target = channels[channelIndex];
+      const index = target === "all" ? 0 : records.findIndex((record) => record.dataset.terminalChannel === target);
+      if (index >= 0) select(index, true);
+    });
+    applySearch();
+    select(0);
+  },
+});
+
+/* ============================================================
+   视图：记忆导航
+   ============================================================ */
+async function loadPool() {
+  if (state.pool) return state.pool;
+  const result = await apiGet("/memories?scope=all&limit=200");
+  state.pool = Array.isArray(result.memories) ? result.memories : [];
+  return state.pool;
+}
+
+function invalidatePool() {
+  state.pool = null;
+}
+
+defineView("navigate", {
+  title: "记忆导航",
+  navLabel: "记忆导航",
+  eyebrow: "Library · Navigate",
+  hint: "按记忆归属进入：私聊、群聊、用户档案、Bot 个人、核心记忆与外部接口",
+  async load() {
+    await withBusy("正在读取记忆分布…", async () => {});
+    const [statsPayload, core, pool, buckets] = await Promise.all([
+      apiGet("/stats"),
+      apiTry(() => apiGet("/core-memory"), { blocks: [] }),
+      apiTry(loadPool, []),
+      apiTry(() => apiGet("/buckets?limit=160"), { buckets: [] }),
+    ]);
+    const statsData = (statsPayload && statsPayload.stats) || {};
+    const byScope = statsData.by_scope || {};
+    const personalCount = pool.filter((m) => compact(m.visibility) === "bot_self").length;
+    const externalCount = pool.filter((m) => {
+      const source = compact(m.source_plugin);
+      return source && source !== "self" && source !== "astrbot_plugin_memory_companion";
+    }).length;
+    const externalCapped = externalCount >= pool.length && pool.length >= 800;
+    const personalCapped = personalCount >= pool.length && pool.length >= 800;
+    return {
+      counts: {
+        private: int(byScope.private),
+        group: int(byScope.group),
+        profile: int(statsData.identities),
+        personal: int(personalCount),
+        core: int((core.blocks || []).length),
+        external: int(externalCount),
+      },
+      capped: { personal: personalCapped, external: externalCapped },
+      poolSize: pool.length,
+      buckets: Array.isArray(buckets.buckets) ? buckets.buckets : [],
+      pool,
+    };
+  },
+  render(data) {
+    const counts = data.counts || {};
+    const max = Math.max(1, ...Object.values(counts).map((v) => int(v)));
+
+    const scopes = [
+      { key: "private", meta: SCOPE_META.private, jump: "inspect", filter: "scope:private", exact: true },
+      { key: "group", meta: SCOPE_META.group, jump: "inspect", filter: "scope:group", exact: true },
+      { key: "profile", meta: SCOPE_META.profile, jump: "inspect", filter: "profile", exact: true },
+      { key: "personal", meta: SCOPE_META.personal, jump: "botlife", filter: "", exact: false },
+      { key: "core", meta: SCOPE_META.core, jump: "core", filter: "", exact: true },
+      { key: "external", meta: SCOPE_META.external, jump: "external", filter: "", exact: false },
+    ];
+
+    const cards = scopes
+      .map((item) => {
+        const count = int(counts[item.key]);
+        const capped = Boolean(data.capped && data.capped[item.key]);
+        const note = item.exact ? "精确统计" : capped ? "≥ " + fmtInt(count) + "（抽样下限）" : "基于 " + fmtInt(data.poolSize) + " 条抽样";
+        return (
+          '<button class="scope-card" type="button" data-tone="' + item.meta.tone + '" data-goto="' + item.jump + '" data-filter="' + esc(item.filter) + '">' +
+          '<div class="scope-top">' + icon(item.meta.icon, "scope-icon") +
+          '<span class="scope-count">' + fmtInt(count) + " 条</span></div>" +
+          '<div class="scope-body"><div class="scope-name">' + esc(item.meta.label) + "</div>" +
+          '<div class="scope-desc">' + esc(item.meta.desc) + "</div></div>" +
+          '<div class="scope-bar"><i style="width:' + ((count / max) * 100).toFixed(1) + '%"></i></div>' +
+          '<div class="scope-foot"><span>' + esc(note) + "</span>" +
+          "<span>进入 ›</span></div></button>"
+        );
+      })
+      .join("");
+
+    const recent = (data.buckets || [])
+      .slice()
+      .sort((a, b) => int(b.memory_count) - int(a.memory_count))
+      .slice(0, 10)
+      .map((bucket) => {
+        const scope = compact(bucket.scope);
+        const meta = SCOPE_META[scope] || { label: scope || "未分类", tone: "" };
+        return (
+          '<button class="row" type="button" data-goto="inspect" data-scope="' + esc(scope) + '" data-target="' + esc(compact(bucket.target_id)) + '">' +
+          '<div class="row-main"><div class="row-title">' + esc(compact(bucket.label) || compact(bucket.target_name) || compact(bucket.target_id) || "未命名窗口") + "</div>" +
+          '<div class="row-sub">' + esc(compact(bucket.target_kind) || "window") + " · " + esc(compact(bucket.sample_session_id) || "-") + "</div></div>" +
+          '<div class="row-meta">' + badge(meta.label, meta.tone) + badge(fmtInt(bucket.memory_count) + " 条") + "</div></button>"
+        );
+      })
+      .join("");
+
+    const typeBreakdown = {};
+    (data.pool || []).forEach((memory) => {
+      const key = compact(memory.memory_type) || "unknown";
+      typeBreakdown[key] = (typeBreakdown[key] || 0) + 1;
+    });
+    const typeRows = Object.entries(typeBreakdown)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map((entry) => meter(TYPE_LABEL[entry[0]] || entry[0], fmtInt(entry[1]), Math.max(1, data.pool.length)))
+      .join("");
+
+    const visBreakdown = {};
+    (data.pool || []).forEach((memory) => {
+      const key = compact(memory.visibility) || "unknown";
+      visBreakdown[key] = (visBreakdown[key] || 0) + 1;
+    });
+    const visRows = Object.entries(visBreakdown)
+      .sort((a, b) => b[1] - a[1])
+      .map((entry) => meter(VISIBILITY_LABEL[entry[0]] || entry[0], fmtInt(entry[1]), Math.max(1, data.pool.length)))
+      .join("");
+
+    return (
+      '<div class="grid" style="gap:16px">' +
+      '<div class="section-label"><h2>记忆归属</h2><span class="section-note">点击任一范围进入对应检视视图</span></div>' +
+      '<div class="grid g3">' + cards + "</div>" +
+      '<div class="grid split-2">' +
+        card("最近活跃范围", (data.buckets || []).length + " 个窗口 · 按记忆量排序", '<div class="row-list">' + (recent || emptyState("暂无范围", "还没有可展示的记忆窗口。")) + "</div>") +
+        '<div style="display:grid;gap:16px">' +
+          card("记忆类型构成", "基于最近 " + fmtInt(data.poolSize) + " 条抽样", '<div style="display:grid;gap:9px">' + (typeRows || "—") + "</div>") +
+          card("可见性构成", "决定谁能读到这条记忆", '<div style="display:grid;gap:9px">' + (visRows || "—") + "</div>") +
+        "</div>" +
+      "</div>" +
+      "</div>"
+    );
+  },
+});
+
+/* ============================================================
+   视图：记忆检视
+   ============================================================ */
+defineView("inspect", {
+  title: "记忆检视",
+  navLabel: "记忆检视",
+  eyebrow: "Library · Inspect",
+  hint: "按范围、类型、可见性和生命周期筛选，逐条核对 46 项记忆参数",
+  async load(options) {
+    const opts = options || {};
+    if (opts.scope) state.filters.scope = opts.scope;
+    if (opts.target) state.filters.target = opts.target;
+    const filters = state.filters;
+    const params = ["limit=120"];
+    if (filters.scope) params.push("scope=" + encodeURIComponent(filters.scope));
+    if (filters.visibility) params.push("visibility=" + encodeURIComponent(filters.visibility));
+    if (filters.lifecycle) params.push("lifecycle=" + encodeURIComponent(filters.lifecycle));
+    if (filters.memoryType) params.push("memory_type=" + encodeURIComponent(filters.memoryType));
+    if (filters.q) params.push("q=" + encodeURIComponent(filters.q));
+    if (filters.ownerBot) params.push("owner_bot=" + encodeURIComponent(filters.ownerBot));
+    if (filters.target) {
+      if (filters.scope === "group") params.push("group_id=" + encodeURIComponent(filters.target));
+      else params.push("entity_id=" + encodeURIComponent(filters.target));
+    }
+    // 没有指定范围时用显式 scope=all，而不是让后端默认放开全量。
+    if (!filters.scope && !filters.target) params.push("scope=all");
+    const botsPayload = await apiTry(() => apiGet("/bots"), { bots: [], persona: "" });
+    const result = await apiGet("/memories?" + params.join("&"));
+    let memories = Array.isArray(result.memories) ? result.memories : [];
+    if (filters.scope === "profile") {
+      memories = memories.filter((m) => [
+        "profile", "user_profile", "user_habit",
+        "preference", "user_preference",
+        "relationship", "relationship_claim", "relationship_phase_summary",
+      ].includes(compact(m.memory_type)));
+    }
+    return { memories, filters, bots: Array.isArray(botsPayload.bots) ? botsPayload.bots : [], persona: botsPayload.persona || "" };
+  },
+  render(data) {
+    const filters = data.filters || {};
+    const memories = data.memories || [];
+
+    const scopePills = ["", "private", "group", "profile", "external"]
+      .map((key) => {
+        const label = key === "" ? "全部" : key === "external" ? "外部接口" : (SCOPE_META[key] ? SCOPE_META[key].label : key);
+        return '<button class="pill' + ((filters.scope || "") === key ? " is-active" : "") + '" type="button" data-filter-key="scope" data-filter-value="' + esc(key) + '">' + esc(label) + "</button>";
+      })
+      .join("");
+
+    const typePills = ["", "profile", "preference", "relationship", "fact", "event", "state", "promise", "schedule", "thought"]
+      .map((key) => {
+        const label = key === "" ? "全部类型" : TYPE_LABEL[key] || key;
+        return '<button class="pill' + ((filters.memoryType || "") === key ? " is-active" : "") + '" type="button" data-filter-key="memoryType" data-filter-value="' + esc(key) + '">' + esc(label) + "</button>";
+      })
+      .join("");
+
+    const visPills = ["", "public", "private", "group_shared", "bot_self", "restricted"]
+      .map((key) => {
+        const label = key === "" ? "全部可见性" : VISIBILITY_LABEL[key] || key;
+        return '<button class="pill' + ((filters.visibility || "") === key ? " is-active" : "") + '" type="button" data-filter-key="visibility" data-filter-value="' + esc(key) + '">' + esc(label) + "</button>";
+      })
+      .join("");
+
+    const lifePills = ["", "active", "stable", "fading", "archived", "expired"]
+      .map((key) => {
+        const label = key === "" ? "全部生命周期" : LIFECYCLE_LABEL[key] || key;
+        return '<button class="pill' + ((filters.lifecycle || "") === key ? " is-active" : "") + '" type="button" data-filter-key="lifecycle" data-filter-value="' + esc(key) + '">' + esc(label) + "</button>";
+      })
+      .join("");
+
+    const botPills = (data.bots || []).length
+      ? '<div class="pill-row">' +
+        '<button class="pill' + (!filters.ownerBot ? " is-active" : "") + '" type="button" data-filter-key="ownerBot" data-filter-value="">全部 Bot</button>' +
+        (data.bots || []).map((bot) => {
+          const key = compact(bot.id) || "__empty__";
+          const name = compact(bot.name) || compact(data.persona) || (compact(bot.id) ? "Bot " + bot.id : "未标记归属");
+          return '<button class="pill' + (filters.ownerBot === key ? " is-active" : "") + '" type="button" data-filter-key="ownerBot" data-filter-value="' + esc(key) + '">' + esc(name) + " · " + fmtInt(bot.count) + "</button>";
+        }).join("") +
+        "</div>"
+      : "";
+
+    const activeChips = [];
+    if (filters.q) activeChips.push("关键词：" + filters.q);
+    if (filters.target) activeChips.push("目标：" + filters.target);
+    if (filters.ownerBot) activeChips.push("Bot：" + (filters.ownerBot === "__empty__" ? "未标记归属" : filters.ownerBot));
+
+    const rows = memories.length
+      ? memories.map((memory, index) => memoryRow(memory, index)).join("")
+      : emptyState("没有匹配的记忆", "试着放宽筛选条件，或清空关键词后重新加载。");
+
+    return (
+      '<div class="grid" style="gap:14px">' +
+      '<section class="card is-tight">' +
+        (botPills ? '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-bottom:10px">' + botPills + "</div>" : "") +
+        '<div style="display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center">' +
+          '<div class="pill-row">' + scopePills + "</div>" +
+        "</div>" +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-top:10px">' +
+          '<div class="pill-row">' + typePills + "</div>" +
+        "</div>" +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-top:10px">' +
+          '<div class="pill-row">' + visPills + "</div>" +
+          '<div class="pill-row">' + lifePills + "</div>" +
+        "</div>" +
+        '<div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">' +
+          '<input id="inspectQuery" type="search" placeholder="按内容或证据过滤" value="' + esc(filters.q || "") + '" style="flex:1;min-width:200px;height:32px;padding:0 12px;border:1px solid var(--border);border-radius:9px;background:var(--surface-2);color:var(--text);font-size:12.5px;outline:none" />' +
+          '<button class="btn is-sm" type="button" id="applyQueryBtn">应用</button>' +
+          '<button class="btn is-sm is-ghost" type="button" id="clearFiltersBtn">清空筛选</button>' +
+          '<span style="margin-left:auto;font-size:11.5px;color:var(--text-3)">' + fmtInt(memories.length) + " 条" + (activeChips.length ? " · " + esc(activeChips.join(" · ")) : "") + "</span>" +
+        "</div>" +
+      "</section>" +
+      '<div class="row-list" id="inspectList">' + rows + "</div>" +
+      "</div>"
+    );
+  },
+  mount(node) {
+    $$("[data-filter-key]", node).forEach((button) => {
+      button.addEventListener("click", () => {
+        const key = button.dataset.filterKey;
+        const value = button.dataset.filterValue;
+        state.filters[key] = value;
+        if (key === "scope") state.filters.target = "";
+        go("inspect");
       });
     });
-    bindPortraitGovernanceActions(target);
-  } catch (error) {
-    target.innerHTML = `<div class="empty-state error-state"><b>统一画像暂不可用</b><span>${escapeHtml(error?.message || "bridge_unavailable")}</span></div>`;
-  }
-}
+    const applyBtn = $("#applyQueryBtn", node);
+    if (applyBtn) {
+      applyBtn.addEventListener("click", () => {
+        state.filters.q = $("#inspectQuery", node).value.trim();
+        go("inspect");
+      });
+      $("#inspectQuery", node).addEventListener("keydown", (event) => {
+        if (event.key === "Enter") applyBtn.click();
+      });
+    }
+    const clearBtn = $("#clearFiltersBtn", node);
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+        go("inspect");
+      });
+    }
+    $$("[data-memory]", node).forEach((row) => {
+      row.addEventListener("click", () => openMemory(row.dataset.memory));
+    });
+  },
+});
 
-async function loadPortraitGovernanceDetail() {
-  if (!state.selectedPortraitPersonId) return;
-  const target = $("#portraitGovernance");
-  try {
-    const data = await apiGet(`/portrait/profile?person_id=${encodeURIComponent(state.selectedPortraitPersonId)}`);
-    state.portraitGovernanceDetail = data.result || null;
-  } catch (error) {
-    state.portraitGovernanceDetail = { ok: false, code: error?.message || "bridge_unavailable" };
-  } finally {
-    state.portraitGovernanceLoading = false;
-  }
-  await loadPortraitGovernance();
-  target?.querySelector(".portrait-governance-detail, .portrait-governance-detail-slot")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-}
+/* ============================================================
+   视图：核心记忆
+   ============================================================ */
+const CORE_KINDS = { rule: "规则", boundary: "边界", preference: "偏好", profile: "画像", fact: "事实", state: "稳定状态" };
+const CORE_SCOPES = { global: "全局 / Bot", private: "私聊用户", group: "群聊" };
 
-function bindPortraitGovernanceActions(target) {
-  target.querySelectorAll("[data-portrait-govern]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const action = String(button.dataset.portraitGovern || "");
-      const factId = String(button.dataset.portraitFactId || "");
-      if (!factId || !state.selectedPortraitPersonId) return;
-      if (action === "suppress" && button.dataset.portraitConfirmed !== "1") {
-        button.dataset.portraitConfirmed = "1";
-        button.textContent = "再次确认忘记";
+defineView("core", {
+  title: "核心记忆",
+  navLabel: "核心记忆",
+  eyebrow: "Library · Core",
+  hint: "始终参与注入的稳定事实、规则与边界，按作用域与优先级排序",
+  async load() {
+    const result = await apiTry(() => apiGet("/core-memory"), { blocks: [] });
+    const blocks = Array.isArray(result.blocks) ? result.blocks : [];
+    blocks.sort((a, b) => int(b.priority) - int(a.priority));
+    return { blocks };
+  },
+  render(data) {
+    const blocks = data.blocks || [];
+    const rows = blocks.length
+      ? blocks
+          .map(
+            (block) =>
+              '<button class="row" type="button" data-core="' + esc(block.id) + '">' +
+              '<div class="row-main"><div class="row-title">' + esc(compact(block.label) || "未命名块") + "</div>" +
+              '<div class="row-sub">' + esc(clip(compact(block.content), 84)) + "</div></div>" +
+              '<div class="row-meta">' +
+                badge(CORE_KINDS[compact(block.kind)] || compact(block.kind) || "事实", "gold") +
+                badge(CORE_SCOPES[compact(block.scope)] || compact(block.scope) || "全局", "fact") +
+                badge("P" + int(block.priority), "accent") +
+                (block.enabled ? "" : badge("已停用", "warn")) +
+              "</div></button>"
+          )
+          .join("")
+      : emptyState("还没有核心记忆块", "核心记忆会在每次对话时优先注入，适合放稳定的人设规则与长期事实。");
+
+    const form =
+      '<form id="coreForm" class="config-form" autocomplete="off">' +
+      '<input type="hidden" name="id" id="coreId" />' +
+      '<input type="hidden" name="expected_revision" id="coreRevision" value="0" />' +
+      '<div class="grid g3" style="gap:10px">' +
+        '<label class="field"><span>Label</span><input name="label" id="coreLabel" type="text" maxlength="80" placeholder="例如 preferred_address" required /></label>' +
+        '<label class="field"><span>类型</span><select name="kind" id="coreKind">' + Object.keys(CORE_KINDS).map((k) => '<option value="' + k + '">' + CORE_KINDS[k] + "</option>").join("") + "</select></label>" +
+        '<label class="field"><span>作用域</span><select name="scope" id="coreScope">' + Object.keys(CORE_SCOPES).map((k) => '<option value="' + k + '">' + CORE_SCOPES[k] + "</option>").join("") + "</select></label>" +
+        '<label class="field"><span>目标 ID</span><input name="target_id" id="coreTarget" type="text" maxlength="160" placeholder="私聊用户或群聊 ID" /></label>' +
+        '<label class="field"><span>Bot ID</span><input name="bot_id" id="coreBot" type="text" maxlength="120" placeholder="留空表示全部 Bot" /></label>' +
+        '<label class="field"><span>人格 ID</span><input name="persona_id" id="corePersona" type="text" maxlength="120" placeholder="留空表示全部人格" /></label>' +
+      "</div>" +
+      '<label class="field"><span>内容</span><textarea name="content" id="coreContent" rows="4" maxlength="4000" placeholder="要长期记住的内容" required></textarea></label>' +
+      '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">' +
+        '<label class="field is-inline" style="width:auto"><span>优先级</span><input name="priority" id="corePriority" type="number" min="0" max="100" step="1" value="50" style="width:88px" /></label>' +
+        '<label class="switch"><input type="checkbox" id="coreEnabled" checked /><span class="switch-track"></span><span>启用注入</span></label>' +
+        '<div class="pill-row" style="margin-left:auto">' +
+          '<button class="btn is-sm is-danger" type="button" id="coreDeleteBtn" disabled>删除此块</button>' +
+          '<button class="btn is-sm is-ghost" type="button" id="coreResetBtn">重置</button>' +
+          '<button class="btn is-sm is-primary" type="submit">保存核心块</button>' +
+        "</div>" +
+      "</div>" +
+      "</form>";
+
+    return (
+      '<div class="grid split-2">' +
+        card(
+          "核心记忆块",
+          (data.blocks || []).length + " 个 · 按优先级排序",
+          '<div class="row-actions" style="margin-bottom:10px">' +
+            '<button class="btn is-sm" type="button" id="coreExtractBtn">从记忆提炼核心块</button>' +
+            '<span class="cf-desc" style="margin-left:8px">按私聊 / 群聊 / 档案 / 全局汇总最稳定的事实</span>' +
+          "</div>" +
+          '<div class="row-list">' + rows + "</div>"
+        ) +
+        card("编辑核心块", "留空 ID 表示新建", form) +
+      "</div>"
+    );
+  },
+  mount(node, data) {
+    const blocks = (data.blocks || []).reduce((acc, block) => {
+      acc[block.id] = block;
+      return acc;
+    }, {});
+
+    const fill = (block) => {
+      $("#coreId", node).value = block ? compact(block.id) : "";
+      $("#coreRevision", node).value = block ? int(block.revision) : 0;
+      $("#coreLabel", node).value = block ? compact(block.label) : "";
+      $("#coreKind", node).value = block ? compact(block.kind) || "fact" : "fact";
+      $("#coreScope", node).value = block ? compact(block.scope) || "global" : "global";
+      $("#coreTarget", node).value = block ? compact(block.target_id) : "";
+      $("#coreBot", node).value = block ? compact(block.bot_id) : "";
+      $("#corePersona", node).value = block ? compact(block.persona_id) : "";
+      $("#coreContent", node).value = block ? compact(block.content) : "";
+      $("#corePriority", node).value = block ? int(block.priority) : 50;
+      $("#coreEnabled", node).checked = block ? block.enabled !== false : true;
+      const deleteBtn = $("#coreDeleteBtn", node);
+      if (deleteBtn) deleteBtn.disabled = !block;
+    };
+
+    $$("[data-core]", node).forEach((row) => {
+      row.addEventListener("click", () => fill(blocks[row.dataset.core]));
+    });
+
+    $("#coreResetBtn", node).addEventListener("click", () => fill(null));
+    $("#coreDeleteBtn", node).addEventListener("click", async () => {
+      const id = $("#coreId", node).value.trim();
+      if (!id) {
+        toast("先选中一个核心记忆块", "warn");
         return;
       }
-      button.disabled = true;
-      try {
-        const result = await apiPost("/portrait/govern", {
-          person_id: state.selectedPortraitPersonId,
-          fact_id: factId,
-          action,
-          operation_id: `portrait.page:${Date.now()}:${factId.slice(-12)}`,
-          expires_at: action === "freeze" ? new Date(Date.now() + 7 * 86400000).toISOString() : "",
-        });
-        if (!result?.result?.ok) throw new Error(result?.result?.code || "操作未完成");
-        showToast(action === "freeze" ? "已冻结该画像结论 7 天" : "已抑制该画像结论");
-        await loadPortraitGovernanceDetail();
-      } catch (error) {
-        button.disabled = false;
-        showToast(error?.message || "画像治理失败", "error");
+      const confirmed = await showInlineConfirmation("删除核心记忆块", "删除后该块不再参与注入，且不可恢复。确定删除？", "删除");
+      if (!confirmed) return;
+      await withBusy("正在删除…", async () => {
+        const result = await apiPost("/core-memory/delete", { id: id });
+        if (result && result.ok === false) {
+          toast("删除失败：" + (result.code || "未知原因"), "error");
+          return;
+        }
+        invalidatePool();
+        toast("核心记忆块已删除", "ok");
+        fill(null);
+        refresh();
+      }, 3000);
+    });
+
+    $("#coreForm", node).addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const payload = {
+        id: $("#coreId", node).value.trim(),
+        expected_revision: int($("#coreRevision", node).value),
+        label: $("#coreLabel", node).value.trim(),
+        kind: $("#coreKind", node).value,
+        scope: $("#coreScope", node).value,
+        target_id: $("#coreTarget", node).value.trim(),
+        bot_id: $("#coreBot", node).value.trim(),
+        persona_id: $("#corePersona", node).value.trim(),
+        content: $("#coreContent", node).value.trim(),
+        priority: int($("#corePriority", node).value),
+        enabled: $("#coreEnabled", node).checked,
+      };
+      if (!payload.label || !payload.content) {
+        toast("Label 与内容都不能为空", "error");
+        return;
       }
-    });
-  });
-}
-
-async function loadPersonalMemory() {
-  const target = $("#personalMemoryList");
-  if (!target) return;
-  removeRailMountedScheduleFilm();
-  const shouldAnimateEntrance = state.personalEntranceRevealRequested;
-  state.personalEntranceRevealRequested = false;
-  if (state.companionPersonalAvailable === null && state.companionPersonalError) {
-    updatePersonalMemoryAvailability(null, state.companionPersonalError);
-    target.innerHTML = renderPersonalMemoryDetectionError(state.companionPersonalError);
-    bindCompanionDetectionRetry(target);
-    return;
-  }
-  if (state.companionPersonalAvailable === false) {
-    updatePersonalMemoryAvailability(false);
-    target.innerHTML = renderPersonalMemoryUnavailable("未检测到已加载的主动陪伴插件");
-    return;
-  }
-  target.innerHTML = loadingState("正在读取个人记忆...");
-  const data = await fetchPersonalMemoryData();
-  updatePersonalMemoryAvailability(Boolean(data.available));
-  if (!data.available) {
-    target.innerHTML = renderPersonalMemoryUnavailable(data.reason || "未检测到已加载的主动陪伴插件");
-    return;
-  }
-  state.selectedPersonalDate = data.selected_date || state.selectedPersonalDate || "";
-  state.personalSnapshot = data.snapshot || {};
-  state.personalData = data;
-  if (shouldAnimateEntrance) state.animatePersonalDateRail = true;
-  renderPersonalDateRail(data.dates || [], state.selectedPersonalDate);
-  target.innerHTML = renderPersonalMemoryWorkspace(data.snapshot || {}, data);
-  bindPersonalMemoryWorkspace(target, data.snapshot || {}, data);
-  hydratePersonalAlbumImages(target);
-}
-
-function personalMemoryQueryParams() {
-  const query = $("#globalSearch")?.value.trim() || "";
-  const params = new URLSearchParams({ limit: "80" });
-  if (query) params.set("q", query);
-  if (state.selectedPersonalDate) params.set("date", state.selectedPersonalDate);
-  return params;
-}
-
-async function fetchPersonalMemoryData() {
-  return apiGet(`/companion/personal-memory?${personalMemoryQueryParams().toString()}`);
-}
-
-function bindPersonalMemoryWorkspace(target, snapshot, data) {
-  target.querySelectorAll("[data-personal-viewport]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const next = button.dataset.personalViewport || "schedule";
-      if (next === state.personalViewport) return;
-      await switchPersonalViewport(next, target, state.personalSnapshot || snapshot, state.personalData || data);
-    });
-  });
-
-  target.querySelectorAll("[data-memory-id]").forEach((row) => {
-    row.addEventListener("click", () => showMemory(row.dataset.memoryId));
-  });
-  bindPersonalAlbumCards(target, snapshot, data);
-  target.querySelectorAll("[data-subjective-index]").forEach((card) => {
-    const selectSubjective = () => {
-      state.selectedSubjectiveMemoryIndex = card.dataset.subjectiveIndex || "";
-      target.querySelectorAll("[data-subjective-index]").forEach((item) => {
-        item.classList.toggle("is-active", item.dataset.subjectiveIndex === state.selectedSubjectiveMemoryIndex);
+      await withBusy("正在保存…", async () => {
+        const result = await apiPost("/core-memory/upsert", payload);
+        if (result && result.ok === false) {
+          toast("保存失败：" + (result.code || "未知原因"), "error");
+          return;
+        }
+        invalidatePool();
+        toast("核心记忆已保存", "ok");
+        fill(null);
+        refresh();
       });
-      showPersonalSubjectiveDetail(snapshot, data, { animate: true });
-    };
-    card.addEventListener("click", selectSubjective);
-    card.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        selectSubjective();
-      }
     });
-  });
-  if (state.personalViewport !== "schedule") {
-    removeRailMountedScheduleFilm();
-    state.pendingPersonalFilmReveal = false;
-    resetPersonalFilmLayout();
-    if (state.personalViewport === "album") {
-      showPersonalAlbumDetail(snapshot, data);
-      hydratePersonalAlbumImages(target);
-    }
-    if (state.personalViewport === "subjective") showPersonalSubjectiveDetail(snapshot, data);
-    if (state.personalViewport === "actions") showPersonalActionsDetail(data);
-    return;
-  }
-  const film = target.querySelector("[data-schedule-film]");
-  const selectSchedule = (index, options = {}) => {
-    state.selectedScheduleIndex = index || "";
-    target.querySelectorAll(".schedule-frame").forEach((item) => {
-      item.classList.toggle("is-active", item.dataset.scheduleIndex === state.selectedScheduleIndex);
-    });
-    updateScheduleSummary(target, snapshot, { animate: true });
-    showPersonalScheduleDetail(snapshot, data, { animate: true });
-    if (!options.preserveOffset) centerScheduleFrame(film, state.selectedScheduleIndex);
-  };
-  target.querySelectorAll("[data-schedule-index]").forEach((row) => {
-    row.addEventListener("click", () => {
-      if (row.closest("[data-schedule-film]")?.dataset.draggingClick === "1") return;
-      selectSchedule(row.dataset.scheduleIndex);
-    });
-  });
-  setupScheduleFilmDrag(film, selectSchedule);
-  mountScheduleFilmToRail(film);
-  const shouldRevealAfterReel = state.pendingPersonalFilmReveal;
-  state.pendingPersonalFilmReveal = false;
-  if (shouldRevealAfterReel) {
-    prepareScheduleFilmPeek(film);
-    revealScheduleFilmAfterReel(film);
-  } else {
-    requestAnimationFrame(() => applyScheduleFilmOffset(film, 0, true));
-    requestAnimationFrame(alignPersonalScheduleToReel);
-  }
-  updateScheduleSummary(target, snapshot);
-  showPersonalScheduleDetail(snapshot, data);
-}
 
-function bindPersonalAlbumCards(target, snapshot, data) {
-  target.querySelectorAll("[data-album-index]").forEach((card) => {
-    const selectAlbum = () => {
-      state.selectedPersonalAlbumIndex = card.dataset.albumIndex || "";
-      target.querySelectorAll("[data-album-index]").forEach((item) => {
-        item.classList.toggle("is-active", item.dataset.albumIndex === state.selectedPersonalAlbumIndex);
+    const extractBtn = $("#coreExtractBtn", node);
+    if (extractBtn) {
+      extractBtn.addEventListener("click", async () => {
+        extractBtn.disabled = true;
+        try {
+          const pool = await apiGet("/memories?scope=all&limit=200");
+          const list = Array.isArray(pool.memories) ? pool.memories : [];
+          if (!list.length) {
+            toast("还没有记忆可提炼，先聊几轮或导入历史", "warn");
+            return;
+          }
+          const buckets = { private: [], group: [], profile: [], global: [] };
+          list.forEach((memory) => {
+            const key = compact(memory.scope) || "global";
+            (buckets[key] || buckets.global).push(memory);
+          });
+          const labels = { private: "私聊稳定事实", group: "群聊稳定事实", profile: "用户档案要点", global: "全局规则与偏好" };
+          const candidates = Object.keys(labels)
+            .map((scope) => {
+              const items = buckets[scope] || [];
+              if (!items.length) return null;
+              const facts = [];
+              items
+                .slice()
+                .sort((a, b) => (Number(b.salience) || 0) - (Number(a.salience) || 0))
+                .forEach((memory) => {
+                  const keyFacts = Array.isArray(memory.key_facts) ? memory.key_facts : [];
+                  if (keyFacts.length) {
+                    keyFacts.forEach((fact) => {
+                      if (compact(fact)) facts.push(compact(fact));
+                    });
+                  } else if (compact(memory.content)) {
+                    facts.push(clip(compact(memory.content), 60));
+                  }
+                });
+              const unique = Array.from(new Set(facts.filter(Boolean))).slice(0, 8);
+              if (!unique.length) return null;
+              return {
+                label: labels[scope],
+                kind: "fact",
+                scope: scope === "profile" ? "global" : scope,
+                priority: 60,
+                content: unique.join("；"),
+                enabled: true,
+              };
+            })
+            .filter(Boolean);
+          if (!candidates.length) {
+            toast("没提炼出可用的事实", "warn");
+            return;
+          }
+          const previewText = candidates.map((item) => item.label + "：" + clip(item.content, 46)).join("；");
+          const confirmed = await showInlineConfirmation(
+            "从记忆提炼核心块",
+            "将生成 " + candidates.length + " 个核心块，可在列表里再改或删。" + previewText,
+            "写入 " + candidates.length + " 个"
+          );
+          if (!confirmed) return;
+          await withBusy("正在写入…", async () => {
+            let done = 0;
+            for (const candidate of candidates) {
+              const result = await apiPost("/core-memory/upsert", candidate);
+              if (result && result.ok !== false) done += 1;
+            }
+            invalidatePool();
+            toast("已写入 " + done + " 个核心块", done ? "ok" : "warn");
+            refresh();
+          }, 900);
+        } catch (error) {
+          toast("提炼失败：" + (error.message || error), "error");
+        } finally {
+          extractBtn.disabled = false;
+        }
       });
-      showPersonalAlbumDetail(snapshot, data, { animate: true });
-    };
-    card.addEventListener("click", selectAlbum);
-    card.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        selectAlbum();
-      }
+    }
+  },
+});
+
+/* ============================================================
+   视图：Bot 日程与相册
+   ============================================================ */
+let botLifeDate = "";
+
+defineView("botlife", {
+  title: "Bot 日程与相册",
+  navLabel: "Bot 日程与相册",
+  eyebrow: "Library · Bot Self",
+  hint: "Bot 自己的一天：日程安排、每日状态、相册、主观记忆与细化片段",
+  async load(options) {
+    const opts = options || {};
+    if (opts.date) botLifeDate = opts.date;
+    const params = botLifeDate ? "?date=" + encodeURIComponent(botLifeDate) + "&limit=80" : "?limit=80";
+    const result = await apiTry(() => apiGet("/companion/personal-memory" + params), { available: false });
+    if (result.available === false) {
+      const caps = await apiTry(() => apiGet("/capabilities/bot-personal"), null);
+      return { available: false, reason: compact(result.reason) || "未检测到主动陪伴插件", caps };
+    }
+    if (result.selected_date) botLifeDate = result.selected_date;
+    return Object.assign({ available: true }, result);
+  },
+  render(data) {
+    if (!data.available) {
+      return (
+        '<div class="grid g3">' +
+        card(
+          "Bot 个人记忆不可用",
+          "需要主动陪伴插件",
+          emptyState("未检测到陪伴插件", compact(data.reason) || "安装并启用 astrbot_plugin_private_companion 后，这里会显示 Bot 的日程、相册与主观记忆。")
+        ) +
+        "</div>"
+      );
+    }
+    const snap = data.snapshot || {};
+    const plan = snap.plan || {};
+    const items = Array.isArray(plan.items) ? plan.items : [];
+    const current = snap.current_item || {};
+    const dailyState = snap.daily_state || {};
+    const album = Array.isArray(snap.album) ? snap.album : [];
+    const subjective = Array.isArray(snap.subjective_memories) ? snap.subjective_memories : [];
+    const details = Array.isArray(snap.details) ? snap.details : [];
+    const dates = Array.isArray(data.dates) ? data.dates : [];
+
+    const datePills = dates
+      .slice(0, 14)
+      .map((d) => '<button class="pill' + (d === data.selected_date ? " is-active" : "") + '" type="button" data-date="' + esc(d) + '">' + esc(fmtDate(d)) + "</button>")
+      .join("");
+
+    const schedule = items.length
+      ? '<div class="schedule-list">' +
+        items
+          .map((item) => {
+            const isNow = compact(item.time) && compact(current.time) === compact(item.time);
+            return (
+              '<div class="schedule-item' + (isNow ? " is-now" : "") + '">' +
+              '<div class="schedule-time">' + esc(compact(item.time) || "--:--") + "</div>" +
+              "<div><div class=\"schedule-title\">" + esc(compact(item.activity) || "未安排") +
+              (compact(item.mood) ? " · " + esc(item.mood) : "") + "</div>" +
+              (compact(item.message_seed) ? '<div class="schedule-note">' + esc(clip(item.message_seed, 80)) + "</div>" : "") +
+              "</div></div>"
+            );
+          })
+          .join("") +
+        "</div>"
+      : emptyState("这一天还没有日程", "陪伴插件未生成当日计划，或该日期尚无记录。");
+
+    const stateRows = [
+      ["日期", compact(dailyState.date) || data.selected_date],
+      ["精力", compact(dailyState.energy)],
+      ["心情倾向", compact(dailyState.mood_bias)],
+      ["睡眠", compact(dailyState.sleep)],
+      ["天气", compact(dailyState.weather)],
+      ["备注", compact(dailyState.note)],
+    ].filter((row) => row[1]);
+
+    const albumHtml = album.length
+      ? '<div class="album-grid">' +
+        album
+          .map(
+            (photo) =>
+              photo.exists
+                ? '<figure class="album-shot" data-cap="' + esc(compact(photo.title) + " · " + compact(photo.generated_at)) + '" style="margin:0">' +
+                  '<img src="' + TRANSPARENT_IMAGE + '" data-album-image-src="' + esc(compact(photo.image_data_url) || compact(photo.url)) + '" alt="' + esc(compact(photo.title)) + '" loading="lazy" />' +
+                  '<figcaption class="shot-cap"><b>' + esc(compact(photo.title)) + "</b><span>" + esc(compact(photo.generated_at) || compact(photo.date)) + "</span></figcaption></figure>"
+                : '<div class="album-shot is-missing">' + esc(compact(photo.error) || "图片不可用") + "</div>"
+          )
+          .join("") +
+        "</div>"
+      : emptyState("相册还是空的", "Bot 生成每日穿搭图或生活分享图后，会出现在这里。");
+
+    const subjectiveHtml = subjective.length
+      ? '<div class="row-list">' +
+        subjective
+          .map(
+            (item) =>
+              '<div class="row" style="cursor:default;align-items:flex-start"><div class="row-main">' +
+              '<div class="row-title">' + esc(compact(item.summary) || "主观记忆") + "</div>" +
+              '<div class="row-sub" style="white-space:normal">' + esc(clip(compact(item.body), 150)) + "</div>" +
+              (Array.isArray(item.tags) && item.tags.length ? '<div class="tag-row" style="margin-top:6px">' + item.tags.map((tag) => badge(tag, "personal")).join("") + "</div>" : "") +
+              "</div></div>"
+          )
+          .join("") +
+        "</div>"
+      : emptyState("暂无主观记忆", "Bot 的日记与梦境碎片会汇总在这里。");
+
+    const detailsHtml = details.length
+      ? '<div class="row-list">' +
+        details
+          .map(
+            (item) =>
+              '<div class="row" style="cursor:default;align-items:flex-start"><div class="row-main">' +
+              '<div class="row-title">' + esc(compact(item.time) || compact(item.key) || "片段") + " · " + esc(compact(item.status) || "进行中") + "</div>" +
+              '<div class="row-sub" style="white-space:normal">' + esc(clip(compact(item.summary) || (item.today_events || []).join(" / "), 150)) + "</div>" +
+              "</div></div>"
+          )
+          .join("") +
+        "</div>"
+      : emptyState("暂无细化片段", "启用陪伴插件的细化增强后，会按时间段记录 Bot 的具体经历。");
+
+    return (
+      '<div class="grid" style="gap:16px">' +
+      '<div class="section-label"><h2>' + esc(compact(snap.bot_name) || "Bot") + " 的这一天</h2>" +
+        '<span class="section-note">' + esc(compact(data.selected_date) || "") + (compact(plan.source) ? " · 来源 " + compact(plan.source) : "") + "</span></div>" +
+      '<div class="pill-row">' + (datePills || '<span class="badge">仅此一天</span>') + "</div>" +
+      '<div class="grid split-2">' +
+        card("当日日程", items.length + " 个时段" + (compact(current.activity) ? " · 当前：" + compact(current.activity) : ""), schedule) +
+        '<div style="display:grid;gap:16px">' +
+          card("每日状态", "Bot 自身状态快照", stateRows.length ? '<dl class="kv">' + stateRows.map((row) => "<dt>" + esc(row[0]) + "</dt><dd>" + esc(row[1]) + "</dd>").join("") + "</dl>" : emptyState("暂无状态", "陪伴插件尚未写入当日状态。")) +
+          card("相册", album.length + " 张", albumHtml) +
+        "</div>" +
+      "</div>" +
+      '<div class="grid g2">' +
+        card("主观记忆", "日记 · 梦境 · 感受", subjectiveHtml) +
+        card("细化片段", details.length + " 段", detailsHtml) +
+      "</div>" +
+      "</div>"
+    );
+  },
+  mount(node) {
+    hydratePersonalAlbumImages(node);
+    $$("[data-date]", node).forEach((button) => {
+      button.addEventListener("click", () => go("botlife", { date: button.dataset.date }));
     });
-  });
-}
-
-async function switchPersonalAlbumDate() {
-  const target = $("#personalMemoryList");
-  const viewport = target?.querySelector(".personal-viewport[data-personal-viewport-panel='album']");
-  if (!target || !viewport) {
-    await loadPersonalMemory();
-    return;
-  }
-  const currentPanel = viewport.querySelector(".companion-album");
-  if (currentPanel && !prefersReducedMotion()) {
-    currentPanel.classList.add("is-album-date-leaving");
-    await waitForMotion(180);
-  }
-  const data = await fetchPersonalMemoryData();
-  updatePersonalMemoryAvailability(Boolean(data.available));
-  if (!data.available) {
-    target.innerHTML = renderPersonalMemoryUnavailable(data.reason || "未检测到已加载的主动陪伴插件");
-    return;
-  }
-  state.selectedPersonalDate = data.selected_date || state.selectedPersonalDate || "";
-  state.selectedPersonalAlbumIndex = "";
-  state.personalSnapshot = data.snapshot || {};
-  state.personalData = data;
-  state.animatePersonalDateRail = true;
-  renderPersonalDateRail(data.dates || [], state.selectedPersonalDate);
-  viewport.innerHTML = renderPersonalViewportPanel("album", data.snapshot || {}, data);
-  const nextPanel = viewport.querySelector(".companion-album");
-  nextPanel?.classList.add("is-album-date-entering");
-  bindPersonalAlbumCards(target, data.snapshot || {}, data);
-  showPersonalAlbumDetail(data.snapshot || {}, data, { animate: true });
-  hydratePersonalAlbumImages(viewport);
-  requestAnimationFrame(() => nextPanel?.classList.remove("is-album-date-entering"));
-}
-
-async function switchPersonalViewport(next, target, snapshot, data) {
-  if (state.personalViewportSwitching) return;
-  state.personalViewportSwitching = true;
-  const rail = document.querySelector(".object-rail");
-  const render = () => {
-    try {
-      state.animatePersonalViewportRail = true;
-      renderPersonalDateRail(state.personalDates, state.selectedPersonalDate);
-    } finally {
-      state.animatePersonalViewportRail = false;
-    }
-    target.innerHTML = renderPersonalMemoryWorkspace(snapshot, data);
-    bindPersonalMemoryWorkspace(target, snapshot, data);
-  };
-  try {
-    await retractScheduleFilmBeforeDateMove();
-    removeRailMountedScheduleFilm();
-    if (!prefersReducedMotion()) {
-      rail?.classList.add("is-reel-rolling-out");
-      await waitForMotion(220);
-      rail?.classList.remove("is-reel-rolling-out");
-    }
-    state.personalViewport = next;
-    state.pendingPersonalFilmReveal = next === "schedule" && !prefersReducedMotion();
-    resetPersonalFilmLayout();
-    render();
-    if (!prefersReducedMotion()) {
-      rail?.classList.add("is-reel-rolling-in");
-      await waitForMotion(540);
-      rail?.classList.remove("is-reel-rolling-in");
-    }
-    if (next === "schedule") requestAnimationFrame(alignPersonalScheduleToReel);
-  } finally {
-    rail?.classList.remove("is-reel-rolling-out", "is-reel-rolling-in");
-    state.personalViewportSwitching = false;
-  }
-}
-
-function resetPersonalFilmLayout() {
-  const app = $("#app");
-  if (!app) return;
-  app.style.removeProperty("--personal-film-lift");
-  app.style.removeProperty("--personal-film-shift");
-  app.style.removeProperty("--personal-detail-offset");
-  app.style.removeProperty("--personal-main-height");
-}
-
-function mountScheduleFilmToRail(film) {
-  const rail = document.querySelector(".object-rail");
-  if (state.overviewLayout !== "cinema" || !film || !rail || film.classList.contains("is-rail-mounted")) return;
-  film.classList.add("is-rail-mounted");
-  rail.appendChild(film);
-}
-
-function restoreScheduleFilmToPanel(film = document.querySelector("[data-schedule-film]")) {
-  const zone = document.querySelector(".personal-zone.companion-overview");
-  if (!film || !zone) return;
-  if (film.parentElement !== zone) zone.appendChild(film);
-  film.classList.remove("is-rail-mounted", "is-peeking", "is-retracting", "is-extended", "is-dragging");
-  film.style.removeProperty("width");
-  film.style.removeProperty("min-width");
-  film.style.removeProperty("transition");
-  film.style.removeProperty("--personal-film-top");
-  film.style.removeProperty("--personal-film-left");
-  film.style.removeProperty("--schedule-film-pull");
-  const track = film.querySelector("[data-schedule-track]");
-  track?.style.removeProperty("transform");
-  track?.style.removeProperty("transition");
-  resetPersonalFilmLayout();
-}
-
-function syncPersonalLayoutForUiMode() {
-  const film = document.querySelector("[data-schedule-film]");
-  if (!film || state.activeView !== "review") return;
-  const heading = document.querySelector(".personal-zone.companion-overview .personal-zone-head h4");
-  if (heading) heading.textContent = state.overviewLayout === "cinema" ? "时间胶片" : "日程时间表";
-  if (state.personalSnapshot) {
-    updateScheduleSummary(document, state.personalSnapshot);
-  }
-  if (state.overviewLayout === "standard") {
-    restoreScheduleFilmToPanel(film);
-    return;
-  }
-  mountScheduleFilmToRail(film);
-  requestAnimationFrame(() => {
-    centerScheduleFrame(film, state.selectedScheduleIndex, true);
-    alignPersonalScheduleToReel();
-  });
-}
-
-function removeRailMountedScheduleFilm() {
-  document.querySelector(".schedule-film.is-rail-mounted")?.remove();
-}
-
-function prepareScheduleFilmPeek(film) {
-  if (!film) return;
-  film.classList.add("is-peeking");
-  film.style.transition = "none";
-  film.style.minWidth = "0px";
-  film.style.width = "0px";
-  film.offsetHeight;
-  film.style.transition = "";
-}
-
-function retractScheduleFilmBeforeDateMove() {
-  const film = document.querySelector(".schedule-film.is-rail-mounted");
-  if (!film || film.classList.contains("is-peeking")) return Promise.resolve();
-  const currentWidth = Math.round(film.getBoundingClientRect().width);
-  if (currentWidth <= 2) return Promise.resolve();
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      window.clearTimeout(film._retractTimer);
-      film.removeEventListener("transitionend", onEnd);
-      film.style.transition = "";
-      resolve();
-    };
-    const onEnd = (event) => {
-      if (event.target !== film || event.propertyName !== "width") return;
-      finish();
-    };
-    window.clearTimeout(film._retractTimer);
-    film.classList.add("is-peeking", "is-retracting");
-    film.style.minWidth = "0px";
-    film.style.width = `${currentWidth}px`;
-    film.style.transition = "width .38s cubic-bezier(.34,.02,.18,1)";
-    film.offsetHeight;
-    film.addEventListener("transitionend", onEnd);
-    requestAnimationFrame(() => {
-      film.style.width = "0px";
+    $$(".album-shot:not(.is-missing)", node).forEach((figure) => {
+      figure.addEventListener("click", () => {
+        const image = $("img", figure);
+        const source = image && image.dataset.loaded === "1" ? image.currentSrc || image.src : "";
+        if (source) openLightbox(source, figure.dataset.cap);
+      });
     });
-    film._retractTimer = window.setTimeout(finish, 460);
-  });
-}
-
-function revealScheduleFilmAfterReel(film) {
-  if (!film) return;
-  const list = $("#bucketList");
-  let done = false;
-  const reveal = () => {
-    if (done) return;
-    done = true;
-    window.clearTimeout(film?._revealTimer);
-    list?.removeEventListener("transitionend", onMotionEnd);
-    list?.removeEventListener("animationend", onMotionEnd);
-    alignPersonalScheduleToReel();
-    requestAnimationFrame(() => revealScheduleFilmPeek(film));
-  };
-  const onMotionEnd = (event) => {
-    if (event.target !== list) return;
-    if (event.type === "transitionend" && event.propertyName !== "transform") return;
-    reveal();
-  };
-  requestAnimationFrame(() => {
-    list?.addEventListener("transitionend", onMotionEnd);
-    list?.addEventListener("animationend", onMotionEnd);
-    film._revealTimer = window.setTimeout(reveal, 820);
-  });
-}
-
-function revealScheduleFilmPeek(film) {
-  if (!film) return;
-  applyScheduleFilmOffset(film, 0, false);
-  window.clearTimeout(film._peekTimer);
-  film._peekTimer = window.setTimeout(() => {
-    film.classList.remove("is-peeking");
-    film.style.minWidth = "";
-  }, 760);
-}
-
-function alignPersonalScheduleToReel() {
-  const app = $("#app");
-  const film = document.querySelector("[data-schedule-film]");
-  const reel = document.querySelector(".bucket.date-reel.is-active");
-  if (!app || !film || !reel || state.activeView !== "review" || state.overviewLayout !== "cinema") {
-    app?.style.removeProperty("--personal-film-lift");
-    app?.style.removeProperty("--personal-film-shift");
-    app?.style.removeProperty("--personal-detail-offset");
-    app?.style.removeProperty("--personal-main-height");
-    return;
-  }
-  const styles = getComputedStyle(app);
-  const currentLift = parseFloat(styles.getPropertyValue("--personal-film-lift")) || 0;
-  const currentShift = parseFloat(styles.getPropertyValue("--personal-film-shift")) || 0;
-  const filmRect = film.getBoundingClientRect();
-  const reelRect = reel.getBoundingClientRect();
-  if (film.classList.contains("is-rail-mounted")) {
-    const rail = document.querySelector(".object-rail");
-    const railRect = rail?.getBoundingClientRect();
-    if (!railRect) return;
-    app.style.removeProperty("--personal-film-lift");
-    app.style.removeProperty("--personal-film-shift");
-    if (getComputedStyle(film).position !== "absolute") {
-      alignPersonalPanelsAroundFilm(film.getBoundingClientRect().top, film.getBoundingClientRect().bottom);
-      return;
-    }
-    const top = reelRect.top + reelRect.height / 2 - filmRect.height / 2 - railRect.top;
-    const left = reelRect.left + 48 - railRect.left;
-    film.style.setProperty("--personal-film-top", `${Math.round(top)}px`);
-    film.style.setProperty("--personal-film-left", `${Math.round(left)}px`);
-    alignPersonalPanelsAroundFilm(railRect.top + top, railRect.top + top + filmRect.height);
-    return;
-  }
-  const unshiftedTop = filmRect.top - currentLift;
-  const unshiftedLeft = filmRect.left - currentShift;
-  const targetTop = reelRect.top + reelRect.height / 2 - filmRect.height / 2;
-  const targetLeft = reelRect.left + 48;
-  const lift = Math.round(targetTop - unshiftedTop);
-  const shift = Math.round(targetLeft - unshiftedLeft);
-  app.style.setProperty("--personal-film-lift", `${lift}px`);
-  app.style.setProperty("--personal-film-shift", `${shift}px`);
-  const filmTop = reelRect.top + reelRect.height / 2 - filmRect.height / 2;
-  alignPersonalPanelsAroundFilm(filmTop, filmTop + filmRect.height);
-}
-
-function alignPersonalPanelsAroundFilm(filmTop, filmBottom) {
-  alignPersonalSummaryAboveFilm(filmTop);
-  document.querySelector(".workspace-main")?.offsetHeight;
-  alignPersonalDetailBelowFilm(filmBottom);
-}
-
-function alignPersonalSummaryAboveFilm(filmTop) {
-  const app = $("#app");
-  const main = document.querySelector(".workspace-main");
-  if (!app || !main || state.activeView !== "review") return;
-  if (window.matchMedia("(max-width: 1080px)").matches) {
-    app.style.removeProperty("--personal-main-height");
-    return;
-  }
-  const mainRect = main.getBoundingClientRect();
-  const height = Math.max(154, Math.round(filmTop - mainRect.top));
-  app.style.setProperty("--personal-main-height", `${height}px`);
-}
-
-function alignPersonalDetailBelowFilm(filmBottom) {
-  const app = $("#app");
-  const detail = $("#detailDrawer");
-  if (!app || !detail || state.activeView !== "review") return;
-  if (app.style.getPropertyValue("--personal-detail-offset")) return;
-  const currentOffset = parseFloat(getComputedStyle(app).getPropertyValue("--personal-detail-offset")) || 0;
-  const detailRect = detail.getBoundingClientRect();
-  const unshiftedTop = detailRect.top - currentOffset;
-  const targetTop = Math.round(filmBottom + 16);
-  const offset = Math.round(targetTop - unshiftedTop);
-  const next = window.matchMedia("(max-width: 1080px)").matches ? Math.max(0, offset) : offset;
-  app.style.setProperty("--personal-detail-offset", `${next}px`);
-}
-
-function setupScheduleFilmDrag(film, selectSchedule) {
-  if (!film) return;
-  const track = film.querySelector("[data-schedule-track]");
-  if (!track) return;
-  let isDown = false;
-  let startX = 0;
-  let startY = 0;
-  let startOffset = 0;
-  let moved = 0;
-  let dragAxis = "";
-  let lastSelected = "";
-  const selectNearestAtMarker = () => {
-    const nearest = nearestScheduleFrame(film);
-    if (!nearest || nearest.dataset.scheduleIndex === lastSelected) return;
-    lastSelected = nearest.dataset.scheduleIndex;
-    selectSchedule(lastSelected, { preserveOffset: true });
-  };
-  if (state.overviewLayout === "cinema") {
-    applyScheduleFilmOffset(film, Number(film.dataset.offset || 0), true);
-    selectNearestAtMarker();
-  }
-  film.addEventListener("pointerdown", (event) => {
-    if (state.overviewLayout !== "cinema") return;
-    if (event.button !== undefined && event.button !== 0) return;
-    isDown = true;
-    moved = 0;
-    dragAxis = "";
-    startX = event.clientX;
-    startY = event.clientY;
-    startOffset = Number(film.dataset.offset || 0);
-  });
-  film.addEventListener("pointermove", (event) => {
-    if (!isDown) return;
-    const dx = event.clientX - startX;
-    const dy = event.clientY - startY;
-    if (!dragAxis) {
-      if (Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
-      dragAxis = Math.abs(dx) > Math.abs(dy) ? "horizontal" : "vertical";
-      if (dragAxis === "vertical") return;
-      film.classList.add("is-dragging");
-      film.setPointerCapture?.(event.pointerId);
-    }
-    if (dragAxis !== "horizontal") return;
-    event.preventDefault();
-    moved = Math.max(moved, Math.abs(dx));
-    applyScheduleFilmOffset(film, startOffset + dx);
-    selectNearestAtMarker();
-  });
-  const finish = (event) => {
-    if (!isDown) return;
-    isDown = false;
-    const nearest = dragAxis === "horizontal" && moved > 8 ? nearestScheduleFrame(film) : null;
-    film.classList.remove("is-dragging");
-    if (film.hasPointerCapture?.(event.pointerId)) film.releasePointerCapture(event.pointerId);
-    if (dragAxis === "horizontal" && moved > 8) {
-      film.dataset.draggingClick = "1";
-      if (nearest) selectSchedule(nearest.dataset.scheduleIndex, { preserveOffset: true });
-      window.setTimeout(() => {
-        delete film.dataset.draggingClick;
-      }, 80);
-    }
-  };
-  film.addEventListener("pointerup", finish);
-  film.addEventListener("pointercancel", finish);
-  film.addEventListener("mouseleave", (event) => {
-    if (isDown) finish(event);
-  });
-  film.addEventListener("wheel", (event) => {
-    if (state.overviewLayout !== "cinema") return;
-    event.preventDefault();
-    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-    applyScheduleFilmOffset(film, Number(film.dataset.offset || 0) + delta);
-    selectNearestAtMarker();
-    window.clearTimeout(film._snapTimer);
-    film._snapTimer = window.setTimeout(() => {
-      const nearest = nearestScheduleFrame(film);
-      if (nearest) selectSchedule(nearest.dataset.scheduleIndex, { preserveOffset: true });
-    }, 160);
-  }, { passive: false });
-  window.addEventListener("resize", () => {
-    if (state.overviewLayout !== "cinema") return;
-    applyScheduleFilmOffset(film, Number(film.dataset.offset || 0), true);
-    alignPersonalScheduleToReel();
-  });
-}
-
-function nearestScheduleFrame(film) {
-  const frames = Array.from(film.querySelectorAll(".schedule-frame"));
-  if (!frames.length) return null;
-  const filmRect = film.getBoundingClientRect();
-  const focus = filmRect.left + scheduleFilmMarkerX(film);
-  return frames.reduce((nearest, frame) => {
-    const rect = frame.getBoundingClientRect();
-    const distance = Math.abs(rect.right - focus);
-    if (!nearest || distance < nearest.distance) return { frame, distance };
-    return nearest;
-  }, null)?.frame || frames[0];
-}
-
-function scheduleFilmMaxOffset(film) {
-  const frames = Array.from(film?.querySelectorAll(".schedule-frame") || []);
-  if (!film || !frames.length) return 0;
-  const latest = frames[0];
-  const earliest = frames[frames.length - 1];
-  const frameWidth = latest.offsetWidth || 260;
-  const latestAlignOffset = earliest.offsetLeft - latest.offsetLeft;
-  const max = latestAlignOffset + frameWidth;
-  return Math.max(0, max);
-}
-
-function applyScheduleFilmOffset(film, offset, immediate = false) {
-  const track = film?.querySelector("[data-schedule-track]");
-  if (!film || !track) return;
-  const next = Math.max(0, Math.min(scheduleFilmMaxOffset(film), Number(offset) || 0));
-  const base = scheduleFilmBaseWidth(film);
-  const visibleWidth = base + next;
-  const frames = Array.from(film.querySelectorAll(".schedule-frame"));
-  const frameWidth = frames[0]?.offsetWidth || 260;
-  const earliest = frames[frames.length - 1];
-  const earliestEdge = earliest ? earliest.offsetLeft + frameWidth : track.scrollWidth;
-  const trackShift = scheduleFilmMarkerX(film) - earliestEdge + next;
-  film.dataset.offset = String(next);
-  film.dataset.dragOffset = String(next);
-  film.style.setProperty("--schedule-film-pull", `${next}px`);
-  film.style.setProperty("--schedule-film-drag", "0px");
-  film.style.transition = immediate ? "none" : "";
-  film.style.width = `${visibleWidth}px`;
-  film.classList.toggle("is-extended", next > 8);
-  track.style.transition = immediate ? "none" : "";
-  track.style.transform = `translate3d(${trackShift}px,0,0)`;
-  if (immediate) {
-    track.offsetHeight;
-    film.style.transition = "";
-    track.style.transition = "";
-  }
-}
-
-function scheduleFilmBaseWidth(film) {
-  const raw = getComputedStyle(film).getPropertyValue("--schedule-film-base");
-  return parseFloat(raw) || 150;
-}
-
-function scheduleFilmMarkerX(film) {
-  const raw = getComputedStyle(film).getPropertyValue("--schedule-marker-x");
-  return parseFloat(raw) || scheduleFilmBaseWidth(film) / 2;
-}
-
-function centerScheduleFrame(film, index, immediate = false) {
-  if (!film || !index) return;
-  const frame = Array.from(film.querySelectorAll("[data-schedule-index]"))
-    .find((item) => item.dataset.scheduleIndex === String(index));
-  if (!frame) return;
-  const frames = Array.from(film.querySelectorAll(".schedule-frame"));
-  const earliest = frames[frames.length - 1];
-  const target = earliest ? earliest.offsetLeft - frame.offsetLeft : 0;
-  applyScheduleFilmOffset(film, target, immediate);
-}
-
-async function loadCompanionAvailability() {
-  try {
-    const data = await apiGet("/companion/personal-memory?limit=0");
-    updatePersonalMemoryAvailability(Boolean(data.available), "");
-  } catch (error) {
-    updatePersonalMemoryAvailability(null, error?.message || "陪伴插件状态读取失败");
-    if (state.activeView === "review") {
-      showToast(error?.message || "陪伴插件状态读取失败", "error");
-    }
-  }
-}
-
-function updatePersonalMemoryAvailability(available, error = "") {
-  state.companionPersonalAvailable = available;
-  state.companionPersonalError = error || "";
-  const view = available === null && error
-    ? PERSONAL_MEMORY_VIEW.error
-    : available
-      ? PERSONAL_MEMORY_VIEW.available
-      : PERSONAL_MEMORY_VIEW.unavailable;
-  VIEWS.review.title = view.title;
-  VIEWS.review.hint = view.hint;
-  const strip = document.querySelector('[data-view="review"]');
-  if (strip) {
-    strip.dataset.tipTitle = view.title;
-    strip.dataset.tipSub = view.hint;
-    const label = strip.querySelector(".strip-label b");
-    const small = strip.querySelector(".strip-label small");
-    if (label) label.textContent = view.title;
-    if (small) small.textContent = view.small;
-  }
-  const head = $("#view-review .section-head");
-  if (head) {
-    const title = head.querySelector("h3");
-    const hint = head.querySelector("p");
-    if (title) title.textContent = view.title;
-    if (hint) hint.textContent = view.hint;
-  }
-  if (state.activeView === "review") {
-    $("#workspaceTitle").textContent = view.title;
-    $("#workspaceHint").textContent = view.hint;
-  }
-}
-
-function renderPersonalMemoryDetectionError(error) {
-  return `
-    <div class="empty-state error-state">
-      <b>个人记忆检测失败</b>
-      <span>${escapeHtml(error || "陪伴插件状态读取失败")}</span>
-      <button data-retry-companion-detection type="button">重新检测</button>
-    </div>
-  `;
-}
-
-function bindCompanionDetectionRetry(root) {
-  root.querySelector("[data-retry-companion-detection]")?.addEventListener("click", () => {
-    withBusy("正在重新检测陪伴插件...", async () => {
-      await loadCompanionAvailability();
-      await loadPersonalMemory();
-    });
-  });
-}
-
-function renderPersonalMemoryUnavailable(reason) {
-  return `
-    <div class="empty-state unavailable-state">
-      <b>个人记忆不可用</b>
-      <span>${escapeHtml(reason)}</span>
-      <p>这里用于联动主动陪伴插件，展示 Bot 自身的每日生活日程、相册、主观记忆、日程细化片段和由陪伴插件写入的个人记忆。</p>
-    </div>
-  `;
-}
-
-function renderPersonalMemoryWorkspace(snapshot, status) {
-  const active = personalViewport();
-  const bridgeWarning = status?.bridge_available === false
-    ? `<div class="chat-import-callout is-warning" role="status"><b>联动已降级</b><span>当前展示包含陪伴插件本地数据，但记忆桥接并未健康连通（${escapeHtml(status.bridge_reason || status.bridge_state || "状态未知")}）。新数据可能尚未同步到记忆库。</span></div>`
-    : "";
-  return `
-    <section class="personal-memory-workspace">
-      ${bridgeWarning}
-      ${renderPersonalViewportSwitch(active)}
-      <div class="personal-viewport" data-personal-viewport-panel="${escapeHtml(active)}">
-        ${renderPersonalViewportPanel(active, snapshot, status)}
-      </div>
-    </section>
-  `;
-}
-
-function personalViewport() {
-  const views = ["schedule", "album", "subjective", "actions"];
-  if (!views.includes(state.personalViewport)) state.personalViewport = "schedule";
-  return state.personalViewport;
-}
-
-function renderPersonalViewportSwitch(active) {
-  const tabs = [
-    { id: "schedule", label: "日程" },
-    { id: "album", label: "相册" },
-    { id: "subjective", label: "主观记忆" },
-    { id: "actions", label: "行动" },
-  ];
-  return `
-    <div class="personal-view-switch" role="tablist" aria-label="个人记忆视窗">
-      ${tabs.map((tab) => `
-        <button class="personal-view-tab${tab.id === active ? " is-active" : ""}" type="button" role="tab" aria-selected="${tab.id === active ? "true" : "false"}" data-personal-viewport="${escapeHtml(tab.id)}">
-          ${escapeHtml(tab.label)}
-        </button>
-      `).join("")}
-    </div>
-  `;
-}
-
-function renderPersonalViewportPanel(active, snapshot, status) {
-  if (active === "album") return renderCompanionAlbumPanel(snapshot, status);
-  if (active === "subjective") return renderSubjectiveMemoryPanel(snapshot, status);
-  if (active === "actions") return renderPersonalActionsPanel(status);
-  return renderCompanionSchedulePanel(snapshot, status);
-}
-
-function renderPersonalActionsPanel(status) {
-  const actions = Array.isArray(status.actions) ? status.actions : [];
-  const date = status.selected_date || "";
-  return `
-    <section class="personal-zone personal-actions-panel">
-      <div class="personal-zone-head">
-        <h4>行动</h4>
-        <span>${escapeHtml(date || "全部日期")} · ${escapeHtml(actions.length)} 条</span>
-      </div>
-      ${actions.length ? `
-        <div class="personal-action-list">
-          ${actions.map((item) => renderPersonalActionCard(item)).join("")}
-        </div>
-      ` : `
-        <div class="album-empty">
-          <b>这一天还没有行动记忆</b>
-          <span>发说说、搜索、创作、生图、阅读和主动消息等 Bot 行动会出现在这里。</span>
-        </div>
-      `}
-    </section>
-  `;
-}
-
-function renderPersonalActionCard(memory) {
-  const metadata = memory.metadata || {};
-  const tags = Array.isArray(memory.tags) ? memory.tags.filter(Boolean).slice(0, 5) : [];
-  const metaParts = [
-    metadata.action_label || personalActionTypeLabel(memory.memory_type),
-    formatTime(memory.occurred_at || memory.created_at),
-    metadata.tid ? `tid ${metadata.tid}` : "",
-    Number(metadata.image_count || 0) > 0 ? `${metadata.image_count} 张图` : "",
-  ].filter(Boolean);
-  return `
-    <article class="row-item memory-frame personal-action-card" data-memory-id="${escapeHtml(memory.id)}">
-      <div class="memory-frame-time">
-        <b>${escapeHtml(metaParts[0] || "行动")}</b>
-        <span>${escapeHtml(metaParts.slice(1).join(" · ") || shortId(memory.id))}</span>
-      </div>
-      <div class="memory-frame-main">
-        <div class="memory-frame-text">
-          <span class="item-title">${escapeHtml(compact(memory.content, "(空内容)"))}</span>
-          ${metadata.text && metadata.text !== memory.content ? `<p class="memory-preview">${escapeHtml(metadata.text)}</p>` : ""}
-        </div>
-        <div class="badges">
-          <span class="badge teal">${escapeHtml(memory.memory_type || "action")}</span>
-          <span class="badge blue">${escapeHtml(memory.reality_level || "bot_action")}</span>
-          ${tags.map((tag) => `<span class="badge gold">${escapeHtml(tag)}</span>`).join("")}
-        </div>
-      </div>
-    </article>
-  `;
-}
-
-function personalActionTypeLabel(type) {
-  const labels = {
-    self_action: "自我行动",
-    proactive_message: "主动消息",
-    search_action: "搜索",
-    creative_work: "创作",
-    image_action: "生图",
-    qzone_action: "QQ 空间",
-    reading_memory: "阅读",
-    persona_life: "生活片段",
-  };
-  return labels[type] || type || "行动";
-}
-
-function renderCompanionAlbumPanel(snapshot, status) {
-  const album = Array.isArray(snapshot.album) ? snapshot.album : [];
-  const selected = activeAlbumIndex(album);
-  const kindLabels = album.map((item) => item.kind || "");
-  const hasOutfit = kindLabels.some((k) => k === "daily_outfit");
-  const hasLife = kindLabels.some((k) => k === "life_photo");
-  const subtitleParts = [status.selected_date || snapshot.plan?.date || "-"];
-  if (hasOutfit) subtitleParts.push("穿搭");
-  if (hasLife) subtitleParts.push("生活分享");
-  if (!hasOutfit && !hasLife) subtitleParts.push("照片");
-  return `
-    <section class="personal-zone companion-album">
-      <div class="personal-zone-head">
-        <h4>相册</h4>
-        <span>${escapeHtml(subtitleParts.join(" · "))}</span>
-      </div>
-      ${album.length ? `
-        <div class="album-strip">
-          ${album.map((item, index) => renderAlbumCard(item, index, String(index) === selected)).join("")}
-        </div>
-      ` : `
-        <div class="album-empty">
-          <b>这一天还没有照片</b>
-          <span>生成穿搭图或生活分享图后会出现在这里。</span>
-        </div>
-      `}
-    </section>
-  `;
-}
-
-function renderAlbumCard(item, index = 0, active = false) {
-  const title = item.title || "照片";
-  const meta = [item.generated_at, item.backend].filter(Boolean).join(" · ");
-  const image = item.exists && (item.image_data_url || item.url)
-    ? albumImageTag(item, title)
-    : `<div class="album-missing">${escapeHtml(item.error || "图片文件不可用")}</div>`;
-  return `
-    <article class="album-card${active ? " is-active" : ""}" style="--album-i:${escapeHtml(index)}" data-album-index="${escapeHtml(index)}" role="button" tabindex="0">
-      <div class="album-image">${image}</div>
-      <div class="album-caption">
-        <b>${escapeHtml(title)}</b>
-        ${meta ? `<span>${escapeHtml(meta)}</span>` : ""}
-        ${item.note ? `<small>${escapeHtml(item.note)}</small>` : ""}
-      </div>
-    </article>
-  `;
-}
-
-function albumImageTag(item, title) {
-  const source = item?.image_data_url || item?.url || "";
-  if (!source) return `<div class="album-missing">图片文件不可用</div>`;
-  return `<img src="${TRANSPARENT_IMAGE}" data-album-image-src="${escapeHtml(source)}" alt="${escapeHtml(title)}" loading="lazy">`;
-}
+  },
+});
 
 function albumImageDataPath(source) {
   const raw = String(source || "");
   if (!raw || raw.startsWith("data:")) return raw;
   try {
     const url = new URL(raw, window.location.origin);
-    if (url.pathname.endsWith("/companion/personal-photo-data")) {
-      return `/companion/personal-photo-data${url.search}`;
-    }
-    if (url.pathname.endsWith("/companion/personal-photo")) {
-      return `/companion/personal-photo-data${url.search}`;
-    }
+    if (url.pathname.endsWith("/companion/personal-photo-data")) return "/companion/personal-photo-data" + url.search;
+    if (url.pathname.endsWith("/companion/personal-photo")) return "/companion/personal-photo-data" + url.search;
   } catch (error) {
-    const dataMarker = "/companion/personal-photo-data?";
-    const photoMarker = "/companion/personal-photo?";
-    const dataIndex = raw.indexOf(dataMarker);
-    if (dataIndex >= 0) return `/companion/personal-photo-data?${raw.slice(dataIndex + dataMarker.length)}`;
-    const photoIndex = raw.indexOf(photoMarker);
-    if (photoIndex >= 0) return `/companion/personal-photo-data?${raw.slice(photoIndex + photoMarker.length)}`;
+    const marker = "/companion/personal-photo";
+    const index = raw.indexOf(marker);
+    if (index >= 0) return "/companion/personal-photo-data" + raw.slice(index + marker.length);
   }
   return raw;
 }
 
-async function hydratePersonalAlbumImages(root = document) {
-  const images = [...root.querySelectorAll("img[data-album-image-src]")];
+async function hydratePersonalAlbumImages(root) {
+  const images = $$("img[data-album-image-src]", root);
   await Promise.all(images.map(async (img) => {
-    if (img.dataset.loaded === "1" || img.dataset.loading === "1") return;
     const source = img.dataset.albumImageSrc || "";
-    if (!source) return;
+    if (!source || img.dataset.loaded === "1") return;
     img.dataset.loading = "1";
-    const endpoint = albumImageDataPath(source);
     try {
+      const endpoint = albumImageDataPath(source);
       if (endpoint.startsWith("data:")) {
         img.src = endpoint;
       } else if (endpoint.startsWith("/companion/personal-photo-data")) {
         const result = await apiGet(endpoint);
-        if (!result?.data_url) throw new Error("图片数据为空");
+        if (!result || !result.data_url) throw new Error("图片数据为空");
         img.src = result.data_url;
       } else {
         img.src = source;
@@ -3701,8 +2382,10 @@ async function hydratePersonalAlbumImages(root = document) {
     } catch (error) {
       img.dataset.loaded = "0";
       const fallback = document.createElement("div");
-      fallback.className = "album-missing";
+      fallback.className = "album-photo-error";
       fallback.textContent = "图片加载失败";
+      const figure = img.closest(".album-shot");
+      if (figure) figure.classList.add("is-missing");
       img.replaceWith(fallback);
     } finally {
       img.dataset.loading = "0";
@@ -3710,4237 +2393,2162 @@ async function hydratePersonalAlbumImages(root = document) {
   }));
 }
 
-function activeAlbumIndex(album) {
-  if (!album.length) {
-    state.selectedPersonalAlbumIndex = "";
-    return "";
-  }
-  const current = String(state.selectedPersonalAlbumIndex || "");
-  if (current && album[Number(current)]) return current;
-  state.selectedPersonalAlbumIndex = "0";
-  return "0";
-}
-
-function renderCompanionSchedulePanel(snapshot, status) {
-  const plan = snapshot.plan || {};
-  const items = Array.isArray(plan.items) ? plan.items : [];
-  const visualItems = items.map((item, index) => ({ item, index })).reverse();
-  const activeIndex = activeScheduleIndex(items);
-  const active = selectedScheduleItem(items, activeIndex);
-  return `
-    <section class="personal-zone companion-overview">
-      <div class="personal-zone-head">
-        <h4>${state.overviewLayout === "cinema" ? "时间胶片" : "日程时间表"}</h4>
-        <span>${escapeHtml(snapshot.bot_name || "Bot")} · ${escapeHtml(plan.date || status.selected_date || "-")}</span>
-      </div>
-      <div class="schedule-summary" data-schedule-summary>
-        ${renderScheduleSummary(active.item, items, active.index)}
-      </div>
-      <div class="schedule-film" data-schedule-film>
-        <div class="schedule-film-track" data-schedule-track>
-        ${visualItems.length ? visualItems.map(({ item, index }) => {
-          const itemIndex = scheduleIndex(item, index);
-          return `
-          <button class="schedule-frame${itemIndex === activeIndex ? " is-active" : ""}" data-schedule-index="${escapeHtml(itemIndex)}" type="button">
-            <span>${escapeHtml(scheduleRange(items, index))}</span>
-          </button>
-        `}).join("") : `<div class="empty-state">这一天没有日程。</div>`}
-        </div>
-        <div class="schedule-marker" aria-hidden="true"></div>
-      </div>
-    </section>
-  `;
-}
-
-function updateScheduleSummary(target, snapshot, options = {}) {
-  const summary = target.querySelector("[data-schedule-summary]");
-  if (!summary) return;
-  const plan = snapshot.plan || {};
-  const items = Array.isArray(plan.items) ? plan.items : [];
-  const active = selectedScheduleItem(items, activeScheduleIndex(items));
-  const render = () => {
-    summary.innerHTML = renderScheduleSummary(active.item, items, active.index);
-  };
-  if (options.animate) {
-    swapPanelContent(summary, render);
-  } else {
-    render();
-  }
-}
-
-function swapPanelContent(element, render) {
-  if (!element) return;
-  window.clearTimeout(element._swapTimer);
-  window.clearTimeout(element._swapDoneTimer);
-  element.classList.add("is-switching");
-  element._swapTimer = window.setTimeout(() => {
-    render();
-    element.classList.add("is-switching");
-    element.offsetHeight;
-    requestAnimationFrame(() => {
-      element.classList.remove("is-switching");
-      element.classList.add("is-switch-settling");
-      element._swapDoneTimer = window.setTimeout(() => {
-        element.classList.remove("is-switch-settling");
-      }, 220);
-    });
-  }, 120);
-}
-
-function selectedScheduleItem(items, selectedIndex) {
-  const index = items.findIndex((item, fallback) => scheduleIndex(item, fallback) === String(selectedIndex));
-  return {
-    item: index >= 0 ? items[index] : null,
-    index,
-  };
-}
-
-function renderScheduleSummary(item, items, index) {
-  if (!item) {
-    return `<b>未选择时段</b><span>${state.overviewLayout === "cinema" ? "拖动胶片" : "点击时间段"}选择一段日程。</span>`;
-  }
-  const range = index >= 0 ? scheduleRange(items, index) : (item.time || "");
-  const meta = [item.mood, item.message_seed].filter(Boolean).join(" · ");
-  return `
-    <b>${escapeHtml(range)}</b>
-    <span>${escapeHtml(item.activity || "未命名日程")}</span>
-    ${meta ? `<small>${escapeHtml(meta)}</small>` : ""}
-  `;
-}
-
-function scheduleIndex(item, fallback) {
-  const value = item?.index;
-  if (value !== undefined && value !== null && String(value) !== "") return String(value);
-  return String(fallback);
-}
-
-function activeScheduleIndex(items) {
-  if (!items.length) return "";
-  const available = items.map((item, index) => scheduleIndex(item, index));
-  if (available.includes(String(state.selectedScheduleIndex))) return String(state.selectedScheduleIndex);
-  state.selectedScheduleIndex = available[0] || "";
-  return state.selectedScheduleIndex;
-}
-
-function firstMinute(value) {
-  const match = String(value || "").match(/(\d{1,2}):(\d{2})/);
-  if (!match) return null;
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return null;
-  return hour * 60 + minute;
-}
-
-function scheduleWindowForIndex(items, selectedIndex) {
-  const index = items.findIndex((candidate, fallback) => scheduleIndex(candidate, fallback) === String(selectedIndex));
-  const item = index >= 0 ? items[index] : null;
-  const start = firstMinute(item?.time);
-  const end = firstMinute(items[index + 1]?.time);
-  return { start, end };
-}
-
-function detailMatchesSchedule(detail, item, selectedIndex, window = {}) {
-  if (!detail || !item || !selectedIndex) return false;
-  const index = String(selectedIndex);
-  const key = String(detail.key || "");
-  const time = String(item.time || "");
-  const detailStart = firstMinute(detail.time || key);
-  return String(detail.index) === index
-    || (
-      window.start !== null
-      && detailStart !== null
-      && detailStart >= window.start
-      && (window.end === null || detailStart < window.end)
-    )
-    || key.includes(`:${index}:`)
-    || Boolean(time && (key.includes(`:${time}`) || String(detail.time || "").startsWith(time)));
-}
-
-function detailsForSchedule(details, item, selectedIndex, items = []) {
-  if (!item || !selectedIndex || !Array.isArray(details)) return [];
-  const window = scheduleWindowForIndex(items, selectedIndex);
-  const matched = details
-    .filter((detail) => detailMatchesSchedule(detail, item, selectedIndex, window))
-    .sort((a, b) => (firstMinute(a?.time || a?.key) ?? 99999) - (firstMinute(b?.time || b?.key) ?? 99999));
-  if (matched.length) return matched;
-  const fallback = details.find((detail) => String(detail.index) === String(selectedIndex))
-    || details.find((detail) => String(detail.key || "").includes(`:${selectedIndex}:`))
-    || details.find((detail) => item.time && String(detail.key || "").includes(`:${item.time}`));
-  return fallback ? [fallback] : [];
-}
-
-function scheduleRange(items, index) {
-  const item = items[index] || {};
-  const start = item.time || "--:--";
-  const next = items[index + 1]?.time || "";
-  return next ? `${start} - ${next}` : `${start} 后`;
-}
-
-function showPersonalScheduleDetail(snapshot, status, options = {}) {
-  if (state.activeView !== "review") return;
-  const plan = snapshot.plan || {};
-  const items = Array.isArray(plan.items) ? plan.items : [];
-  const details = Array.isArray(snapshot.details) ? snapshot.details : [];
-  const selectedIndex = activeScheduleIndex(items);
-  const selectedItem = items.find((item, index) => scheduleIndex(item, index) === selectedIndex) || null;
-  const selectedDetails = detailsForSchedule(details, selectedItem, selectedIndex, items);
-  const drawer = $("#detailDrawer");
-  const render = () => {
-    drawer.className = selectedItem ? "detail-drawer is-schedule-detail" : "detail-drawer empty";
-    drawer.innerHTML = `<div class="personal-detail-content">${renderSelectedDetail(selectedItem, selectedDetails, items)}</div>`;
-  };
-  if (options.animate) {
-    swapPanelContent(drawer, render);
-  } else {
-    render();
-  }
-}
-
-function renderSelectedDetail(item, details, items) {
-  if (!item) {
-    return `
-      <div class="detail-empty">
-        <b>选择日程段</b>
-        <span>点击上方日程表里的时间段，在这里查看对应细化。</span>
-      </div>
-    `;
-  }
-  const selectedDetails = Array.isArray(details) ? details.filter(Boolean) : (details ? [details] : []);
-  if (!selectedDetails.length) {
-    return `
-      <div class="empty-state">这个时间段还没有细化。</div>
-    `;
-  }
-  return `
-    <article class="selected-detail">
-      ${selectedDetails.length > 1 ? `<span class="detail-count">${escapeHtml(selectedDetails.length)} 条细化</span>` : ""}
-      <div class="detail-segment-list">
-        ${selectedDetails.map((detail) => renderDetailSegment(detail)).join("")}
-      </div>
-    </article>
-  `;
-}
-
-function renderDetailSegment(detail) {
-  const detailTime = detail?.time ? detail.time : "";
-  return `
-    <section class="detail-segment">
-      ${detailTime ? `<span class="detail-time">${escapeHtml(detailTime)}</span>` : ""}
-      ${detail.summary ? `<b class="detail-summary">${escapeHtml(detail.summary)}</b>` : ""}
-      ${renderDetailLines(detail)}
-    </section>
-  `;
-}
-
-function renderSubjectiveMemories(snapshot, options = {}) {
-  const memories = Array.isArray(snapshot.subjective_memories) ? snapshot.subjective_memories : [];
-  const selected = options.selectable ? activeSubjectiveIndex(memories) : "";
-  if (!memories.length) {
-    return `
-      <article class="subjective-memory empty-subjective">
-        <b>主观记忆</b>
-        <span>这一天还没有 Bot 日记或主观片段。</span>
-      </article>
-    `;
-  }
-  return `
-    <section class="subjective-memory">
-      <div class="subjective-head">
-        <b>主观记忆</b>
-        <span>${escapeHtml(memories[0].date || "")}</span>
-      </div>
-      ${memories.map((item, index) => `
-        <article class="subjective-card${options.selectable && String(index) === selected ? " is-active" : ""}"${options.selectable ? ` data-subjective-index="${escapeHtml(index)}" role="button" tabindex="0"` : ""}>
-          ${item.summary ? `<b>${escapeHtml(item.summary)}</b>` : ""}
-          ${item.body ? `<p>${escapeHtml(item.body)}</p>` : ""}
-          ${item.share_seed ? `<small>${escapeHtml(item.share_seed)}</small>` : ""}
-          ${renderSubjectiveTags(item.tags)}
-          ${renderSubjectiveLines(item)}
-        </article>
-      `).join("")}
-    </section>
-  `;
-}
-
-function renderSubjectiveMemoryPanel(snapshot, status) {
-  const date = status.selected_date || snapshot.plan?.date || "";
-  return `
-    <section class="personal-zone subjective-memory-panel">
-      <div class="personal-zone-head">
-        <h4>主观记忆</h4>
-        <span>${escapeHtml(date || "-")} · Bot 日记</span>
-      </div>
-      ${renderSubjectiveMemories(snapshot, { selectable: true })}
-    </section>
-  `;
-}
-
-function activeSubjectiveIndex(memories) {
-  if (!memories.length) {
-    state.selectedSubjectiveMemoryIndex = "";
-    return "";
-  }
-  const current = String(state.selectedSubjectiveMemoryIndex || "");
-  if (current && memories[Number(current)]) return current;
-  state.selectedSubjectiveMemoryIndex = "0";
-  return "0";
-}
-
-function showPersonalAlbumDetail(snapshot, status, options = {}) {
-  if (state.activeView !== "review") return;
-  const album = Array.isArray(snapshot.album) ? snapshot.album : [];
-  const selectedIndex = activeAlbumIndex(album);
-  const selected = album[Number(selectedIndex)] || null;
-  const drawer = $("#detailDrawer");
-  const render = () => {
-    drawer.className = selected ? "detail-drawer is-album-detail" : "detail-drawer empty";
-    drawer.innerHTML = `<div class="personal-detail-content">${renderAlbumDetail(selected, status)}</div>`;
-    requestAnimationFrame(() => hydratePersonalAlbumImages(drawer));
-  };
-  if (options.animate) {
-    swapPanelContent(drawer, render);
-  } else {
-    render();
-  }
-}
-
-function renderAlbumDetail(item, status) {
-  if (!item) {
-    return `
-      <div class="detail-empty">
-        <b>相册为空</b>
-        <span>${escapeHtml(status.selected_date || "这一天")} 还没有照片。</span>
-      </div>
-    `;
-  }
-  const title = item.title || "照片";
-  const meta = [item.generated_at, item.backend].filter(Boolean).join(" · ");
-  const image = item.exists && (item.image_data_url || item.url)
-    ? albumImageTag(item, title)
-    : `<div class="album-missing">${escapeHtml(item.error || "图片文件不可用")}</div>`;
-  return `
-    <article class="album-detail">
-      <div class="album-detail-image">${image}</div>
-      <div class="album-detail-copy">
-        <b>${escapeHtml(title)}</b>
-        ${meta ? `<span>${escapeHtml(meta)}</span>` : ""}
-        ${item.note ? `<p>${escapeHtml(item.note)}</p>` : ""}
-      </div>
-    </article>
-  `;
-}
-
-function showPersonalSubjectiveDetail(snapshot, status, options = {}) {
-  if (state.activeView !== "review") return;
-  const memories = Array.isArray(snapshot.subjective_memories) ? snapshot.subjective_memories : [];
-  const selectedIndex = activeSubjectiveIndex(memories);
-  const selected = memories[Number(selectedIndex)] || null;
-  const drawer = $("#detailDrawer");
-  const render = () => {
-    drawer.className = selected ? "detail-drawer" : "detail-drawer empty";
-    drawer.innerHTML = `<div class="personal-detail-content">${renderSubjectiveDetail(selected, status)}</div>`;
-  };
-  if (options.animate) {
-    swapPanelContent(drawer, render);
-  } else {
-    render();
-  }
-}
-
-function showPersonalActionsDetail(status) {
-  if (state.activeView !== "review") return;
-  const actions = Array.isArray(status.actions) ? status.actions : [];
-  const drawer = $("#detailDrawer");
-  drawer.className = "detail-drawer empty";
-  drawer.innerHTML = `
-    <div class="detail-empty">
-      <b>${actions.length ? "选择一条行动" : "行动记忆为空"}</b>
-      <span>${actions.length ? "点击左侧行动卡片查看完整记录、标签和元数据。" : `${status.selected_date || "这一天"} 还没有 Bot 行动记忆。`}</span>
-    </div>
-  `;
-}
-
-function renderSubjectiveDetail(item, status) {
-  if (!item) {
-    return `
-      <div class="detail-empty">
-        <b>主观记忆为空</b>
-        <span>${escapeHtml(status.selected_date || "这一天")} 还没有 Bot 日记或主观片段。</span>
-      </div>
-    `;
-  }
-  return `
-    <article class="selected-detail subjective-detail">
-      ${item.date ? `<span class="detail-time">${escapeHtml(item.date)}</span>` : ""}
-      ${item.summary ? `<b class="detail-summary">${escapeHtml(item.summary)}</b>` : ""}
-      ${item.body ? `<p>${escapeHtml(item.body)}</p>` : ""}
-      ${item.share_seed ? `<small>${escapeHtml(item.share_seed)}</small>` : ""}
-      ${renderSubjectiveTags(item.tags)}
-      ${renderSubjectiveLines(item)}
-    </article>
-  `;
-}
-
-function renderSubjectiveTags(tags) {
-  if (!Array.isArray(tags) || !tags.length) return "";
-  return `<div class="subjective-tags">${tags.slice(0, 6).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>`;
-}
-
-function renderSubjectiveLines(item) {
-  const lines = [
-    ...(item.today_events || []),
-    ...(item.proactive_events || []),
-    ...(item.long_term_events || []),
-  ].slice(0, 5);
-  if (!lines.length) return "";
-  return `<ul class="detail-lines subjective-lines">${lines.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>`;
-}
-
-function renderDetailLines(item) {
-  const lines = [
-    ...(item.today_events || []),
-    ...(item.proactive_events || []),
-    ...(item.state_variables || []),
-  ];
-  if (!lines.length) return "";
-  return `<ul class="detail-lines">${lines.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>`;
-}
-
-function applyMicroscopeView() {
-  const active = activeSecondaryNav("microscope");
-  const box = $("#view-microscope .microscope-box");
-  const result = $("#searchResult");
-  if (!box || !result) return;
-  renderMicroscopeContexts();
-  box.classList.toggle("hidden", active !== "query");
-  result.dataset.microscopeSection = active;
-  if (!result.innerHTML.trim()) {
-    clearMicroscopeResults(
-      active === "query" ? "选择范围并输入内容后开始检索。" : "先在“召回测试”里运行一次检索。",
-    );
-  }
-}
-
-async function runSearch() {
-  const query = $("#searchQuery").value.trim();
-  const resultHost = $("#searchResult");
-  if (!resultHost) return;
-  if (!query) {
-    clearMicroscopeResults("先输入一句要测试的话。");
-    return;
-  }
-  const requestedBucket = microscopeBucket();
-  const requestedLabel = microscopeBucketLabel(requestedBucket);
-  const searchToken = ++state.microscopeSearchToken;
-  setMicroscopeSearchBusy(true);
-  resultHost.setAttribute("aria-busy", "true");
-  resultHost.innerHTML = loadingState("正在模拟召回...");
-  try {
-    const data = await apiPost("/search", contextPayload(query, requestedBucket));
-    if (searchToken !== state.microscopeSearchToken) return;
-    const results = data.results || [];
-    const blocked = data.blocked || [];
-    const returnedContext = data.search_context || {};
-    const retrieval = data.retrieval || {};
-    const slotCounts = retrieval.slot_counts || {};
-    const slotLimits = retrieval.slot_limits || {};
-    const cappedSlots = new Set(retrieval.capped_slots || []);
-    const slotLabels = {
-      open_loop: "未完成事项",
-      self_timeline: "日程 / 行动",
-      user_profile: "用户事实",
-      current_window: "当前窗口",
-      conversation_summary: "对话总结",
-      stable_memory: "稳定记忆",
-    };
-    const slotOrder = [
-      "open_loop",
-      "self_timeline",
-      "user_profile",
-      "current_window",
-      "conversation_summary",
-      "stable_memory",
-    ];
-    const slotParts = retrieval.orchestration_enabled
-      ? slotOrder
-        .filter((slot) => Object.prototype.hasOwnProperty.call(slotLimits, slot))
-        .map((slot) => ({
-          slot,
-          label: slotLabels[slot] || slot,
-          count: Number(slotCounts[slot] || 0),
-          limit: Number(slotLimits[slot] || 0),
-          capped: cappedSlots.has(slot),
-        }))
-      : [];
-    const contextLabel = returnedContext.mode === "all" ? "全部可检索记忆" : requestedLabel;
-    const contextKind = returnedContext.mode === "all" ? "管理检索" : "会话模拟";
-    resultHost.innerHTML = `
-      <div class="microscope-result-context">
-        <span><b>${escapeHtml(contextLabel)}</b><small>${escapeHtml(contextKind)}</small></span>
-        <em>${escapeHtml(results.length)} 命中 · ${escapeHtml(blocked.length)} 过滤</em>
-      </div>
-      ${slotParts.length ? `
-        <div class="microscope-slot-summary" aria-label="召回分槽">
-          ${slotParts.map((item) => {
-            const flexible = !item.capped && item.limit > 0;
-            const budgetText = `${item.count}/${item.limit}${flexible ? "+" : ""}`;
-            const detail = item.capped
-              ? `${item.label}：${item.count} 条，当前按 ${item.limit} 条封顶`
-              : `${item.label}：${item.count} 条，基础预算 ${item.limit} 条，可按相关性补位`;
-            return `
-            <span class="${item.count ? "is-hit" : ""} ${flexible ? "is-flexible" : "is-capped"}" title="${escapeHtml(detail)}" aria-label="${escapeHtml(detail)}">
-              <b>${escapeHtml(item.label)}</b>
-              <em>${escapeHtml(budgetText)}</em>
-            </span>
-          `}).join("")}
-        </div>
-      ` : ""}
-      <section class="result-section film-panel" data-result-section="hits">
-        <div class="personal-zone-head">
-          <h4>命中记忆</h4>
-          <span>${escapeHtml(results.length)} Hits</span>
-        </div>
-        ${results.length ? results.map((item) => `
-          <article class="search-card" data-memory-id="${escapeHtml(item.id)}">
-            <span class="item-title">${escapeHtml(item.content)}</span>
-            <div class="item-meta">score ${escapeHtml(item.score)} · ${escapeHtml(item.reason || "")}</div>
-            <div class="badges">
-              <span class="badge teal">${escapeHtml(item.memory_type)}</span>
-              <span class="badge blue">${escapeHtml(item.visibility)}</span>
-              ${memorySignalBadges(item, 4)}
-            </div>
-          </article>
-        `).join("") : `<div class="empty-state">没有命中可读取记忆。</div>`}
-      </section>
-      <section class="result-section film-panel" data-result-section="blocked">
-        <div class="personal-zone-head">
-          <h4>过滤原因</h4>
-          <span>${escapeHtml(blocked.length)} Blocked</span>
-        </div>
-        ${blocked.length ? blocked.map((item) => `
-          <article class="search-card">
-            <span class="item-title">${escapeHtml(item.memory_id || item.id || "blocked")}</span>
-            <div class="item-meta">${escapeHtml(item.reason || JSON.stringify(item))}</div>
-          </article>
-        `).join("") : `<div class="empty-state">没有过滤记录。</div>`}
-      </section>
-    `;
-    $$("#searchResult [data-memory-id]").forEach((card) => {
-      card.addEventListener("click", () => showMemory(card.dataset.memoryId));
-    });
-    applyMicroscopeView();
-  } catch (error) {
-    if (searchToken !== state.microscopeSearchToken) return;
-    resultHost.innerHTML = `<div class="empty-state">检索失败：${escapeHtml(error.message || "未知错误")}。输入内容仍已保留，可直接重试。</div>`;
-    showToast(error.message || "检索失败", "error");
-  } finally {
-    if (searchToken === state.microscopeSearchToken) {
-      resultHost.setAttribute("aria-busy", "false");
-      setMicroscopeSearchBusy(false);
-    }
-  }
-}
-
-async function loadArchive() {
-  const section = activeSecondaryNav("archive");
-  setArchiveSection(section);
-  if (section.startsWith("config:")) {
-    const module = section.slice("config:".length);
-    $("#selfMemoryList").innerHTML = loadingState("正在读取模块配置...");
-    const data = await apiGet("/config/schema");
-    $("#selfMemoryList").innerHTML = renderSchemaConfigModule(data, module);
-    bindSchemaConfigForm($("#selfMemoryList"), data);
-    return;
-  }
-  if (section === "topology") {
-    await loadAclTopology();
-    return;
-  }
-  if (section === "conversation-import") {
-    await loadConversationImportView();
-    return;
-  }
-  if (section === "core-memory") {
-    await loadCoreMemoryBlocks();
-    return;
-  }
-  if (section !== "retrieval") return;
-  $("#selfMemoryList").innerHTML = loadingState("正在读取检索配置...");
-  const config = await apiGet("/context/config");
-  $("#selfMemoryList").innerHTML = renderArchiveConfig(config);
-  bindRetrievalConfigForm($("#selfMemoryList"));
-}
-
-function bindArchiveJumpButtons(root = document) {
-  root.querySelectorAll("[data-archive-jump]").forEach((button) => {
-    button.addEventListener("click", () => selectSecondaryNav(button.dataset.archiveJump));
-  });
-}
-
-function setArchiveSection(section) {
-  const visibleSection = section.startsWith("config:") ? "retrieval" : section;
-  $("#app")?.classList.toggle("is-conversation-import", visibleSection === "conversation-import");
-  $$("#view-archive [data-archive-section]").forEach((item) => {
-    item.classList.toggle("is-active", item.dataset.archiveSection === visibleSection);
-  });
-  const result = $("#importResult");
-  if (result) {
-    result.hidden = true;
-    result.innerHTML = "";
-  }
-}
-
-function renderArchiveConfig(config) {
-  const retrieval = config.retrieval || {};
-  const rerankOptions = Array.isArray(config.rerank_provider_options) ? config.rerank_provider_options : [];
-  const embeddingOptions = Array.isArray(config.embedding_provider_options) ? config.embedding_provider_options : [];
-  return renderRetrievalConfigForm(retrieval, rerankOptions, embeddingOptions);
-}
-
-function renderSchemaConfigModule(data = {}, module = "") {
-  const schema = data.schema?.[module];
-  const values = data.values?.[module] || {};
-  if (!schema?.items) {
-    return `<div class="empty-state error-state"><b>配置模块不存在</b><span>${escapeHtml(module || "unknown")}</span></div>`;
-  }
-  const advancedModule = CONFIG_ADVANCED_MODULES[module] || "";
-  const advancedSchema = advancedModule ? data.schema?.[advancedModule] : null;
-  const advancedValues = advancedModule ? (data.values?.[advancedModule] || {}) : {};
-  const fields = Object.entries(schema.items)
-    .map(([key, item]) => renderSchemaConfigField(module, key, item || {}, values[key], data))
-    .join("");
-  const advancedFields = advancedSchema?.items
-    ? Object.entries(advancedSchema.items)
-      .map(([key, item]) => renderSchemaConfigField(advancedModule, key, item || {}, advancedValues[key], data))
-      .join("")
-    : "";
-  return `
-    <form class="context-form schema-config-form" data-config-module="${escapeHtml(module)}" data-config-advanced-module="${escapeHtml(advancedFields ? advancedModule : "")}" autocomplete="off">
-      <section class="context-form-section">
-        <div class="context-form-section-head">
-          <b>${escapeHtml(schema.description || module)}</b>
-          <span>${escapeHtml(schema.hint || "按官方配置 schema 渲染，保存后写入插件配置文件。")}</span>
-        </div>
-        ${renderConfigInlineGuide(module)}
-        ${fields}
-      </section>
-      ${advancedFields ? `
-        <details class="context-advanced">
-          <summary>${escapeHtml(advancedSchema.description || "高级参数")}</summary>
-          <div class="context-advanced-note">${escapeHtml(advancedSchema.hint || "日常使用可保持默认。")}</div>
-          ${advancedFields}
-        </details>
-      ` : ""}
-      <div class="context-form-actions">
-        <span>${advancedFields ? "保存当前模块及其折叠高级参数；其他模块不会被改动。" : "只保存当前模块；其他模块不会被改动。"}</span>
-        <button type="submit">保存${escapeHtml(schema.description || "配置")}</button>
-      </div>
-    </form>
-  `;
-}
-
-function renderConfigInlineGuide(module) {
-  const guide = CONFIG_MODULE_GUIDES[module];
-  if (!guide) return "";
-  return `
-    <div class="config-inline-guide">
-      <dl>
-        <div><dt>作用</dt><dd>${escapeHtml(guide.purpose)}</dd></div>
-        <div><dt>什么时候调</dt><dd>${escapeHtml(guide.tune)}</dd></div>
-        <div><dt>注意点</dt><dd>${escapeHtml(guide.avoid)}</dd></div>
-      </dl>
-    </div>
-  `;
-}
-
-function renderSchemaConfigField(module, key, item = {}, value, data = {}) {
-  const type = item.type || "string";
-  const label = item.description || key;
-  const hint = item.hint || `${module}.${key}`;
-  const current = value ?? item.default ?? "";
-  let control = "";
-  if (type === "bool") {
-    control = contextSwitch(key, Boolean(current));
-  } else if (type === "int") {
-    control = `<input name="${escapeHtml(key)}" type="number" step="1" value="${escapeHtml(current)}" />`;
-  } else if (type === "float") {
-    control = `<input name="${escapeHtml(key)}" type="number" step="0.01" value="${escapeHtml(current)}" />`;
-  } else if (Array.isArray(item.options) && item.options.length) {
-    control = `
-      <select name="${escapeHtml(key)}">
-        ${item.options.map((option) => `<option value="${escapeHtml(option)}"${String(option) === String(current) ? " selected" : ""}>${escapeHtml(option)}</option>`).join("")}
-      </select>
-    `;
-  } else if (item._special === "select_provider") {
-    const options = Array.isArray(data.provider_options) ? [...data.provider_options] : [];
-    if (current && !options.some((option) => option.id === current)) {
-      options.push({ id: current, label: `${current}（当前配置）` });
-    }
-    const providerPlaceholder = key === "private_provider_id" || key === "group_provider_id"
-      ? "留空沿用通用总结模型"
-      : key === "private_fallback_provider_id" || key === "group_fallback_provider_id"
-        ? "留空沿用通用备用模型"
-        : "留空使用当前会话模型";
-    control = `
-      <div class="provider-inline retrieval-provider-picker">
-        <select data-config-provider-select="${escapeHtml(key)}">
-          ${options.map((option) => `<option value="${escapeHtml(option.id || "")}"${String(option.id || "") === String(current || "") ? " selected" : ""}>${escapeHtml(option.label || option.id || "不指定")}</option>`).join("")}
-        </select>
-        <input name="${escapeHtml(key)}" type="text" value="${escapeHtml(current)}" placeholder="${providerPlaceholder}" />
-      </div>
-    `;
-  } else {
-    control = `<input name="${escapeHtml(key)}" type="text" value="${escapeHtml(current)}" />`;
-  }
-  return contextField({ label, hint, control, wide: type === "string" && !Array.isArray(item.options) });
-}
-
-function bindSchemaConfigForm(root, schemaData = {}) {
-  const form = root.querySelector(".schema-config-form");
-  if (!form) return;
-  form.querySelectorAll("[data-config-provider-select]").forEach((select) => {
-    const input = form.querySelector(`[name='${select.dataset.configProviderSelect}']`);
-    bindProviderPicker(select, input);
-  });
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    withButton(form.querySelector("button[type='submit']"), "保存中", () => saveSchemaConfigModule(form, schemaData));
-  });
-}
-
-async function saveSchemaConfigModule(form, schemaData = {}) {
-  const module = form.dataset.configModule || "";
-  const advancedModule = form.dataset.configAdvancedModule || "";
-  const data = new FormData(form);
-  const values = schemaValuesFromForm(data, schemaData.schema?.[module]?.items || {});
-  await apiPost("/config/module/update", { module, values });
-  if (advancedModule) {
-    const advancedValues = schemaValuesFromForm(data, schemaData.schema?.[advancedModule]?.items || {});
-    await apiPost("/config/module/update", { module: advancedModule, values: advancedValues });
-  }
-  if (module === "appearance") {
-    applyTheme(values.theme);
-  }
-  showToast("配置模块已保存");
-  await loadArchive();
-}
-
-function schemaValuesFromForm(data, schema = {}) {
-  const values = {};
-  for (const [key, item] of Object.entries(schema)) {
-    const type = item?.type || "string";
-    if (type === "bool") {
-      values[key] = data.get(key) === "on";
-    } else if (type === "int") {
-      const value = Number(data.get(key));
-      values[key] = Number.isFinite(value) ? Math.round(value) : Number(item.default || 0);
-    } else if (type === "float") {
-      const value = Number(data.get(key));
-      values[key] = Number.isFinite(value) ? value : Number(item.default || 0);
-    } else {
-      values[key] = String(data.get(key) ?? "");
-    }
-  }
-  return values;
-}
-
-function renderRetrievalConfigForm(retrieval = {}, rerankOptions = [], embeddingOptions = []) {
-  const currentProvider = retrieval.rerank_provider_id || "";
-  const options = Array.isArray(rerankOptions) ? [...rerankOptions] : [];
-  const hasProvider = options.some((item) => item.id);
-  const currentEmbeddingProvider = retrieval.embedding_provider_id || "";
-  const embeddingProviderOptions = Array.isArray(embeddingOptions) ? [...embeddingOptions] : [];
-  const hasEmbeddingProvider = embeddingProviderOptions.some((item) => item.id);
-  const mode = retrieval.mode || "auto";
-  if (currentProvider && !options.some((item) => item.id === currentProvider)) {
-    options.push({ id: currentProvider, label: `${currentProvider}（当前配置）` });
-  }
-  if (currentEmbeddingProvider && !embeddingProviderOptions.some((item) => item.id === currentEmbeddingProvider)) {
-    embeddingProviderOptions.push({ id: currentEmbeddingProvider, label: `${currentEmbeddingProvider}（当前配置）` });
-  }
-  const rerankState = providerStateLabel(currentProvider, hasProvider);
-  const embeddingState = providerStateLabel(currentEmbeddingProvider, hasEmbeddingProvider, Boolean(retrieval.embedding_enabled));
-  return `
-    <form id="retrievalConfigForm" class="context-form retrieval-config-form" autocomplete="off">
-      <nav class="config-module-switcher" aria-label="配置模块">
-        <button type="button" class="is-active">
-          <b>检索召回</b>
-          <span>候选、Embedding、Rerank</span>
-        </button>
-        <button type="button" data-archive-jump="topology">
-          <b>权限边界</b>
-          <span>窗口读取关系</span>
-        </button>
-        <button type="button" data-archive-jump="maintenance">
-          <b>维护迁移</b>
-          <span>修复、导入、清理</span>
-        </button>
-      </nav>
-      <div class="retrieval-hero">
-        <div class="retrieval-hero-copy">
-          <b>检索配置</b>
-          <p>控制记忆候选、向量补召回和二阶段重排。窗口间读取权限请在权限拓扑中调整。</p>
-        </div>
-        <div class="retrieval-status-grid">
-          <span><em>路径</em><strong data-retrieval-status="mode">${escapeHtml(retrievalModeLabel(mode))}</strong></span>
-          <span><em>Rerank</em><strong data-retrieval-status="rerank">${escapeHtml(rerankState)}</strong></span>
-          <span><em>Embedding</em><strong data-retrieval-status="embedding">${escapeHtml(embeddingState)}</strong></span>
-          <span><em>候选</em><strong data-retrieval-status="candidates">${escapeHtml(`${retrieval.rerank_candidate_limit ?? 32} / ${retrieval.embedding_top_k ?? 32}`)}</strong></span>
-        </div>
-        <div class="retrieval-flow">
-          <span>权限过滤</span>
-          <span>本地/向量候选</span>
-          <span>可选重排</span>
-          <span>注入组织</span>
-        </div>
-      </div>
-      ${renderConfigInlineGuide("retrieval")}
-      <section class="retrieval-quick-panel">
-        <div class="context-form-section-head">
-          <b>推荐档位</b>
-          <span>预设只会填入当前表单，保存后才生效。</span>
-        </div>
-        <div class="retrieval-preset-grid">
-          <button type="button" data-retrieval-preset="safe">
-            <b>保守</b>
-            <span>本地优先，少调用模型</span>
-          </button>
-          <button type="button" data-retrieval-preset="balanced">
-            <b>平衡</b>
-            <span>自动重排，启用向量补召回</span>
-          </button>
-          <button type="button" data-retrieval-preset="deep">
-            <b>深召回</b>
-            <span>扩大候选，适合旧记忆库</span>
-          </button>
-        </div>
-      </section>
-      <section class="context-form-section retrieval-core-section">
-        <div class="context-form-section-head">
-          <b>核心路径</b>
-          <span>日常只需要调这里；高级参数可保持默认。</span>
-        </div>
-        ${contextField({
-          label: "检索实现路径",
-          hint: "推荐自动选择。没有候选、没有 provider、超时或报错时会回退本地检索。",
-          control: `
-            <select name="mode">
-              <option value="auto"${(retrieval.mode || "auto") === "auto" ? " selected" : ""}>自动选择</option>
-              <option value="rerank"${retrieval.mode === "rerank" ? " selected" : ""}>强制重排</option>
-              <option value="basic"${retrieval.mode === "basic" ? " selected" : ""}>本地检索</option>
-            </select>
-          `,
-        })}
-        ${contextField({
-          label: "启用嵌入召回",
-          hint: "在关键词之外补充语义相近记忆；没有 Embedding Provider 或调用失败时会自动回退。",
-          control: contextSwitch("embedding_enabled", Boolean(retrieval.embedding_enabled)),
-        })}
-      </section>
-      <section class="context-form-section retrieval-provider-section">
-        <div class="context-form-section-head">
-          <b>模型选择</b>
-          <span>下拉用于快速选择，右侧输入框支持手动填写 Provider ID。</span>
-        </div>
-        ${contextField({
-          label: "Rerank Provider",
-          hint: "只列出具备 rerank() 能力的提供商。留空时自动扫描可用重排 Provider。",
-          control: `
-            <div class="provider-inline retrieval-provider-picker">
-              <select name="rerank_provider_select">
-                <option value="">自动探测 / 不指定</option>
-                ${options.map((option) => `<option value="${escapeHtml(option.id || "")}"${(option.id || "") === currentProvider ? " selected" : ""}>${escapeHtml(option.label || option.id || "自动探测 / 不指定")}</option>`).join("")}
-              </select>
-              <input name="rerank_provider_id" type="text" value="${escapeHtml(currentProvider)}" placeholder="留空自动选择可用重排 Provider" />
-            </div>
-          `,
-          wide: true,
-        })}
-        ${contextField({
-          label: "Embedding Provider",
-          hint: "只列出尽量检测到的嵌入提供商。留空时自动扫描第一个可用 Provider。",
-          control: `
-            <div class="provider-inline retrieval-provider-picker">
-              <select name="embedding_provider_select">
-                <option value="">自动探测 / 不指定</option>
-                ${embeddingProviderOptions.map((option) => `<option value="${escapeHtml(option.id || "")}"${(option.id || "") === currentEmbeddingProvider ? " selected" : ""}>${escapeHtml(option.label || option.id || "自动探测 / 不指定")}</option>`).join("")}
-              </select>
-              <input name="embedding_provider_id" type="text" value="${escapeHtml(currentEmbeddingProvider)}" placeholder="留空自动选择可用嵌入 Provider" />
-            </div>
-          `,
-          wide: true,
-        })}
-      </section>
-      <details class="context-advanced retrieval-advanced">
-        <summary>高级重排参数</summary>
-        <div class="context-advanced-note">候选倍率和上限只影响送给 rerank 的候选池大小，不改变最终读取 TopK；TopK 仍沿用记忆注入配置中的条数。</div>
-        ${contextField({
-          label: "重排候选倍率",
-          hint: "实际读取 TopK 的多少倍进入重排。建议 3-5。",
-          control: `<input name="rerank_candidate_multiplier" type="number" min="1" step="1" value="${escapeHtml(retrieval.rerank_candidate_multiplier ?? 4)}" />`,
-        })}
-        ${contextField({
-          label: "重排候选上限",
-          hint: "每轮最多送入重排模型的候选数量。建议 24-40。",
-          control: `<input name="rerank_candidate_limit" type="number" min="1" step="1" value="${escapeHtml(retrieval.rerank_candidate_limit ?? 32)}" />`,
-        })}
-        ${contextField({
-          label: "重排超时毫秒",
-          hint: "超时会回退本地检索。建议 1200-2000。",
-          control: `<input name="rerank_timeout_ms" type="number" min="0" step="100" value="${escapeHtml(retrieval.rerank_timeout_ms ?? 1200)}" />`,
-        })}
-      </details>
-      <details class="context-advanced retrieval-advanced">
-        <summary>高级嵌入参数</summary>
-        <div class="context-advanced-note">嵌入只负责补充候选和软加分，最终仍会经过可见性过滤、本地排序和可选重排。</div>
-        ${contextField({
-          label: "向量候选扫描上限",
-          hint: "每轮最多扫描多少条已有向量。记忆库较大时可降低；想扩大旧记忆覆盖面可提高。",
-          control: `<input name="embedding_candidate_limit" type="number" min="1" step="50" value="${escapeHtml(retrieval.embedding_candidate_limit ?? 1200)}" />`,
-        })}
-        ${contextField({
-          label: "向量合并数量",
-          hint: "相似度最高的多少条进入候选池。建议 24-48。",
-          control: `<input name="embedding_top_k" type="number" min="1" step="1" value="${escapeHtml(retrieval.embedding_top_k ?? 32)}" />`,
-        })}
-        ${contextField({
-          label: "相似度阈值",
-          hint: "建议 0.30-0.42；过高会漏召回，过低会引入无关记忆。",
-          control: `<input name="embedding_score_threshold" type="number" min="0" max="1" step="0.01" value="${escapeHtml(retrieval.embedding_score_threshold ?? 0.34)}" />`,
-        })}
-        ${contextField({
-          label: "向量评分权重",
-          hint: "向量相似度在本地评分中的软加分。建议 0.45-0.75。",
-          control: `<input name="embedding_weight" type="number" min="0" max="2" step="0.05" value="${escapeHtml(retrieval.embedding_weight ?? 0.55)}" />`,
-        })}
-        ${contextField({
-          label: "嵌入超时毫秒",
-          hint: "查询向量或记忆向量生成超时后会回退/跳过。0 表示不限制；OpenAI 兼容公益站建议 4000-8000。",
-          control: `<input name="embedding_timeout_ms" type="number" min="0" step="100" value="${escapeHtml(retrieval.embedding_timeout_ms ?? 5000)}" />`,
-        })}
-        ${contextField({
-          label: "单条记忆字符上限",
-          hint: "送入 Embedding Provider 的单条记忆文本长度上限。",
-          control: `<input name="embedding_max_text_chars" type="number" min="200" step="100" value="${escapeHtml(retrieval.embedding_max_text_chars ?? 1200)}" />`,
-        })}
-        ${contextField({
-          label: "后台补齐旧记忆向量",
-          hint: "开启后检索时会小批量补齐旧记忆向量索引，不阻塞当前回复。",
-          control: contextSwitch("embedding_backfill_enabled", retrieval.embedding_backfill_enabled !== false),
-        })}
-        ${contextField({
-          label: "补索引批量",
-          hint: "每次后台最多补齐多少条旧记忆向量。",
-          control: `<input name="embedding_backfill_batch_size" type="number" min="1" step="1" value="${escapeHtml(retrieval.embedding_backfill_batch_size ?? 50)}" />`,
-        })}
-      </details>
-      <div class="context-form-actions">
-        <span>保存后下一次检索或工具读取生效；注入日志会显示实际路径。</span>
-        <button id="saveRetrievalConfigBtn" type="submit">保存检索配置</button>
-      </div>
-    </form>
-  `;
-}
-
-function bindRetrievalConfigForm(root) {
-  const form = root.querySelector("#retrievalConfigForm");
-  if (!form) return;
-  bindArchiveJumpButtons(form);
-  const select = form.querySelector("[name='rerank_provider_select']");
-  const input = form.querySelector("[name='rerank_provider_id']");
-  bindProviderPicker(select, input);
-  bindProviderPicker(
-    form.querySelector("[name='embedding_provider_select']"),
-    form.querySelector("[name='embedding_provider_id']"),
-  );
-  form.querySelectorAll("input, select").forEach((field) => {
-    field.addEventListener("input", () => updateRetrievalDraftStatus(form));
-    field.addEventListener("change", () => updateRetrievalDraftStatus(form));
-  });
-  form.querySelectorAll("[data-retrieval-preset]").forEach((button) => {
-    button.addEventListener("click", () => applyRetrievalPreset(form, button.dataset.retrievalPreset));
-  });
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    withButton(form.querySelector("#saveRetrievalConfigBtn"), "保存中", () => saveRetrievalConfig(form));
-  });
-  updateRetrievalDraftStatus(form);
-}
-
-function setFormValue(form, name, value) {
-  const field = form.querySelector(`[name='${name}']`);
-  if (!field) return;
-  if (field.type === "checkbox") {
-    field.checked = Boolean(value);
-  } else {
-    field.value = String(value);
-  }
-  field.dispatchEvent(new Event("input", { bubbles: true }));
-  field.dispatchEvent(new Event("change", { bubbles: true }));
-}
-
-function applyRetrievalPreset(form, preset) {
-  const presets = {
-    safe: {
-      mode: "basic",
-      embedding_enabled: false,
-      rerank_candidate_multiplier: 3,
-      rerank_candidate_limit: 24,
-      rerank_timeout_ms: 1000,
-      embedding_candidate_limit: 800,
-      embedding_top_k: 24,
-      embedding_score_threshold: 0.38,
-      embedding_weight: 0.45,
-      embedding_timeout_ms: 4000,
-      embedding_backfill_enabled: false,
-      embedding_backfill_batch_size: 24,
-    },
-    balanced: {
-      mode: "auto",
-      embedding_enabled: true,
-      rerank_candidate_multiplier: 4,
-      rerank_candidate_limit: 32,
-      rerank_timeout_ms: 1400,
-      embedding_candidate_limit: 1200,
-      embedding_top_k: 32,
-      embedding_score_threshold: 0.34,
-      embedding_weight: 0.55,
-      embedding_timeout_ms: 5000,
-      embedding_backfill_enabled: true,
-      embedding_backfill_batch_size: 50,
-    },
-    deep: {
-      mode: "auto",
-      embedding_enabled: true,
-      rerank_candidate_multiplier: 5,
-      rerank_candidate_limit: 48,
-      rerank_timeout_ms: 2000,
-      embedding_candidate_limit: 2200,
-      embedding_top_k: 48,
-      embedding_score_threshold: 0.30,
-      embedding_weight: 0.70,
-      embedding_timeout_ms: 8000,
-      embedding_backfill_enabled: true,
-      embedding_backfill_batch_size: 80,
-    },
-  };
-  const values = presets[preset];
-  if (!values) return;
-  Object.entries(values).forEach(([name, value]) => setFormValue(form, name, value));
-  form.querySelectorAll("[data-retrieval-preset]").forEach((button) => {
-    button.classList.toggle("is-active", button.dataset.retrievalPreset === preset);
-  });
-  updateRetrievalDraftStatus(form);
-  showToast("已套用预设，保存后生效");
-}
-
-function updateRetrievalDraftStatus(form) {
-  const value = (name, fallback = "") => String(form.querySelector(`[name='${name}']`)?.value ?? fallback);
-  const checked = (name) => Boolean(form.querySelector(`[name='${name}']`)?.checked);
-  const set = (key, text) => {
-    const target = form.querySelector(`[data-retrieval-status='${key}']`);
-    if (target) target.textContent = text;
-  };
-  set("mode", retrievalModeLabel(value("mode", "auto")));
-  set("rerank", value("rerank_provider_id") || "自动探测");
-  set("embedding", checked("embedding_enabled") ? (value("embedding_provider_id") || "自动探测") : "未启用");
-  set("candidates", `${value("rerank_candidate_limit", "32")} / ${value("embedding_top_k", "32")}`);
-}
-
-function bindProviderPicker(select, input) {
-  if (!select || !input) return;
-  select.addEventListener("change", () => {
-    input.value = select.value || "";
-  });
-  input.addEventListener("input", () => {
-    const matched = Array.from(select.options).some((option) => option.value === input.value);
-    if (matched) select.value = input.value;
-  });
-}
-
-async function saveRetrievalConfig(form) {
-  const data = new FormData(form);
-  const num = (name, fallback = 0) => {
-    const value = Number(data.get(name));
-    return Number.isFinite(value) ? value : fallback;
-  };
-  const payload = {
-    mode: String(data.get("mode") || "auto"),
-    rerank_provider_id: String(data.get("rerank_provider_id") || ""),
-    rerank_candidate_multiplier: Math.max(1, Math.round(num("rerank_candidate_multiplier", 4))),
-    rerank_candidate_limit: Math.max(1, Math.round(num("rerank_candidate_limit", 32))),
-    rerank_timeout_ms: Math.max(0, Math.round(num("rerank_timeout_ms", 1200))),
-    embedding_enabled: data.get("embedding_enabled") === "on",
-    embedding_provider_id: String(data.get("embedding_provider_id") || ""),
-    embedding_candidate_limit: Math.max(1, Math.round(num("embedding_candidate_limit", 1200))),
-    embedding_top_k: Math.max(1, Math.round(num("embedding_top_k", 32))),
-    embedding_score_threshold: Math.min(1, Math.max(0, num("embedding_score_threshold", 0.34))),
-    embedding_weight: Math.min(2, Math.max(0, num("embedding_weight", 0.55))),
-    embedding_timeout_ms: Math.max(0, Math.round(num("embedding_timeout_ms", 5000))),
-    embedding_max_text_chars: Math.max(200, Math.round(num("embedding_max_text_chars", 1200))),
-    embedding_backfill_enabled: data.get("embedding_backfill_enabled") === "on",
-    embedding_backfill_batch_size: Math.max(1, Math.round(num("embedding_backfill_batch_size", 50))),
-  };
-  const result = await apiPost("/retrieval/config/update", payload);
-  if (!result?.retrieval) throw new Error("检索配置未返回确认结果");
-  showToast("检索配置已保存");
-  try {
-    await loadArchive();
-  } catch (error) {
-    showToast("检索配置已保存，但刷新页面数据失败", "error");
-  }
-}
-
-async function showMemory(id) {
-  state.activeMemoryId = id;
-  $("#detailDrawer").className = "detail-drawer";
-  $("#detailDrawer").innerHTML = loadingState("正在展开详情...");
-  let memory;
-  try {
-    const data = await apiGet(`/memory?id=${encodeURIComponent(id)}`);
-    memory = data.memory;
-  } catch (error) {
-    $("#detailDrawer").innerHTML = panelError(error, "重新读取");
-    const retry = $("#detailDrawer [data-retry-active]");
-    if (retry) retry.addEventListener("click", () => showMemory(id));
-    showToast(error.message || "详情读取失败", "error");
-    return;
-  }
-  $("#detailDrawer").classList.remove("empty");
-  $("#detailDrawer").innerHTML = `
-    <div class="memory-manage-head">
-      <div>
-        <h3>${escapeHtml(memory.memory_type)}</h3>
-        <p class="item-meta">${escapeHtml(memory.id)} · ${escapeHtml(formatTime(memory.occurred_at || memory.created_at))}</p>
-      </div>
-      <div class="badges">
-        <span class="badge teal">${escapeHtml(memory.visibility)}</span>
-        <span class="badge blue">${escapeHtml(memory.reality_level)}</span>
-        <span class="badge gold">${escapeHtml(memory.lifecycle)}</span>
-        <span class="badge ${memory.validity_status === "active" ? "teal" : "violet"}">${escapeHtml(memory.validity_status || "active")}</span>
-      </div>
-    </div>
-    ${memory.source_plugin === "livingmemory" && isNumericOnlyContent(memory.content) ? `<div class="empty-state error-state"><b>导入内容未修复</b><span>这条记录目前只有旧库编号，请先在维护工具中执行“修复 LivingMemory 内容”。</span></div>` : ""}
-    ${renderMemoryStructuredMetadata(memory)}
-    <section class="memory-atom-panel" aria-label="Memory Atom v2">
-      <div class="memory-atom-panel-head"><b>Memory Atom v2</b><span>归属与系统反馈字段为只读</span></div>
-      <div class="memory-atom-readonly-grid">
-        <span><em>Owner Bot</em><strong>${escapeHtml(memory.owner_bot_id || "未标记")}</strong></span>
-        <span><em>Persona</em><strong>${escapeHtml(memory.persona_id || "未标记")}</strong></span>
-        <span><em>强化分</em><strong>${escapeHtml(percentLabel(memory.reinforcement_score || 0))}</strong></span>
-        <span><em>实际注入</em><strong>${escapeHtml(memory.injection_count || 0)} 次</strong></span>
-        <span><em>最近注入</em><strong>${escapeHtml(formatTime(memory.last_injected_at) || "从未")}</strong></span>
-        <span><em>Canonical</em><strong title="${escapeHtml(memory.canonical_key || "")}">${escapeHtml(shortId(memory.canonical_key || "未生成"))}</strong></span>
-      </div>
-    </section>
-    <form id="memoryManageForm" class="memory-manage-form" autocomplete="off">
-      <label>
-        <span>记忆类型</span>
-        <input name="memory_type" type="text" value="${escapeHtml(memory.memory_type || "")}" />
-      </label>
-      <label>
-        <span>内容</span>
-        <textarea name="content" rows="6">${escapeHtml(memory.content || "")}</textarea>
-      </label>
-      <label>
-        <span>证据</span>
-        <textarea name="evidence" rows="4">${escapeHtml(memory.evidence || "")}</textarea>
-      </label>
-      <div class="memory-manage-grid">
-        <label>
-          <span>有效状态</span>
-          <select name="validity_status">
-            ${memoryOption("active", "有效", memory.validity_status)}
-            ${memoryOption("superseded", "已被新事实替代", memory.validity_status)}
-            ${memoryOption("expired", "已过期", memory.validity_status)}
-            ${memoryOption("archived", "已归档", memory.validity_status)}
-            ${memoryOption("quarantined", "隔离待确认", memory.validity_status)}
-          </select>
-        </label>
-        <label>
-          <span>可见性</span>
-          <select name="visibility">
-            ${memoryOption("private_pair", "私聊可见", memory.visibility)}
-            ${memoryOption("group_public", "群聊可见", memory.visibility)}
-            ${memoryOption("bot_self", "自我档案", memory.visibility)}
-            ${memoryOption("internal", "内部", memory.visibility)}
-            ${memoryOption("shareable", "可共享", memory.visibility)}
-          </select>
-        </label>
-        <label>
-          <span>生命周期</span>
-          <select name="lifecycle">
-            ${memoryOption("stable_memory", "稳定记忆", memory.lifecycle)}
-            ${memoryOption("raw_event", "原始事件", memory.lifecycle)}
-            ${memoryOption("archived", "归档", memory.lifecycle)}
-          </select>
-        </label>
-        <label>
-          <span>重要度</span>
-          <input name="importance" type="number" min="0" max="1" step="0.01" value="${escapeHtml(memory.importance ?? 0.3)}" />
-        </label>
-        <label>
-          <span>显著性</span>
-          <input name="salience" type="number" min="0" max="1" step="0.01" value="${escapeHtml(memory.salience ?? memory.importance ?? 0.3)}" />
-        </label>
-        <label>
-          <span>置信度</span>
-          <input name="confidence" type="number" min="0" max="1" step="0.01" value="${escapeHtml(memory.confidence ?? 0.5)}" />
-        </label>
-        <label>
-          <span>耐久度</span>
-          <select name="durability">
-            ${memoryOption("ephemeral", "短暂流水", memory.durability)}
-            ${memoryOption("short", "短期", memory.durability)}
-            ${memoryOption("normal", "普通", memory.durability)}
-            ${memoryOption("durable", "耐久", memory.durability)}
-            ${memoryOption("pinned", "固定保护", memory.durability)}
-          </select>
-        </label>
-        <label>
-          <span>敏感级别</span>
-          <select name="sensitivity">
-            ${memoryOption("public", "公开", memory.sensitivity)}
-            ${memoryOption("internal", "内部", memory.sensitivity)}
-            ${memoryOption("private", "私密", memory.sensitivity)}
-            ${memoryOption("restricted", "严格限制", memory.sensitivity)}
-          </select>
-        </label>
-        <label>
-          <span>生效时间（ISO-8601）</span>
-          <input name="valid_from" type="text" value="${escapeHtml(memory.valid_from || "")}" placeholder="2026-08-16T00:00:00+08:00" />
-        </label>
-        <label>
-          <span>失效时间（ISO-8601）</span>
-          <input name="valid_to" type="text" value="${escapeHtml(memory.valid_to || "")}" placeholder="留空表示不设截止" />
-        </label>
-      </div>
-      <div class="memory-manage-actions">
-        <button id="saveMemoryBtn" type="submit">保存这条记忆</button>
-        <button class="danger" data-delete="1" type="button">删除</button>
-      </div>
-    </form>
-    <details class="memory-raw-detail">
-      <summary>归属与元数据</summary>
-      <h4>归属</h4>
-      <pre>${escapeHtml(JSON.stringify({ subject: memory.subject, object: memory.object, scope: memory.scope, session_id: memory.session_id, group_id: memory.group_id }, null, 2))}</pre>
-      <h4>元数据</h4>
-      <pre>${escapeHtml(JSON.stringify(displayMemoryMetadata(memory), null, 2))}</pre>
-    </details>
-  `;
-  const form = $("#memoryManageForm");
-  form?.addEventListener("submit", (event) => {
-    event.preventDefault();
-    withButton($("#saveMemoryBtn"), "保存中", () => saveMemoryManagement(id, form));
-  });
-  $("#detailDrawer [data-delete]").addEventListener("click", () => {
-    showInlineConfirmation({
-      host: "#detailDrawer",
-      title: "删除这条记忆",
-      message: "删除后会同时清理关联的向量、关系边和知识图谱边。",
-      confirmLabel: "确认删除",
-      busyText: "正在删除记忆...",
-      dangerous: true,
-      onConfirm: async () => {
-        await apiPost("/memory/delete", { id });
-        clearDetail();
-        await refreshAll();
-      },
-      onCancel: () => showMemory(id),
-    });
-  });
-}
-
-function displayMemoryMetadata(memory) {
-  const metadata = { ...(memory.metadata || {}) };
-  const timeRange = memory.time_range || {};
-  if (metadata.start_at && !metadata.start_at_local) {
-    metadata.start_at_local = timeRange.start_at_local || formatTime(metadata.start_at);
-  }
-  if (metadata.end_at && !metadata.end_at_local) {
-    metadata.end_at_local = timeRange.end_at_local || formatTime(metadata.end_at);
-  }
-  if ((metadata.start_at || metadata.end_at) && !metadata.timezone) {
-    metadata.timezone = timeRange.timezone || "Asia/Shanghai";
-  }
-  return metadata;
-}
-
-function renderMemoryStructuredMetadata(memory) {
-  const metadata = memory.metadata || {};
-  const timeRange = memory.time_range || {};
-  const startLocal = compact(timeRange.start_at_local || metadata.start_at_local, "");
-  const endLocal = compact(timeRange.end_at_local || metadata.end_at_local, "");
-  const hasTimeRange = Boolean(startLocal || endLocal || metadata.start_at || metadata.end_at);
-  const keyFacts = Array.isArray(metadata.key_facts) ? metadata.key_facts.filter(Boolean) : [];
-  const routineCheckNotes = Array.isArray(metadata.routine_check_notes) ? metadata.routine_check_notes.filter(Boolean) : [];
-  const topics = Array.isArray(metadata.topics) ? metadata.topics.filter(Boolean) : [];
-  const participants = Array.isArray(metadata.participants) ? metadata.participants.filter(Boolean) : [];
-  const canonical = compact(metadata.canonical_summary, "");
-  const policy = memory.mention_policy || metadata.mention_policy || "";
-  const mentionability = memory.mentionability_score ?? metadata.mentionability_score;
-  const memoryReason = memory.memory_reason || metadata.memory_reason || "";
-  const phase = memory.relationship_phase || metadata.relationship_phase || "";
-  const decayMode = memory.decay_mode || metadata.decay_mode || "";
-  const activeDimensions = Array.isArray(memory.active_dimensions) && memory.active_dimensions.length
-    ? memory.active_dimensions
-    : (Array.isArray(metadata.active_dimensions) ? metadata.active_dimensions : []);
-  const weights = personaWeights(memory).sort((a, b) => b.value - a.value);
-  const feedback = memory.mention_feedback || metadata.mention_feedback || {};
-  const correction = metadata.user_correction || {};
-  const hasPersona = policy || memoryReason || phase || decayMode || activeDimensions.length || weights.length || feedback.last_reaction || correction.text;
-  if (!hasTimeRange && !keyFacts.length && !routineCheckNotes.length && !topics.length && !participants.length && !canonical && !hasPersona) return "";
-  return `
-    <section class="memory-structured-panel">
-      ${hasTimeRange ? `
-        <div class="memory-structured-block">
-          <b>总结范围</b>
-          <p>${escapeHtml(`${startLocal || formatTime(metadata.start_at)}${endLocal || metadata.end_at ? " 至 " : ""}${endLocal || formatTime(metadata.end_at)}`)} <em>${escapeHtml(timeRange.timezone || metadata.timezone || "Asia/Shanghai")}</em></p>
-        </div>
-      ` : ""}
-      ${hasPersona ? `
-        <div class="memory-structured-block">
-          <b>提及策略</b>
-          <div class="memory-diagnostics-grid">
-            ${policy ? `<span><em>策略</em><strong>${escapeHtml(mentionPolicyLabel(policy))}</strong></span>` : ""}
-            ${mentionability !== undefined && mentionability !== null ? `<span><em>可提及性</em><strong>${escapeHtml(percentLabel(mentionability))}</strong></span>` : ""}
-            ${phase ? `<span><em>当时关系情境</em><strong>${escapeHtml(phase)}</strong></span>` : ""}
-            ${decayMode ? `<span><em>衰减</em><strong>${escapeHtml(decayModeLabel(decayMode))}</strong></span>` : ""}
-            ${feedback.last_reaction ? `<span><em>上次反馈</em><strong>${escapeHtml(reactionLabel(feedback.last_reaction))}</strong></span>` : ""}
-          </div>
-          ${memoryReason ? `<p class="memory-reason">${escapeHtml(memoryReason)}</p>` : ""}
-          ${activeDimensions.length ? `<div class="memory-structured-tags">${activeDimensions.slice(0, 8).map((item) => `<span class="badge violet">${escapeHtml(dimensionLabel(item))}</span>`).join("")}</div>` : ""}
-          ${weights.length ? `
-            <div class="weight-meter-list">
-              ${weights.slice(0, 8).map((item) => `
-                <span class="weight-meter">
-                  <i style="--w:${Math.round(Math.max(0, Math.min(1, item.value)) * 100)}%"></i>
-                  <b>${escapeHtml(dimensionLabel(item.key))}</b>
-                  <em>${escapeHtml(percentLabel(item.value))}</em>
-                </span>
-              `).join("")}
-            </div>
-          ` : ""}
-          ${correction.text ? `<p class="memory-reason is-warning">用户纠正：${escapeHtml(correction.text)}</p>` : ""}
-        </div>
-      ` : ""}
-      ${canonical ? `
-        <div class="memory-structured-block">
-          <b>检索摘要</b>
-          <p>${escapeHtml(canonical)}</p>
-        </div>
-      ` : ""}
-      ${keyFacts.length ? `
-        <div class="memory-structured-block">
-          <b>关键事实</b>
-          <ul>${keyFacts.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
-        </div>
-      ` : ""}
-      ${routineCheckNotes.length ? `
-        <div class="memory-structured-block">
-          <b>例行检查记录</b>
-          <ul>${routineCheckNotes.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
-        </div>
-      ` : ""}
-      ${topics.length || participants.length ? `
-        <div class="memory-structured-tags">
-          ${topics.map((item) => `<span class="badge blue">${escapeHtml(item)}</span>`).join("")}
-          ${participants.map((item) => `<span class="badge teal">${escapeHtml(item)}</span>`).join("")}
-        </div>
-      ` : ""}
-    </section>
-  `;
-}
-
-function memoryOption(value, label, current) {
-  return `<option value="${escapeHtml(value)}"${value === current ? " selected" : ""}>${escapeHtml(label)}</option>`;
-}
-
-async function saveMemoryManagement(id, form) {
-  const data = new FormData(form);
-  const num = (name, fallback) => {
-    const value = Number(data.get(name));
-    return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
-  };
-  const validFrom = String(data.get("valid_from") || "").trim();
-  const validTo = String(data.get("valid_to") || "").trim();
-  if (validFrom && validTo) {
-    const start = Date.parse(validFrom);
-    const end = Date.parse(validTo);
-    if (Number.isFinite(start) && Number.isFinite(end) && start > end) {
-      throw new Error("生效时间不能晚于失效时间");
-    }
-  }
-  await apiPost("/memory/update", {
-    id,
-    memory_type: String(data.get("memory_type") || ""),
-    content: String(data.get("content") || ""),
-    evidence: String(data.get("evidence") || ""),
-    importance: num("importance", 0.3),
-    confidence: num("confidence", 0.5),
-    visibility: String(data.get("visibility") || "internal"),
-    lifecycle: String(data.get("lifecycle") || "stable_memory"),
-    validity_status: String(data.get("validity_status") || "active"),
-    valid_from: validFrom,
-    valid_to: validTo,
-    salience: num("salience", 0.3),
-    durability: String(data.get("durability") || "normal"),
-    sensitivity: String(data.get("sensitivity") || "private"),
-  });
-  showToast("这条记忆已保存");
-  await refreshAll();
-  await showMemory(id);
-}
-
-function showInjectionLogDetail(payload) {
-  const selected = Array.isArray(payload.selected_memories) ? payload.selected_memories : [];
-  const blocked = Array.isArray(payload.blocked_reasons) ? payload.blocked_reasons : [];
-  $("#detailDrawer").className = "detail-drawer";
-  $("#detailDrawer").innerHTML = `
-    <div class="memory-manage-head">
-      <div>
-        <h3>注入记录</h3>
-        <p class="item-meta">${escapeHtml(formatTime(payload.created_at))} · ${escapeHtml(payload.scope || "unknown")} · ${escapeHtml(shortId(payload.session_id || "-"))}</p>
-      </div>
-      <div class="badges">
-        <span class="badge blue">选中 ${escapeHtml((payload.selected_memory_ids || []).length)} 条</span>
-        <span class="badge teal">过滤 ${escapeHtml(blocked.length)} 条</span>
-        <span class="badge gold">${escapeHtml(payload.injection_chars || 0)} chars</span>
-      </div>
-    </div>
-    <section class="memory-structured-panel">
-      <div class="memory-structured-block">
-        <b>本轮查询</b>
-        <p>${escapeHtml(payload.query || "未记录查询文本")}</p>
-      </div>
-      ${selected.length ? `
-        <div class="memory-structured-block">
-          <b>进入注入的记忆</b>
-          <div class="log-memory-list">
-            ${selected.map((memory) => `
-              <button type="button" class="log-memory-item" data-memory-id="${escapeHtml(memory.id)}">
-                <span>${escapeHtml(compact(memory.canonical_summary || memory.content, memory.id))}</span>
-                <small>${escapeHtml(memory.memory_type || "memory")} · ${escapeHtml(mentionPolicyLabel(memory.mention_policy || ""))}</small>
-              </button>
-            `).join("")}
-          </div>
-        </div>
-      ` : `<div class="empty-state">这一轮没有实际注入长期记忆。</div>`}
-      ${blocked.length ? `
-        <div class="memory-structured-block">
-          <b>过滤原因</b>
-          <div class="badges">${blockedReasonBadges(blocked)}</div>
-          <ul class="log-blocked-list">
-            ${blocked.slice(0, 12).map((item) => `<li><b>${escapeHtml(blockedReasonLabel(item.reason || item))}</b><span>${escapeHtml(item.reason || JSON.stringify(item))}</span></li>`).join("")}
-          </ul>
-        </div>
-      ` : ""}
-    </section>
-    <details class="memory-raw-detail">
-      <summary>原始日志</summary>
-      <pre>${escapeHtml(JSON.stringify(payload || {}, null, 2))}</pre>
-    </details>
-  `;
-  $$("#detailDrawer [data-memory-id]").forEach((button) => {
-    button.addEventListener("click", () => showMemory(button.dataset.memoryId));
-  });
-}
-
-function showGenericDetail(title, payload) {
-  if (title === "注入记录详情") {
-    showInjectionLogDetail(payload || {});
-    return;
-  }
-  $("#detailDrawer").classList.remove("empty");
-  $("#detailDrawer").innerHTML = `
-    <h3>${escapeHtml(title)}</h3>
-    <pre>${escapeHtml(JSON.stringify(payload || {}, null, 2))}</pre>
-  `;
-}
-
-function clearDetail() {
-  $("#detailDrawer").className = "detail-drawer empty";
-  $("#detailDrawer").innerHTML = `
-    <div class="detail-empty">
-      <b>等待选片</b>
-      <span>选择左侧对象，再点一条记忆或记录查看详情。</span>
-    </div>
-  `;
-}
-
-function livingMemoryPathValue() {
-  const activeInputs = Array.from(document.querySelectorAll("#view-archive .archive-section.is-active .livingmemory-path"));
-  const filled = activeInputs.find((input) => input.value.trim());
-  if (filled) return filled.value.trim();
-  const fallbackInput = activeInputs[0] || $("#view-archive .livingmemory-path");
-  return fallbackInput?.value.trim() || "";
-}
-
-function sumLivingMemoryRows(tables = [], importable = true) {
-  return tables
-    .filter((table) => Boolean(table.importable) === importable)
-    .reduce((total, table) => total + Math.max(0, Number(table.count) || 0), 0);
-}
-
-function archiveResultCard(label, value, note = "", tone = "blue") {
-  return `
-    <article class="archive-result-card">
-      <span class="badge ${escapeHtml(tone)}">${escapeHtml(label)}</span>
-      <b>${escapeHtml(value)}</b>
-      ${note ? `<small>${escapeHtml(note)}</small>` : ""}
-    </article>
-  `;
-}
-
-function renderArchiveResultDetails(value) {
-  return `
-    <details class="memory-raw-detail archive-raw-detail">
-      <summary>原始结果</summary>
-      <pre>${escapeHtml(JSON.stringify(value || {}, null, 2))}</pre>
-    </details>
-  `;
-}
-
-function renderLivingMemoryPreview(report = {}) {
-  const candidates = Array.isArray(report.candidates) ? report.candidates : [];
-  if (!candidates.length) {
-    return `
-      <section class="archive-result-panel">
-        <div class="archive-result-head">
-          <b>未找到 LivingMemory 数据库</b>
-          <span>可以填写数据库路径后重新预览。</span>
-        </div>
-        ${renderArchiveResultDetails(report)}
-      </section>
-    `;
-  }
-  const primary = candidates[0] || {};
-  const tables = Array.isArray(primary.tables) ? primary.tables : [];
-  const importableRows = sumLivingMemoryRows(tables, true);
-  const skippedRows = sumLivingMemoryRows(tables, false);
-  const importableTables = tables.filter((table) => table.importable);
-  const skippedTables = tables.filter((table) => !table.importable);
-  return `
-    <section class="archive-result-panel">
-      <div class="archive-result-head">
-        <b>LivingMemory 预览</b>
-        <span>${escapeHtml(primary.path || "未记录来源路径")}</span>
-      </div>
-      <div class="archive-result-grid">
-        ${archiveResultCard("可导入", `${importableRows} 条`, `${importableTables.length} 张表`, "teal")}
-        ${archiveResultCard("将跳过", `${skippedRows} 条`, "派生碎片或空表", "gold")}
-        ${archiveResultCard("候选库", `${candidates.length} 个`, candidates.length > 1 ? "默认导入第一项" : "已锁定来源", "blue")}
-      </div>
-      ${importableTables.length ? `
-        <div class="archive-table-list">
-          <b>将导入的表</b>
-          ${importableTables.slice(0, 6).map((table) => `
-            <span><strong>${escapeHtml(table.name || "-")}</strong><em>${escapeHtml(table.count || 0)} 行</em></span>
-          `).join("")}
-        </div>
-      ` : `<div class="empty-state">没有可导入的完整摘要表。</div>`}
-      ${skippedTables.length ? `
-        <div class="archive-table-list is-muted">
-          <b>跳过的碎片</b>
-          ${skippedTables.slice(0, 6).map((table) => `
-            <span><strong>${escapeHtml(table.name || "-")}</strong><em>${escapeHtml(table.note || "not_importable")}</em></span>
-          `).join("")}
-        </div>
-      ` : ""}
-      ${renderArchiveResultDetails(report)}
-    </section>
-  `;
-}
-
-function renderLivingMemoryImportResult(result = {}) {
-  if (result.reason && !result.source_path) {
-    return `
-      <section class="archive-result-panel">
-        <div class="archive-result-head">
-          <b>导入未执行</b>
-          <span>${escapeHtml(result.reason)}</span>
-        </div>
-        ${renderArchiveResultDetails(result)}
-      </section>
-    `;
-  }
-  return `
-    <section class="archive-result-panel">
-      <div class="archive-result-head">
-        <b>LivingMemory 导入完成</b>
-        <span>${escapeHtml(result.source_path || "未记录来源路径")}</span>
-      </div>
-      <div class="archive-result-grid">
-        ${archiveResultCard("已导入", `${result.imported || 0} 条`, result.batch_id ? `批次 ${shortId(result.batch_id)}` : "", "teal")}
-        ${archiveResultCard("异常跳过", `${result.skipped || 0} 条`, "空内容或无法识别", Number(result.skipped || 0) ? "gold" : "blue")}
-        ${archiveResultCard("审核状态", `${result.default_review_status || "auto"}`, "导入策略", "violet")}
-      </div>
-      ${Array.isArray(result.importable_tables) && result.importable_tables.length ? `
-        <div class="archive-table-list">
-          <b>导入明细</b>
-          ${result.importable_tables.slice(0, 8).map((table) => `
-            <span><strong>${escapeHtml(table.name || "-")}</strong><em>${escapeHtml(table.imported || 0)} / ${escapeHtml(table.count || 0)}</em></span>
-          `).join("")}
-        </div>
-      ` : ""}
-      ${renderArchiveResultDetails(result)}
-    </section>
-  `;
-}
-
-function renderLivingMemoryRepairResult(result = {}) {
-  return `
-    <section class="archive-result-panel">
-      <div class="archive-result-head">
-        <b>内容修复结果</b>
-        <span>${escapeHtml(result.source_path || result.reason || "未记录来源路径")}</span>
-      </div>
-      <div class="archive-result-grid">
-        ${archiveResultCard("已修复", `${result.updated || 0} 条`, "旧编号内容已替换", "teal")}
-        ${archiveResultCard("跳过", `${result.skipped || 0} 条`, result.error || "没有匹配内容", Number(result.skipped || 0) ? "gold" : "blue")}
-      </div>
-      ${renderArchiveResultDetails(result)}
-    </section>
-  `;
-}
-
-function renderGenericArchiveResult(value = {}, title = "执行结果") {
-  const entries = Object.entries(value || {}).filter(([, item]) => typeof item !== "object");
-  return `
-    <section class="archive-result-panel">
-      <div class="archive-result-head">
-        <b>${escapeHtml(title)}</b>
-        <span>操作已返回结果。</span>
-      </div>
-      ${entries.length ? `
-        <div class="archive-result-grid">
-          ${entries.slice(0, 6).map(([key, item]) => archiveResultCard(key, String(item), "", "blue")).join("")}
-        </div>
-      ` : ""}
-      ${renderArchiveResultDetails(value)}
-    </section>
-  `;
-}
-
-function showArchiveResult(value, kind = "generic", host = "#importResult") {
-  const box = typeof host === "string" ? $(host) : host;
-  if (!box) return;
-  box.hidden = false;
-  if (kind === "preview") {
-    box.innerHTML = renderLivingMemoryPreview(value);
-  } else if (kind === "import") {
-    box.innerHTML = renderLivingMemoryImportResult(value);
-  } else if (kind === "repair") {
-    box.innerHTML = renderLivingMemoryRepairResult(value);
-  } else {
-    box.innerHTML = renderGenericArchiveResult(value, kind === "maintenance" ? "维护结果" : "执行结果");
-  }
-}
-
-function showInlineConfirmation({
-  host,
-  title,
-  message,
-  confirmLabel = "确认执行",
-  busyText = "正在执行...",
-  dangerous = false,
-  onConfirm,
-  onCancel,
-}) {
-  const box = typeof host === "string" ? $(host) : host;
-  if (!box || typeof onConfirm !== "function") return;
-  if (box.id === "detailDrawer") {
-    box.className = "detail-drawer";
-  } else {
-    box.hidden = false;
-  }
-  box.innerHTML = `
-    <div class="clear-confirm inline-confirm">
-      <b>${escapeHtml(title || "确认操作")}</b>
-      <p>${escapeHtml(message || "请确认是否继续。")}</p>
-      <div class="inline-actions">
-        <button data-inline-confirm type="button" class="${dangerous ? "danger" : ""}">${escapeHtml(confirmLabel)}</button>
-        <button data-inline-cancel type="button">取消</button>
-      </div>
-    </div>
-  `;
-  const confirmButton = box.querySelector("[data-inline-confirm]");
-  const cancelButton = box.querySelector("[data-inline-cancel]");
-  confirmButton?.addEventListener("click", () => withBusy(busyText, onConfirm));
-  cancelButton?.addEventListener("click", async () => {
-    if (typeof onCancel === "function") {
-      await onCancel();
-    } else {
-      box.innerHTML = "";
-      if (box.id !== "detailDrawer") box.hidden = true;
-    }
-    showToast("已取消操作");
-  });
-  confirmButton?.focus();
-}
-
-async function runMaintenance() {
-  const data = await apiPost("/maintenance");
-  await refreshAll();
-  showArchiveResult(data.result, "maintenance");
-  showToast("维护已完成");
-}
-
-async function runOperationsDiagnostics() {
-  const data = await apiGet("/operations/diagnostics");
-  showArchiveResult(data.diagnostics, "diagnostics");
-  showToast("运维诊断已生成");
-}
-
-async function applyOperationPreset(preset) {
-  const labels = { light: "轻量", standard: "标准", companion: "陪伴" };
-  const label = labels[preset] || preset;
-  showInlineConfirmation({
-    host: "#importResult",
-    title: `应用${label}预设`,
-    message: "将调整检索、图谱、总结阈值和注入预算；已有模型 Provider 选择会保留。",
-    confirmLabel: "应用预设",
-    busyText: "正在应用运行预设...",
-    onConfirm: () => executeOperationPreset(preset, label),
-  });
-}
-
-async function executeOperationPreset(preset, label) {
-  const data = await apiPost("/operations/preset", { preset });
-  await refreshAll();
-  showArchiveResult(data.preset, "preset");
-  showToast(`已应用${label}预设`);
-}
-
-function portableArchivePath() {
-  return String($("#portableArchivePath")?.value || "").trim();
-}
-
-async function exportPortableArchive() {
-  const data = await apiPost("/data/export", {});
-  showArchiveResult(data.result, "portable-export");
-  showToast("可移植档案已导出");
-}
-
-async function previewPortableArchive() {
-  const path = portableArchivePath();
-  if (!path) {
-    showToast("请先填写 JSONL 路径", "error");
-    return;
-  }
-  const params = new URLSearchParams({ path });
-  const data = await apiGet(`/data/import/preview?${params.toString()}`);
-  showArchiveResult(data.result, "portable-preview");
-  showToast("可移植档案预览已生成");
-}
-
-async function importPortableArchive() {
-  const path = portableArchivePath();
-  if (!path) {
-    showToast("请先填写 JSONL 路径", "error");
-    return;
-  }
-  showInlineConfirmation({
-    host: "#importResult",
-    title: "导入可移植档案",
-    message: `将从 ${path} 导入记忆、身份、关系、时间线和 ACL；执行前会自动备份当前数据库。`,
-    confirmLabel: "执行导入",
-    busyText: "正在导入可移植档案...",
-    onConfirm: () => executePortableArchiveImport(path),
-  });
-}
-
-async function executePortableArchiveImport(path) {
-  const data = await apiPost("/data/import/run", { path });
-  await refreshAll();
-  showArchiveResult(data.result, "portable-import");
-  showToast("可移植档案已导入");
-}
-
-function localDateTimeInputValue(value) {
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
-  return local.toISOString().slice(0, 16);
-}
-
-function initializeQQHistoryRange() {
-  const end = $("#qqHistoryEndAt");
-  const start = $("#qqHistoryStartAt");
-  if (!end || !start || (end.value && start.value)) return;
-  const now = new Date();
-  end.value = localDateTimeInputValue(now);
-  start.value = localDateTimeInputValue(new Date(now.getTime() - 24 * 60 * 60 * 1000));
-}
-
-function conversationImportSource() {
-  return state.conversationImportSource || "qq";
-}
-
-function showHistoricalChatOutput(hasContent) {
-  const empty = $("#historicalChatEmptyState");
-  if (empty) empty.hidden = Boolean(hasContent);
-}
-
-function clearConversationImportResult() {
-  const box = $("#conversationImportResult");
-  if (!box) return;
-  box.hidden = true;
-  box.innerHTML = "";
-}
-
-function showConversationImportError(title, error, retryTask) {
-  const box = $("#conversationImportResult");
-  if (!box) return;
-  const message = String(error?.message || error || "操作失败");
-  box.hidden = false;
-  box.innerHTML = `
-    <div class="chat-import-callout is-warning" role="alert">
-      <b>${escapeHtml(title || "读取失败")}</b>
-      <span>${escapeHtml(message)}</span>
-      <small>请检查文件格式、大小和来源后重试；已生成的记忆不会受到影响。</small>
-    </div>
-    ${typeof retryTask === "function" ? '<div class="chat-import-primary-actions"><button id="conversationImportRetryBtn" type="button">重新尝试</button></div>' : ""}
-  `;
-  showHistoricalChatOutput(true);
-  $("#conversationImportRetryBtn")?.addEventListener("click", (event) => {
-    withButton(event.currentTarget, "重试中", retryTask);
-  });
-}
-
-function applyConversationImportSource() {
-  const source = conversationImportSource();
-  $$('[data-import-source]').forEach((panel) => {
-    panel.hidden = panel.dataset.importSource !== source;
-  });
-  $$('[data-import-source-tab]').forEach((button) => {
-    const active = button.dataset.importSourceTab === source;
-    button.classList.toggle("is-active", active);
-    button.setAttribute("aria-selected", active ? "true" : "false");
-    button.setAttribute("tabindex", active ? "0" : "-1");
-  });
-  initializeQQHistoryRange();
-}
-
-async function selectConversationImportSource(source) {
-  if (!["qq", "file", "recent"].includes(source)) return;
-  const changed = state.conversationImportSource !== source;
-  state.conversationImportSource = source;
-  applyConversationImportSource();
-  if (changed) {
-    clearConversationImportResult();
-    const matchingPreview = state.historicalChatPreviewSource === source ? state.historicalChatPreview : null;
-    renderHistoricalChatPreview(matchingPreview);
-    if (!matchingPreview && !state.historicalChatBatchId) setHistoricalChatStep(0);
-  }
-  if (source === "qq") {
-    await loadQQHistoryCapabilities();
-  } else if (source === "recent") {
-    await loadHistoricalChatBatchList();
-  }
-}
-
-async function loadConversationImportView() {
-  await loadHistoricalChatTargets();
-  applyConversationImportSource();
-  const source = conversationImportSource();
-  if (source === "qq") {
-    await loadQQHistoryCapabilities();
-  } else if (source === "recent") {
-    await loadHistoricalChatBatchList();
-  }
-  showHistoricalChatOutput(Boolean(state.historicalChatPreview || state.historicalChatBatchId));
-}
-
-async function loadHistoricalChatTargets() {
-  try {
-    const data = await apiGet("/conversation-import/targets");
-    state.historicalChatTargetBuckets = normalizeBuckets(data.buckets || []).filter(isWindowBucket);
-  } catch (error) {
-    state.historicalChatTargetBuckets = [];
-    showToast(error.message || "读取目标私聊失败，暂用当前窗口列表", "error");
-  }
-}
-
-function qqHistoryImplementationLabel(adapter = {}) {
-  const implementation = [adapter.implementation, adapter.implementation_version].filter(Boolean).join(" ");
-  const bot = adapter.bot_id
-    ? `${adapter.bot_name || "Bot"}（${adapter.bot_id}）`
-    : "未识别登录账号";
-  return implementation ? `${bot} · ${implementation}` : bot;
-}
-
-function renderQQHistoryCapabilities(result = {}) {
-  const box = $("#qqHistoryCapability");
-  const select = $("#qqHistoryPlatform");
-  if (!box || !select) return;
-  const adapters = Array.isArray(result.adapters) ? result.adapters : [];
-  const ready = adapters.filter((item) => item.connected && item.history_status === "ready");
-  select.innerHTML = ready.length
-    ? ready.map((item) => `<option value="${escapeHtml(item.platform_id)}">${escapeHtml(qqHistoryImplementationLabel(item))}</option>`).join("")
-    : '<option value="">没有可用的 QQ 连接</option>';
-  select.disabled = ready.length === 0;
-  box.classList.toggle("is-ready", ready.length > 0);
-  box.classList.toggle("is-error", ready.length === 0);
-  if (ready.length) {
-    const limits = result.limits || {};
-    box.innerHTML = `
-      <b>连接可用</b>
-      <span>检测到 ${number(ready.length)} 个 aiocqhttp/OneBot 连接，具备好友历史读取条件。</span>
-      <small>单次最多 ${number(limits.max_range_days || 31)} 天、${number(limits.max_messages || 5000)} 条；读取前仍会由接口做一次实际验证。</small>
-    `;
-  } else {
-    const reason = adapters.find((item) => item.error)?.error || "没有发现已登录的 aiocqhttp/OneBot 连接";
-    box.innerHTML = `<b>当前不能直读</b><span>${escapeHtml(reason)}</span><small>仍可切换到“文件导入”继续。</small>`;
-  }
-  updateQQHistoryValidation();
-}
-
-async function loadQQHistoryCapabilities(force = false) {
-  if (state.qqHistoryCapabilitiesLoading) return;
-  if (state.qqHistoryCapabilities && !force) {
-    renderQQHistoryCapabilities(state.qqHistoryCapabilities);
-    return;
-  }
-  const box = $("#qqHistoryCapability");
-  if (box) {
-    box.className = "qq-history-capability is-loading";
-    box.textContent = "正在检测当前 QQ 连接...";
-  }
-  state.qqHistoryCapabilitiesLoading = true;
-  try {
-    const data = await apiGet("/conversation-import/qq/capabilities");
-    state.qqHistoryCapabilities = data.result || { available: false, adapters: [] };
-    renderQQHistoryCapabilities(state.qqHistoryCapabilities);
-  } catch (error) {
-    state.qqHistoryCapabilities = null;
-    if (box) {
-      box.className = "qq-history-capability is-error";
-      box.innerHTML = `<b>检测失败</b><span>${escapeHtml(error.message || "无法读取 QQ 连接状态")}</span><small>可重新检测，或改用文件导入。</small>`;
-    }
-    updateQQHistoryValidation();
-  } finally {
-    state.qqHistoryCapabilitiesLoading = false;
-  }
-}
-
-function qqHistoryValidationMessage() {
-  const capabilities = state.qqHistoryCapabilities || {};
-  const adapterId = String($("#qqHistoryPlatform")?.value || "").trim();
-  const userId = String($("#qqHistoryUserId")?.value || "").trim();
-  const startValue = $("#qqHistoryStartAt")?.value || "";
-  const endValue = $("#qqHistoryEndAt")?.value || "";
-  if (!capabilities.available || !adapterId) return { valid: false, message: "当前没有可用的 QQ 直读连接" };
-  if (!/^\d{5,20}$/.test(userId)) return { valid: false, message: "目标 QQ 必须是 5 到 20 位纯数字" };
-  const adapter = (capabilities.adapters || []).find((item) => item.platform_id === adapterId) || {};
-  if (String(adapter.bot_id || "") === userId) return { valid: false, message: "目标 QQ 不能与当前 Bot QQ 相同" };
-  if (!startValue || !endValue) return { valid: false, message: "请选择开始时间和结束时间" };
-  const start = new Date(startValue);
-  const end = new Date(endValue);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return { valid: false, message: "时间格式无效" };
-  if (end <= start) return { valid: false, message: "结束时间必须晚于开始时间" };
-  const maxDays = Number(capabilities.limits?.max_range_days || 31);
-  if (end.getTime() - start.getTime() > maxDays * 24 * 60 * 60 * 1000) {
-    return { valid: false, message: `单次读取范围不能超过 ${maxDays} 天` };
-  }
-  if (end.getTime() > Date.now() + 5 * 60 * 1000) return { valid: false, message: "结束时间不能晚于当前时间" };
-  return { valid: true, message: `将读取 QQ ${userId} 在该时段的私聊记录` };
-}
-
-function updateQQHistoryValidation() {
-  const result = qqHistoryValidationMessage();
-  const box = $("#qqHistoryValidation");
-  const button = $("#qqHistoryPreviewBtn");
-  if (box) {
-    box.textContent = result.message;
-    box.classList.toggle("is-valid", result.valid);
-    box.classList.toggle("is-error", !result.valid);
-  }
-  if (button) button.disabled = !result.valid;
-  return result;
-}
-
-async function previewQQHistoryImport() {
-  const validation = updateQQHistoryValidation();
-  if (!validation.valid) {
-    showToast(validation.message, "error");
-    return;
-  }
-  clearConversationImportResult();
-  setHistoricalChatStep(1);
-  let data;
-  try {
-    data = await apiPost("/conversation-import/qq/preview", {
-      platform_id: $("#qqHistoryPlatform").value,
-      user_id: $("#qqHistoryUserId").value.trim(),
-      start_at: $("#qqHistoryStartAt").value,
-      end_at: $("#qqHistoryEndAt").value,
-    });
-  } catch (error) {
-    setHistoricalChatStep(0);
-    state.historicalChatPreview = null;
-    state.historicalChatPreviewSource = "";
-    renderHistoricalChatPreview(null);
-    showConversationImportError("QQ 历史读取失败", error, previewQQHistoryImport);
-    throw error;
-  }
-  state.historicalChatPreview = data.result || null;
-  state.historicalChatPreviewSource = "qq";
-  state.historicalChatBatchId = "";
-  state.historicalChatTargetContextId = "";
-  renderHistoricalChatPreview(state.historicalChatPreview);
-  setHistoricalChatStep(2);
-  showToast("QQ 历史读取预览已生成");
-}
-
-function historicalChatBatchStateLabel(value) {
-  return {
-    prepared: "已准备",
-    running: "整理中",
-    reconciling: "去重整理中",
-    enriching: "细节补全中",
-    indexing: "向量索引中",
-    paused: "已暂停",
-    failed: "失败",
-    completed: "已完成",
-    completed_with_warnings: "完成但有警告",
-    rolled_back: "已回滚",
-  }[value] || value || "未知";
-}
-
-async function loadHistoricalChatBatchList() {
-  const target = $("#historicalChatRecentList");
-  if (!target) return;
-  target.innerHTML = '<div class="empty-state">正在读取最近任务...</div>';
-  let data;
-  try {
-    data = await apiGet("/conversation-import/status");
-  } catch (error) {
-    target.innerHTML = panelError(error);
-    target.querySelector("[data-retry-active]")?.addEventListener("click", loadHistoricalChatBatchList);
-    return;
-  }
-  const batches = data.result?.batches || [];
-  if (!batches.length) {
-    target.innerHTML = '<div class="empty-state">还没有历史聊天导入任务。</div>';
-    return;
-  }
-  target.innerHTML = batches.map((batch) => `
-    <button class="chat-import-recent-item${batch.id === state.historicalChatBatchId ? " is-active" : ""}" data-chat-import-batch="${escapeHtml(batch.id)}" type="button">
-      <span><b>${escapeHtml(batch.source_name || "历史聊天")}</b><small>${escapeHtml(formatTime(batch.created_at || batch.updated_at) || "时间未知")}</small></span>
-      <span><strong>${escapeHtml(historicalChatBatchStateLabel(batch.state))}</strong><small>${number(batch.completed_segments)}/${number(batch.total_segments)} 片段</small></span>
-    </button>
-  `).join("");
-  $$('[data-chat-import-batch]').forEach((button) => {
-    button.addEventListener("click", () => withBusy("正在读取任务状态...", () => loadHistoricalChatBatch(button.dataset.chatImportBatch)));
-  });
-}
-
-async function loadHistoricalChatBatch(batchId) {
-  state.historicalChatBatchId = String(batchId || "");
-  const result = await refreshHistoricalChatStatus();
-  showHistoricalChatOutput(Boolean(result));
-  if (!new Set(["completed", "completed_with_warnings", "rolled_back", "paused", "failed"]).has(result?.batch?.state)) {
-    scheduleHistoricalChatPoll();
-  }
-  await loadHistoricalChatBatchList();
-  return result;
-}
-
-function fileAsDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(reader.error || new Error("文件读取失败"));
-    reader.readAsDataURL(file);
-  });
-}
-
-function formatFileSize(bytes) {
-  const size = Math.max(0, Number(bytes || 0));
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(size >= 100 * 1024 ? 0 : 1)} KiB`;
-  if (size < 1024 * 1024 * 1024) {
-    const mib = size / (1024 * 1024);
-    return `${mib.toFixed(mib >= 100 ? 0 : mib >= 10 ? 1 : 2)} MiB`;
-  }
-  const gib = size / (1024 * 1024 * 1024);
-  return `${gib.toFixed(gib >= 100 ? 0 : gib >= 10 ? 1 : 2)} GiB`;
-}
-
-function setHistoricalChatStep(activeIndex, completed = false) {
-  const steps = $$(".chat-import-steps span");
-  steps.forEach((step, index) => {
-    step.classList.toggle("is-active", !completed && index === activeIndex);
-    step.classList.toggle("is-complete", completed || index < activeIndex);
-  });
-}
-
-function selectHistoricalChatFile(file) {
-  const meta = $("#historicalChatFileMeta");
-  const button = $("#historicalChatPreviewBtn");
-  const dropzone = $("#historicalChatDropzone");
-  const validExtension = /\.(txt|log|md|json)$/i.test(String(file?.name || ""));
-  const validSize = Number(file?.size || 0) > 0 && Number(file?.size || 0) <= 8 * 1024 * 1024;
-  if (!file || !validExtension || !validSize) {
-    state.historicalChatFile = null;
-    if (button) button.disabled = true;
-    dropzone?.classList.remove("has-file");
-    if (meta) {
-      meta.textContent = file && !validExtension
-        ? "仅支持 TXT、LOG、Markdown 或 QQChatExporter JSON 文件"
-        : file && !validSize
-          ? "文件必须大于 0 且不能超过 8 MiB"
-          : "支持 TXT、LOG、Markdown 和 QQChatExporter JSON，最大 8 MiB";
-    }
-    if (file) showToast(meta?.textContent || "文件不可用", "error");
-    return;
-  }
-  state.historicalChatFile = file;
-  state.historicalChatPreview = null;
-  state.historicalChatPreviewSource = "";
-  state.historicalChatBatchId = "";
-  state.historicalChatTargetContextId = "";
-  clearConversationImportResult();
-  renderHistoricalChatPreview(null);
-  setHistoricalChatStep(0);
-  if (button) button.disabled = false;
-  dropzone?.classList.add("has-file");
-  if (meta) meta.textContent = `${file.name} · ${formatFileSize(file.size)} · 已准备解析`;
-}
-
-function historicalChatSavedIdentity() {
-  try {
-    const value = JSON.parse(window.localStorage.getItem("memoryCompanionHistoricalIdentity") || "{}");
-    return value && typeof value === "object" ? value : {};
-  } catch (error) {
-    return {};
-  }
-}
-
-function saveHistoricalChatIdentity(payload) {
-  try {
-    window.localStorage.setItem("memoryCompanionHistoricalIdentity", JSON.stringify({
-      user_id: payload.user_id,
-      user_name: payload.user_name,
-      bot_id: payload.bot_id,
-      bot_name: payload.bot_name,
-    }));
-  } catch (error) {
-    // WebView 禁用 localStorage 时不影响导入主流程。
-  }
-}
-
-async function previewHistoricalChatImport() {
-  const file = state.historicalChatFile || $("#historicalChatFile")?.files?.[0];
-  if (!file) {
-    showToast("请先选择聊天记录文件", "error");
-    return;
-  }
-  if (file.size > 8 * 1024 * 1024) {
-    showToast("对话文件不能超过 8 MiB", "error");
-    return;
-  }
-  clearConversationImportResult();
-  const baseYear = Number.parseInt($("#historicalChatBaseYear")?.value || "0", 10) || 0;
-  setHistoricalChatStep(1);
-  const contentBase64 = await fileAsDataUrl(file);
-  let data;
-  try {
-    data = await apiPost("/conversation-import/upload", {
-      filename: file.name,
-      content_base64: contentBase64,
-      base_year: baseYear,
-    });
-  } catch (error) {
-    setHistoricalChatStep(0);
-    state.historicalChatPreview = null;
-    state.historicalChatPreviewSource = "";
-    renderHistoricalChatPreview(null);
-    showConversationImportError("聊天文件解析失败", error, previewHistoricalChatImport);
-    throw error;
-  }
-  state.historicalChatPreview = data.result || null;
-  state.historicalChatPreviewSource = "file";
-  state.historicalChatBatchId = "";
-  state.historicalChatTargetContextId = "";
-  renderHistoricalChatPreview(state.historicalChatPreview);
-  setHistoricalChatStep(2);
-  showToast("对话解析预览已生成");
-}
-
-function historicalChatSuggestedTarget(preview) {
-  const identity = preview?.identity_context || {};
-  const targetUsers = Array.isArray(identity.target_users) ? identity.target_users : [];
-  const suggestions = Array.isArray(preview?.speaker_suggestions) ? preview.speaker_suggestions : [];
-  for (const item of suggestions) {
-    if (item.suggested_role !== "user") continue;
-    const candidates = Array.isArray(item.relationship_candidates) ? item.relationship_candidates : [];
-    if (candidates.length === 1) {
-      return { user_id: candidates[0].user_id || "", name: candidates[0].name || item.speaker || "" };
-    }
-  }
-  return targetUsers[0] || { user_id: "", name: "" };
-}
-
-function historicalChatContextId(context) {
-  return JSON.stringify([
-    context?.target_id || "",
-    context?.session_id || "",
-    context?.bot_id || "",
-  ]);
-}
-
-function historicalChatPrivateContexts() {
-  const contexts = [];
-  const seen = new Set();
-  const targetBuckets = state.historicalChatTargetBuckets.length
-    ? state.historicalChatTargetBuckets
-    : state.buckets;
-  targetBuckets
-    .filter((bucket) => bucket.scope === "private" && !["internal", "legacy_live2d"].includes(bucket.target_kind))
-    .forEach((bucket) => {
-      const samples = Array.isArray(bucket.microscope_contexts) && bucket.microscope_contexts.length
-        ? bucket.microscope_contexts
-        : [{ session_id: bucket.session_id, bot_id: bucket.bot_id }];
-      samples.forEach((sample) => {
-        const context = {
-          ...bucket,
-          target_id: bucket.target_id || "",
-          session_id: sample.session_id || bucket.session_id || "",
-          bot_id: sample.bot_id || bucket.bot_id || "",
-        };
-        if (!context.target_id || !context.session_id || !context.bot_id) return;
-        context.context_id = historicalChatContextId(context);
-        if (seen.has(context.context_id)) return;
-        seen.add(context.context_id);
-        contexts.push(context);
-      });
-    });
-  return contexts.sort((left, right) => String(right.latest_at || "").localeCompare(String(left.latest_at || "")));
-}
-
-function historicalChatContextModel(preview, defaults) {
-  const contexts = historicalChatPrivateContexts();
-  const exact = contexts.filter((context) => context.target_id === defaults.user_id);
-  const botIds = new Set(
-    (Array.isArray(preview?.identity_context?.bot?.self_ids) ? preview.identity_context.bot.self_ids : [])
-      .map((value) => String(value || "").trim())
-      .filter(Boolean),
-  );
-  const exactBot = exact.filter((context) => botIds.has(context.bot_id));
-  // 导出侧 Bot QQ 与官方 Bot ID 可能不同；有 Bot 证据时必须同时匹配才可自动绑定。
-  const exactChoices = botIds.size ? exactBot : exact;
-  const normalizedName = String(defaults.user_name || "").trim().toLocaleLowerCase();
-  const sameNameIds = new Set(
-    contexts
-      .filter((context) => normalizedName && String(context.display_name || "").trim().toLocaleLowerCase() === normalizedName)
-      .map((context) => context.context_id),
-  );
-  let selectedId = state.historicalChatTargetContextId;
-  if (!contexts.some((context) => context.context_id === selectedId)) {
-    selectedId = exactChoices.length === 1 ? exactChoices[0].context_id : "";
-  }
-  state.historicalChatTargetContextId = selectedId;
-  return { contexts, selectedId, sameNameIds };
-}
-
-function historicalChatContextLabel(context, sameName = false) {
-  const title = splitWindowBucketTitle(context);
-  return [
-    title.primary,
-    title.secondary,
-    context.bot_id ? `Bot ${shortId(context.bot_id)}` : "",
-    sameName ? "同名候选" : "",
-  ].filter(Boolean).join(" · ");
-}
-
-function historicalChatSelectedContext() {
-  const selectedId = String($("#historicalChatTargetContext")?.value || state.historicalChatTargetContextId || "");
-  return historicalChatPrivateContexts().find((context) => context.context_id === selectedId) || null;
-}
-
-function historicalChatContextHint(context, model) {
-  if (context) return `将合并到 ${historicalChatContextLabel(context)}，无需手动填写 openid 或会话 ID。`;
-  if (model.sameNameIds.size) return "发现同名私聊候选。请确认后手动选择，系统不会只按昵称自动合并。";
-  if (!model.contexts.length) return "尚未发现可绑定的现有私聊，将使用导出身份创建或匹配窗口。";
-  return "已有私聊请直接选择目标窗口；只有确实是新用户时才使用导出身份。";
-}
-
-function historicalChatContextPicker(model) {
-  const options = model.contexts.map((context) => `
-    <option value="${escapeHtml(context.context_id)}" ${context.context_id === model.selectedId ? "selected" : ""}>${escapeHtml(historicalChatContextLabel(context, model.sameNameIds.has(context.context_id)))}</option>
-  `).join("");
-  const selected = model.contexts.find((context) => context.context_id === model.selectedId) || null;
-  return `
-    <div class="chat-import-context-picker">
-      <label for="historicalChatTargetContext">
-        <span><b>记忆归属</b><small>优先选择已经聊过的私聊窗口</small></span>
-        <select id="historicalChatTargetContext">
-          <option value="" ${model.selectedId ? "" : "selected"}>使用导出身份（新用户）</option>
-          ${options ? `<optgroup label="已有私聊窗口">${options}</optgroup>` : ""}
-        </select>
-      </label>
-      <p id="historicalChatContextHint">${escapeHtml(historicalChatContextHint(selected, model))}</p>
-    </div>
-  `;
-}
-
-function historicalChatResolvedDefaults(defaults, context) {
-  if (!context) return defaults;
-  return {
-    ...defaults,
-    user_id: context.target_id,
-    user_name: context.display_name || defaults.user_name,
-    bot_id: context.bot_id,
-  };
-}
-
-function historicalChatIdentityDefaults(preview) {
-  const identity = preview?.identity_context || {};
-  const target = historicalChatSuggestedTarget(preview);
-  const bot = identity.bot || {};
-  const botIds = Array.isArray(bot.self_ids) ? bot.self_ids : [];
-  const saved = historicalChatSavedIdentity();
-  return {
-    user_id: target.user_id || saved.user_id || "",
-    user_name: target.name || saved.user_name || "",
-    bot_id: botIds.length === 1 ? botIds[0] : (saved.bot_id || ""),
-    bot_name: bot.name || saved.bot_name || "",
-  };
-}
-
-function historicalChatSuggestedRole(item) {
-  return ["user", "bot"].includes(item?.suggested_role) ? item.suggested_role : "";
-}
-
-function historicalChatConfidenceLabel(value) {
-  if (value === "high") return "高置信建议";
-  if (value === "medium") return "中等置信建议";
-  return "低置信，仅供参考";
-}
-
-function renderHistoricalChatPreview(preview) {
-  const panel = $("#historicalChatPanel");
-  if (!panel) return;
-  if (!preview) {
-    panel.hidden = true;
-    panel.innerHTML = "";
-    showHistoricalChatOutput(Boolean(state.historicalChatBatchId));
-    return;
-  }
-  const stats = preview.stats || {};
-  const defaults = historicalChatIdentityDefaults(preview);
-  const contextModel = historicalChatContextModel(preview, defaults);
-  const selectedContext = contextModel.contexts.find((context) => context.context_id === contextModel.selectedId) || null;
-  const resolvedDefaults = historicalChatResolvedDefaults(defaults, selectedContext);
-  const suggestions = Array.isArray(preview.speaker_suggestions) ? preview.speaker_suggestions : [];
-  const segmentPreview = Array.isArray(preview.segment_preview) ? preview.segment_preview : [];
-  const warningParts = [];
-  if (Number(stats.inferred_year_count || 0) > 0) warningParts.push(`${stats.inferred_year_count} 条时间由系统补推年份`);
-  if (Number(stats.time_inversion_count || 0) > 0) warningParts.push(`${stats.time_inversion_count} 处原文件时间倒序，已按绝对时间稳定重排`);
-  if (Number(stats.duplicate_timestamp_groups || 0) > 0) warningParts.push(`${stats.duplicate_timestamp_groups} 组相同时间戳将按原文件顺序保留`);
-  if (Array.isArray(preview.warnings)) warningParts.push(...preview.warnings.filter(Boolean));
-  const directQQ = preview.source_kind === "qq_history";
-  const readStats = preview.read_stats || {};
-  panel.hidden = false;
-  showHistoricalChatOutput(true);
-  panel.innerHTML = `
-    <div class="chat-import-section-head">
-      <span><b>${directQQ ? "QQ 读取完成" : "文件解析完成"}</b><small>${escapeHtml(preview.source_name || "历史对话")}</small></span>
-      <span class="chat-import-ready-badge">等待身份确认</span>
-    </div>
-    <div class="chat-import-summary">
-      <span><b>${number(stats.message_count)}</b><small>原始消息</small></span>
-      <span><b>${number(stats.logical_turn_count)}</b><small>逻辑发言</small></span>
-      <span><b>${number(stats.candidate_segment_count)}</b><small>候选片段</small></span>
-      <span><b>${number(stats.dialogue_chars)}</b><small>正文字符</small></span>
-      <span><b>${number(stats.estimated_summary_calls)}</b><small>预计首轮调用</small></span>
-      <span><b>${number(stats.estimated_reconcile_calls)}</b><small>预计整理调用</small></span>
-    </div>
-    <div class="chat-import-callout ${warningParts.length ? "is-warning" : "is-safe"}">
-      <b>时间检查</b>
-      <span>${escapeHtml(stats.first_at || "-")} → ${escapeHtml(stats.last_at || "-")}</span>
-      <small>${escapeHtml(warningParts.join("；") || "未发现明显时间异常，原文件顺序与绝对时间一致")}</small>
-    </div>
-    ${directQQ ? `
-      <div class="chat-import-callout ${preview.truncated ? "is-warning" : "is-safe"}">
-        <b>读取范围${preview.truncated ? "可能不完整" : "完整"}</b>
-        <span>扫描 ${number(readStats.scanned_messages)} 条 · 选中 ${number(readStats.selected_messages)} 条 · ${number(readStats.pages)} 页</span>
-        <small>分页去重 ${number(readStats.duplicates_removed)} 条；${preview.truncated ? "请缩短时间范围后重试，以获得完整记录。" : "已覆盖所选时段或读到历史末尾。"}</small>
-      </div>
-    ` : ""}
-    <div class="chat-import-callout is-info">
-      <b>预计模型工作量</b>
-      <span>约 ${number(Number(stats.estimated_summary_calls || 0) + Number(stats.estimated_reconcile_calls || 0))} 次调用</span>
-      <small>模型会分包处理，不会把整份长记录一次发送；实际次数可能因失败重试略有增加。</small>
-    </div>
-    <div class="chat-import-subhead">
-      <span><b>确认谁是用户、谁是 Bot</b><small>必须恰好选择一个 Bot；身份选反会让事件归属全部颠倒。</small></span>
-      <button id="historicalChatApplySuggestionsBtn" class="subtle" type="button">重新应用智能建议</button>
-    </div>
-    <div class="chat-import-speakers">
-      ${suggestions.map((item, index) => {
-        const candidates = Array.isArray(item.relationship_candidates) ? item.relationship_candidates : [];
-        const role = historicalChatSuggestedRole(item);
-        const reasons = Array.isArray(item.reasons) ? item.reasons.filter(Boolean) : [];
-        return `
-          <div class="chat-import-speaker ${role ? "has-suggestion" : "needs-choice"}" data-chat-speaker-index="${index}">
-            <span class="chat-import-speaker-name">
-              <strong>${escapeHtml(item.speaker || "未知")}</strong>
-              <small>${number(item.message_count)} 条消息</small>
-            </span>
-            <label>身份
-              <select id="chatRole${index}" data-chat-role>
-                <option value="" ${role ? "" : "selected"}>请选择</option>
-                <option value="user" ${role === "user" ? "selected" : ""}>用户</option>
-                <option value="bot" ${role === "bot" ? "selected" : ""}>Bot</option>
-              </select>
-            </label>
-            <span class="chat-import-confidence" data-confidence="${escapeHtml(item.confidence || "low")}">
-              <b>${escapeHtml(historicalChatConfidenceLabel(item.confidence))}</b>
-              <small>${escapeHtml(reasons[0] || (candidates.length === 1 ? "关系网名称唯一命中" : "请根据聊天内容人工判断"))}</small>
-            </span>
-          </div>
-        `;
-      }).join("")}
-    </div>
-    <div class="chat-import-subhead">
-      <span><b>绑定到当前 AstrBot 身份</b><small>这里只填写一次，系统会自动应用到上面的用户/Bot 说话人。</small></span>
-    </div>
-    ${historicalChatContextPicker(contextModel)}
-    <details class="chat-import-advanced-identity" ${selectedContext ? "" : "open"}>
-      <summary>高级身份信息</summary>
-      <div class="chat-import-target-grid">
-        <label>目标用户 ID<input id="chatImportUserId" type="text" value="${escapeHtml(resolvedDefaults.user_id)}" placeholder="QQ 或平台用户 ID" autocomplete="off" ${selectedContext ? "readonly" : ""} /><small>选择已有私聊后自动填写</small></label>
-        <label>用户稳定称呼<input id="chatImportUserName" type="text" value="${escapeHtml(resolvedDefaults.user_name)}" placeholder="例如 烛雨" autocomplete="off" /><small>用于生成自然回忆，不会修改平台昵称</small></label>
-        <label>目标 Bot ID<input id="chatImportBotId" type="text" value="${escapeHtml(resolvedDefaults.bot_id)}" placeholder="当前 Bot 平台 ID" autocomplete="off" ${selectedContext ? "readonly" : ""} /><small>用于多 Bot 隔离，不能与用户 ID 相同</small></label>
-        <label>Bot 人格称呼<input id="chatImportBotName" type="text" value="${escapeHtml(resolvedDefaults.bot_name)}" placeholder="例如 星缘" autocomplete="off" /><small>填写聊天里对应的人格名称</small></label>
-      </div>
-    </details>
-    ${segmentPreview.length ? `
-      <details class="chat-import-segment-preview">
-        <summary>抽查分段预览（${number(stats.candidate_segment_count)} 个片段）</summary>
-        <div>
-          ${segmentPreview.slice(0, 4).map((item) => `
-            <span><b>${escapeHtml(item.start_local || "-")}</b><small>${number(item.turn_count)} 个逻辑发言 · ${number(item.char_count)} 字</small><em>${escapeHtml(item.preview || "无预览")}</em></span>
-          `).join("")}
-        </div>
-      </details>
-    ` : ""}
-    <label class="chat-import-confirm-check">
-      <input id="historicalChatIdentityConfirmed" type="checkbox" />
-      <span><b>我已核对用户与 Bot 身份</b><small>身份一旦选反，所有历史事件和关系归属都会相反。</small></span>
-    </label>
-    <div id="historicalChatValidation" class="chat-import-validation" role="status"></div>
-    <div class="chat-import-primary-actions">
-      <button id="historicalChatStartBtn" type="button" disabled>确认身份并开始整理</button>
-      <button id="historicalChatRecentBtn" class="subtle" type="button">查看最近批次</button>
-    </div>
-    <div id="historicalChatStatus"></div>
-  `;
-  $("#historicalChatStartBtn")?.addEventListener("click", prepareHistoricalChatImport);
-  $("#historicalChatRecentBtn")?.addEventListener("click", loadRecentHistoricalChatBatch);
-  $("#historicalChatApplySuggestionsBtn")?.addEventListener("click", applyHistoricalChatSuggestions);
-  $("#historicalChatTargetContext")?.addEventListener("change", applyHistoricalChatTargetContext);
-  $$('[data-chat-role], #chatImportUserId, #chatImportUserName, #chatImportBotId, #chatImportBotName, #historicalChatIdentityConfirmed').forEach((control) => {
-    control.addEventListener("change", updateHistoricalChatValidation);
-    control.addEventListener("input", updateHistoricalChatValidation);
-  });
-  updateHistoricalChatValidation();
-}
-
-function applyHistoricalChatTargetContext() {
-  const select = $("#historicalChatTargetContext");
-  state.historicalChatTargetContextId = String(select?.value || "");
-  const preview = state.historicalChatPreview;
-  if (!preview) return;
-  const defaults = historicalChatIdentityDefaults(preview);
-  const context = historicalChatSelectedContext();
-  const resolved = historicalChatResolvedDefaults(defaults, context);
-  const values = {
-    chatImportUserId: resolved.user_id,
-    chatImportUserName: resolved.user_name,
-    chatImportBotId: resolved.bot_id,
-    chatImportBotName: resolved.bot_name,
-  };
-  Object.entries(values).forEach(([id, value]) => {
-    const input = $("#" + id);
-    if (input) input.value = value || "";
-  });
-  for (const id of ["chatImportUserId", "chatImportBotId"]) {
-    const input = $("#" + id);
-    if (input) input.readOnly = Boolean(context);
-  }
-  const advancedIdentity = $(".chat-import-advanced-identity");
-  if (advancedIdentity) advancedIdentity.open = !context;
-  const model = historicalChatContextModel(preview, defaults);
-  const hint = $("#historicalChatContextHint");
-  if (hint) hint.textContent = historicalChatContextHint(context, model);
-  const confirmed = $("#historicalChatIdentityConfirmed");
-  if (confirmed) confirmed.checked = false;
-  updateHistoricalChatValidation();
-}
-
-function applyHistoricalChatSuggestions() {
-  const preview = state.historicalChatPreview;
-  if (!preview) return;
-  const defaults = historicalChatIdentityDefaults(preview);
-  const resolvedDefaults = historicalChatResolvedDefaults(defaults, historicalChatSelectedContext());
-  const suggestions = Array.isArray(preview.speaker_suggestions) ? preview.speaker_suggestions : [];
-  suggestions.forEach((item, index) => {
-    const select = $("#chatRole" + index);
-    if (select) select.value = historicalChatSuggestedRole(item);
-  });
-  const fields = {
-    chatImportUserId: resolvedDefaults.user_id,
-    chatImportUserName: resolvedDefaults.user_name,
-    chatImportBotId: resolvedDefaults.bot_id,
-    chatImportBotName: resolvedDefaults.bot_name,
-  };
-  Object.entries(fields).forEach(([id, value]) => {
-    const input = $("#" + id);
-    if (input) input.value = value || "";
-  });
-  const confirmed = $("#historicalChatIdentityConfirmed");
-  if (confirmed) confirmed.checked = false;
-  updateHistoricalChatValidation();
-  showToast("已重新应用身份建议，请再次人工核对");
-}
-
-function historicalChatImportPayload({ requireConfirmation = true } = {}) {
-  const preview = state.historicalChatPreview;
-  if (!preview) throw new Error("请先生成导入预览");
-  if (state.historicalChatPreviewSource !== conversationImportSource()) {
-    throw new Error("当前预览来自其他导入来源，请切回原来源或重新生成预览");
-  }
-  const suggestions = Array.isArray(preview.speaker_suggestions) ? preview.speaker_suggestions : [];
-  const selectedContext = historicalChatSelectedContext();
-  const userId = selectedContext?.target_id || String($("#chatImportUserId")?.value || "").trim();
-  const botId = selectedContext?.bot_id || String($("#chatImportBotId")?.value || "").trim();
-  const userName = String($("#chatImportUserName")?.value || "").trim();
-  const botName = String($("#chatImportBotName")?.value || "").trim();
-  const speakerMap = {};
-  suggestions.forEach((item, index) => {
-    const role = $("#chatRole" + index)?.value || "";
-    speakerMap[item.speaker] = {
-      role,
-      entity_id: role === "bot" ? botId : userId,
-      display_name: role === "bot" ? (botName || item.speaker) : (userName || item.speaker),
-    };
-  });
-  if (requireConfirmation && !$("#historicalChatIdentityConfirmed")?.checked) {
-    throw new Error("请先勾选“我已核对用户与 Bot 身份”");
-  }
-  return {
-    upload_id: preview.upload_id,
-    speaker_map: speakerMap,
-    platform: selectedContext?.session_id?.includes(":")
-      ? selectedContext.session_id.split(":", 1)[0]
-      : "qq",
-    session_id: selectedContext?.session_id || "",
-    user_id: userId,
-    user_name: userName,
-    bot_id: botId,
-    bot_name: botName,
-    // 分段参数由插件配置统一管理，避免页面常量覆盖管理员调优值。
-    options: {},
-  };
-}
-
-function historicalChatValidationMessage() {
-  const preview = state.historicalChatPreview;
-  const chatType = String(preview?.source_metadata?.chat_type || "").toLowerCase();
-  if (preview?.source_kind === "qq_chat_exporter" && chatType && chatType !== "private") {
-    return { valid: false, message: "该 JSON 是群聊记录，当前不能导入单用户私聊记忆" };
-  }
-  let payload;
-  try {
-    payload = historicalChatImportPayload({ requireConfirmation: false });
-  } catch (error) {
-    return { valid: false, message: error.message || "导入参数不完整" };
-  }
-  const roles = Object.values(payload.speaker_map).map((item) => item.role);
-  if (roles.some((role) => !["user", "bot"].includes(role))) {
-    return { valid: false, message: "还有说话人没有选择身份" };
-  }
-  if (roles.filter((role) => role === "bot").length !== 1) {
-    return { valid: false, message: "必须恰好选择一个 Bot" };
-  }
-  if (!roles.includes("user")) return { valid: false, message: "至少需要一个用户说话人" };
-  if (!payload.user_id || !payload.bot_id) return { valid: false, message: "请填写目标用户 ID 和 Bot ID" };
-  if (payload.user_id === payload.bot_id) return { valid: false, message: "用户 ID 和 Bot ID 不能相同" };
-  if (!payload.user_name || !payload.bot_name) return { valid: false, message: "请填写用户稳定称呼和 Bot 人格称呼" };
-  if (!$("#historicalChatIdentityConfirmed")?.checked) {
-    return { valid: false, message: "最后请勾选身份确认，避免整批归属选反" };
-  }
-  const mapping = Object.entries(payload.speaker_map)
-    .map(([speaker, item]) => `${speaker}＝${item.role === "bot" ? "Bot" : "用户"}`)
-    .join("，");
-  return { valid: true, message: `身份检查通过：${mapping}` };
-}
-
-function updateHistoricalChatValidation() {
-  const result = historicalChatValidationMessage();
-  const box = $("#historicalChatValidation");
-  const start = $("#historicalChatStartBtn");
-  if (box) {
-    box.textContent = result.message;
-    box.classList.toggle("is-valid", result.valid);
-    box.classList.toggle("is-error", !result.valid);
-  }
-  if (start) start.disabled = !result.valid;
-  return result;
-}
-
-function prepareHistoricalChatImport() {
-  const validation = updateHistoricalChatValidation();
-  if (!validation.valid) {
-    showToast(validation.message, "error");
-    return;
-  }
-  let payload;
-  try {
-    payload = historicalChatImportPayload();
-  } catch (error) {
-    showToast(error.message || "导入参数不完整", "error");
-    return;
-  }
-  const mapping = Object.entries(payload.speaker_map)
-    .map(([speaker, item]) => `${speaker} → ${item.role === "bot" ? `Bot ${payload.bot_name}` : `用户 ${payload.user_name}`}`)
-    .join("；");
-  const stats = state.historicalChatPreview?.stats || {};
-  showInlineConfirmation({
-    host: "#conversationImportResult",
-    title: "开始整理历史对话",
-    message: `${mapping}。将归档 ${number(stats.message_count)} 条原始消息、整理 ${number(stats.candidate_segment_count)} 个片段，预计约 ${number(Number(stats.estimated_summary_calls || 0) + Number(stats.estimated_reconcile_calls || 0))} 次模型调用。执行前会自动备份数据库。`,
-    confirmLabel: "开始导入",
-    busyText: "正在建立历史档案...",
-    onConfirm: () => executeHistoricalChatImport(payload),
-  });
-}
-
-async function executeHistoricalChatImport(payload) {
-  const data = await apiPost("/conversation-import/start", payload);
-  const result = data.result || {};
-  const batch = result.batch || {};
-  state.historicalChatBatchId = batch.id || "";
-  clearConversationImportResult();
-  saveHistoricalChatIdentity(payload);
-  setHistoricalChatStep(3);
-  renderHistoricalChatStatus(result);
-  scheduleHistoricalChatPoll();
-  showToast("历史对话已进入后台整理队列");
-}
-
-async function loadRecentHistoricalChatBatch() {
-  const data = await apiGet("/conversation-import/status");
-  const batches = data.result?.batches || [];
-  if (!batches.length) {
-    showToast("还没有历史对话导入批次");
-    return;
-  }
-  await loadHistoricalChatBatch(batches[0].id || "");
-}
-
-async function refreshHistoricalChatStatus() {
-  if (!state.historicalChatBatchId) return;
-  const params = new URLSearchParams({
-    batch_id: state.historicalChatBatchId,
-    upgrade_legacy: "0",
-  });
-  const data = await apiGet(`/conversation-import/status?${params.toString()}`);
-  renderHistoricalChatStatus(data.result || {});
-  const finalStates = new Set(["completed", "completed_with_warnings", "rolled_back", "paused", "failed"]);
-  if (finalStates.has(data.result?.batch?.state)) stopHistoricalChatPoll();
-  return data.result || {};
-}
-
-function scheduleHistoricalChatPoll() {
-  stopHistoricalChatPoll();
-  state.historicalChatPollAttempts = 0;
-  state.historicalChatPollStartedAt = Date.now();
-  state.historicalChatPollTimer = window.setInterval(() => {
-    state.historicalChatPollAttempts += 1;
-    const elapsed = Date.now() - state.historicalChatPollStartedAt;
-    if (state.historicalChatPollAttempts > 120 || elapsed > 10 * 60 * 1000) {
-      stopHistoricalChatPoll();
-      showToast("历史导入轮询已达到上限，请手动刷新任务状态", "error");
-      return;
-    }
-    refreshHistoricalChatStatus().catch(() => stopHistoricalChatPoll());
-  }, 3000);
-}
-
-function stopHistoricalChatPoll() {
-  if (state.historicalChatPollTimer) window.clearInterval(state.historicalChatPollTimer);
-  state.historicalChatPollTimer = 0;
-  state.historicalChatPollStartedAt = 0;
-}
-
-function historicalChatSegmentStatusLabel(value) {
-  return {
-    pending: "待整理",
-    processing: "处理中",
-    retry: "等待重试",
-    completed: "已生成记忆",
-    archived_only: "仅保留原文",
-    failed: "失败",
-  }[value] || value;
-}
-
-function historicalChatRebindContexts(batch) {
-  return historicalChatPrivateContexts().filter((context) => !(
-    context.target_id === String(batch?.user_id || "")
-    && context.session_id === String(batch?.session_id || "")
-    && context.bot_id === String(batch?.bot_id || "")
-  ));
-}
-
-function historicalChatRebindPanel(batch) {
-  if (!["completed", "completed_with_warnings"].includes(batch?.state)) return "";
-  const contexts = historicalChatRebindContexts(batch);
-  if (!contexts.length) return "";
-  return `
-    <details class="chat-import-rebind">
-      <summary>归属不对？修正到已有私聊</summary>
-      <div>
-        <label for="historicalChatRebindContext">目标私聊窗口
-          <select id="historicalChatRebindContext">
-            <option value="">请选择已有私聊</option>
-            ${contexts.map((context) => `<option value="${escapeHtml(context.context_id)}">${escapeHtml(historicalChatContextLabel(context))}</option>`).join("")}
-          </select>
-        </label>
-        <p>升级前已完成的批次也可修正；仅调整当前批次归属，不重新生成记忆，也不影响其他批次。</p>
-        <button id="historicalChatRebindBtn" class="subtle" type="button" disabled>修正本批归属</button>
-      </div>
-    </details>
-  `;
-}
-
-function updateHistoricalChatRebindButton() {
-  const button = $("#historicalChatRebindBtn");
-  if (button) button.disabled = !$("#historicalChatRebindContext")?.value;
-}
-
-function prepareHistoricalChatRebind() {
-  const batchId = state.historicalChatBatchId;
-  const selectedId = String($("#historicalChatRebindContext")?.value || "");
-  const context = historicalChatPrivateContexts().find((item) => item.context_id === selectedId);
-  if (!batchId || !context) {
-    showToast("请先选择目标私聊窗口", "error");
-    return;
-  }
-  showInlineConfirmation({
-    host: "#conversationImportResult",
-    title: "修正本批记忆归属",
-    message: `将当前导入批次合并到 ${historicalChatContextLabel(context)}。不会重新调用模型，也不会移动其他记忆。`,
-    confirmLabel: "确认修正",
-    busyText: "正在修正本批归属...",
-    onConfirm: () => executeHistoricalChatRebind(context),
-  });
-}
-
-async function executeHistoricalChatRebind(context) {
-  const data = await apiPost("/conversation-import/rebind", {
-    batch_id: state.historicalChatBatchId,
-    user_id: context.target_id,
-    user_name: context.display_name || "",
-    session_id: context.session_id,
-    platform: context.session_id.includes(":") ? context.session_id.split(":", 1)[0] : "",
-    bot_id: context.bot_id,
-  });
-  await refreshAll();
-  await refreshHistoricalChatStatus();
-  const relationshipStatus = data.result?.relationship_observations?.status || "";
-  const relationshipNeedsReview = ["failed", "unsupported", "completed_with_warnings"].includes(relationshipStatus);
-  showToast(
-    relationshipNeedsReview
-      ? "记忆已合并；关系候选需要人工核对"
-      : "本批记忆已合并到目标私聊",
-    relationshipNeedsReview ? "warning" : "success",
-  );
-}
-
-function renderHistoricalChatStatus(result) {
-  let box = $("#historicalChatStatus");
-  if (!box) {
-    const panel = $("#historicalChatPanel");
-    if (!panel) return;
-    panel.hidden = false;
-    panel.innerHTML = `
-      <div class="chat-import-section-head">
-        <span><b>当前历史对话任务</b><small>可修正旧批次归属、继续任务或整批回滚</small></span>
-        <button id="historicalChatNewImportBtn" class="subtle" type="button">导入另一份记录</button>
-      </div>
-      <div id="historicalChatStatus"></div>
-    `;
-    $("#historicalChatNewImportBtn")?.addEventListener("click", resetHistoricalChatImportView);
-    box = $("#historicalChatStatus");
-  }
-  const batch = result.batch || {};
-  const total = Number(batch.total_segments || 0);
-  const completed = Number(batch.completed_segments || 0);
-  const segmentProgress = total > 0 ? Math.min(1, completed / total) : 0;
-  const statusCounts = result.segment_status || {};
-  const memoryCounts = batch.stats?.memory_counts || {};
-  const recentSegments = Array.isArray(result.recent_segments) ? result.recent_segments : [];
-  const errorSegments = recentSegments.filter((item) => item.error);
-  const stateLabel = {
-    prepared: "已准备", running: "整理中", reconciling: "跨片段去重整理中", enriching: "正在补充详细回忆", indexing: "正在建立向量索引", paused: "已暂停", failed: "失败",
-    completed: "已完成", completed_with_warnings: "完成但有警告", rolled_back: "已回滚",
-  }[batch.state] || batch.state || "未知";
-  const isFinished = ["completed", "completed_with_warnings"].includes(batch.state);
-  const progress = isFinished
-    ? 100
-    : batch.state === "indexing"
-      ? 94
-      : batch.state === "enriching"
-        ? 86
-      : batch.state === "reconciling"
-        ? 78
-        : Math.round(segmentProgress * 70);
-  const identityLinks = batch.stats?.identity_links || {};
-  const identityRebind = batch.stats?.identity_rebind || {};
-  const relationshipRebind = batch.stats?.relationship_observation_rebind || {};
-  const summaryPerspective = batch.stats?.summary_perspective || {};
-  const detailQuality = batch.stats?.detail_quality || {};
-  showHistoricalChatOutput(true);
-  setHistoricalChatStep(3, isFinished);
-  const stageOrder = [
-    { key: "archive", label: "原文归档", done: Boolean(batch.id), active: false },
-    { key: "segments", label: "片段整理", done: total > 0 && completed >= total, active: batch.state === "running" },
-    { key: "reconcile", label: "跨片段去重", done: ["enriching", "indexing", "completed", "completed_with_warnings"].includes(batch.state), active: batch.state === "reconciling" },
-    { key: "detail", label: "细节补全", done: Number(detailQuality.version || 0) > 0, active: batch.state === "enriching" },
-    { key: "embedding", label: "向量收尾", done: isFinished, active: batch.state === "indexing" },
-  ];
-  box.innerHTML = `
-    <div class="chat-import-progress">
-      <div class="chat-import-progress-head">
-        <span><b>${escapeHtml(stateLabel)}</b><small>批次 ${escapeHtml(shortId(batch.id))}</small></span>
-        <strong>${progress}%</strong>
-      </div>
-      <progress max="100" value="${progress}" aria-label="历史对话整理进度 ${progress}%"></progress>
-      <div class="chat-import-stage-track">
-        ${stageOrder.map((item) => `<span class="${item.done ? "is-done" : ""} ${item.active ? "is-active" : ""}"><i></i>${escapeHtml(item.label)}</span>`).join("")}
-      </div>
-      <div class="chat-import-status-summary">
-        <span><b>${number(completed)}/${number(total)}</b><small>已整理片段</small></span>
-        <span><b>${number(batch.stats?.message_count || 0)}</b><small>永久原始消息</small></span>
-        <span><b>${number(memoryCounts.total ?? batch.summary_memory_count ?? 0)}</b><small>本批正式记忆</small></span>
-        <span><b>${number(batch.relationship_observation_count)}</b><small>关系待确认</small></span>
-      </div>
-      ${Object.keys(statusCounts).length ? `
-        <div class="chat-import-status-chips">
-          ${Object.entries(statusCounts).map(([key, value]) => `<span data-status="${escapeHtml(key)}">${escapeHtml(historicalChatSegmentStatusLabel(key))} ${number(value)}</span>`).join("")}
-        </div>
-      ` : ""}
-      ${memoryCounts.total != null ? `
-        <div class="chat-import-memory-breakdown">
-          <b>生成结果</b>
-          <span>片段回忆 ${number(memoryCounts.conversation_summary)}</span>
-          <span>重要事件 ${number(memoryCounts.important_event)}</span>
-          <span>日摘要 ${number(memoryCounts.daily_digest)}</span>
-          <span>稳定事实 ${number(memoryCounts.stable_fact)}</span>
-          <span>相处经历摘要 ${number(memoryCounts.relationship_phase_summary)}</span>
-        </div>
-      ` : ""}
-      ${batch.stats?.embedding?.enabled ? `<small class="chat-import-embedding-note">向量索引 ${number(batch.stats.embedding.indexed)}/${number(batch.stats.embedding.eligible)} · ${escapeHtml(batch.stats.embedding.status || "处理中")}</small>` : ""}
-      ${identityRebind.to ? `<div class="chat-import-callout is-safe"><b>本批归属已修正</b><span>已合并到 ${escapeHtml(identityRebind.to.user_name || identityRebind.to.user_id || "目标用户")} 的私聊窗口，不影响其他批次和现有记忆。</span></div>` : ""}
-      ${["failed", "unsupported", "completed_with_warnings"].includes(relationshipRebind.status) ? `<div class="chat-import-callout is-warning"><b>关系候选需人工核对</b><span>${escapeHtml(relationshipRebind.message || "记忆归属已修正，但陪伴插件中的关系候选未完全自动移动。")}</span></div>` : ""}
-      ${Number(identityLinks.version || 0) > 0 ? `<div class="chat-import-callout is-safe"><b>私聊归属已统一</b><span>本批记忆已合并到用户 ${escapeHtml(identityLinks.target_user_id || batch.user_id || "-")} 的现有私聊窗口${Number(identityLinks.repaired_entities || 0) > 0 ? `，修复 ${number(identityLinks.repaired_entities)} 条实体关联` : ""}。</span></div>` : ""}
-      ${Number(summaryPerspective.version || 0) > 0 ? `<div class="chat-import-callout is-safe"><b>记忆视角已校正</b><span>可召回正文统一使用明确称呼的第三人称摘要，不会把用户的“我”误认成 Bot。</span></div>` : ""}
-      ${Number(detailQuality.version || 0) > 0 ? `<div class="chat-import-callout is-safe"><b>详细回忆已整理</b><span>片段回忆 ${number(detailQuality.conversation_summaries_enriched ?? detailQuality.conversation_summaries ?? batch.summary_memory_count)}/${number(detailQuality.conversation_summaries ?? batch.summary_memory_count)}，日摘要 ${number(detailQuality.daily_digests_enriched ?? detailQuality.daily_digests ?? memoryCounts.daily_digest)}/${number(detailQuality.daily_digests ?? memoryCounts.daily_digest)}；事件与稳定事实继续保持原子化，避免重复和混淆。</span></div>` : ""}
-      ${batch.error ? `<div class="chat-import-callout is-warning"><b>任务提示</b><span>${escapeHtml(batch.error)}</span></div>` : ""}
-      ${errorSegments.length ? `
-        <details class="chat-import-error-details">
-          <summary>查看最近失败片段（${number(errorSegments.length)}）</summary>
-          ${errorSegments.map((item) => `<p><b>片段 ${number(Number(item.segment_index || 0) + 1)}</b><span>${escapeHtml(item.error)}</span></p>`).join("")}
-        </details>
-      ` : ""}
-      ${isFinished ? `<div class="chat-import-callout is-safe"><b>可以开始使用了</b><span>长期记忆已写入；关系候选仍需在陪伴插件关系网页人工确认。</span></div>` : ""}
-      ${historicalChatRebindPanel(batch)}
-      <div class="chat-import-primary-actions">
-        ${batch.state === "running" ? '<button id="historicalChatPauseBtn" type="button">暂停</button>' : ""}
-        ${["paused", "failed", "prepared"].includes(batch.state) ? '<button id="historicalChatResumeBtn" type="button">恢复</button>' : ""}
-        ${!["rolled_back"].includes(batch.state) ? '<button id="historicalChatRefreshBtn" class="subtle" type="button">立即刷新</button>' : ""}
-        ${batch.state !== "rolled_back" ? '<button id="historicalChatRollbackBtn" class="danger subtle" type="button">整批回滚</button>' : ""}
-      </div>
-    </div>
-  `;
-  $("#historicalChatPauseBtn")?.addEventListener("click", () => withBusy("正在暂停...", pauseHistoricalChatImport));
-  $("#historicalChatResumeBtn")?.addEventListener("click", () => withBusy("正在恢复...", resumeHistoricalChatImport));
-  $("#historicalChatRefreshBtn")?.addEventListener("click", () => withButton($("#historicalChatRefreshBtn"), "刷新中", refreshHistoricalChatStatus));
-  $("#historicalChatRollbackBtn")?.addEventListener("click", prepareHistoricalChatRollback);
-  $("#historicalChatRebindContext")?.addEventListener("change", updateHistoricalChatRebindButton);
-  $("#historicalChatRebindBtn")?.addEventListener("click", prepareHistoricalChatRebind);
-}
-
-function resetHistoricalChatImportView() {
-  stopHistoricalChatPoll();
-  state.historicalChatPreview = null;
-  state.historicalChatPreviewSource = "";
-  state.historicalChatBatchId = "";
-  state.historicalChatTargetContextId = "";
-  clearConversationImportResult();
-  renderHistoricalChatPreview(null);
-  setHistoricalChatStep(0);
-  showHistoricalChatOutput(false);
-  document.querySelector(`[data-import-source="${conversationImportSource()}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-}
-
-async function pauseHistoricalChatImport() {
-  const data = await apiPost("/conversation-import/pause", { batch_id: state.historicalChatBatchId });
-  renderHistoricalChatStatus(data.result || {});
-  stopHistoricalChatPoll();
-  showToast("导入将在当前片段完成后暂停");
-}
-
-async function resumeHistoricalChatImport() {
-  const data = await apiPost("/conversation-import/resume", { batch_id: state.historicalChatBatchId });
-  renderHistoricalChatStatus(data.result || {});
-  scheduleHistoricalChatPoll();
-  showToast("历史对话整理已恢复");
-}
-
-function prepareHistoricalChatRollback() {
-  showInlineConfirmation({
-    host: "#conversationImportResult",
-    title: "回滚历史对话导入",
-    message: "将删除该批次写入的时间线、片段记忆、重要事件、向量和关系网待确认观察；其它记忆不受影响。",
-    confirmLabel: "确认回滚",
-    busyText: "正在整批回滚...",
-    dangerous: true,
-    onConfirm: rollbackHistoricalChatImport,
-  });
-}
-
-async function rollbackHistoricalChatImport() {
-  const data = await apiPost("/conversation-import/rollback", { batch_id: state.historicalChatBatchId });
-  stopHistoricalChatPoll();
-  await refreshAll();
-  showArchiveResult(data.result || {}, "historical-chat-rollback", "#conversationImportResult");
-  await refreshHistoricalChatStatus();
-  showToast("历史对话导入已回滚");
-}
-
-async function repairLivingMemoryContent() {
-  const path = livingMemoryPathValue();
-  const data = await apiPost("/maintenance/repair_livingmemory_content", { path });
-  await refreshAll();
-  showArchiveResult(data.result, "repair");
-  showToast(`已修复 ${data.result?.updated || 0} 条 LivingMemory 内容`);
-}
-
-async function clearAllMemoryData() {
-  const box = $("#importResult");
-  const warning = "这会清空全部记忆、权限规则、关系、时间线、身份、注入日志和导入批次。执行前会自动备份数据库。";
-  if (!box) return;
-  box.hidden = false;
-  box.innerHTML = `
-    <div class="clear-confirm">
-      <b>确认清空全部记忆</b>
-      <p>${escapeHtml(warning)}</p>
-      <input id="clearAllConfirmText" type="text" placeholder="输入 清空 后执行" autocomplete="off" />
-      <div class="inline-actions">
-        <button id="executeClearAllMemoryBtn" class="danger" type="button" disabled>执行清空</button>
-        <button id="cancelClearAllMemoryBtn" type="button">取消</button>
-      </div>
-    </div>
-  `;
-  const input = $("#clearAllConfirmText");
-  const execute = $("#executeClearAllMemoryBtn");
-  const cancel = $("#cancelClearAllMemoryBtn");
-  const update = () => {
-    execute.disabled = input.value.trim() !== "清空";
-  };
-  input.addEventListener("input", update);
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !execute.disabled) {
-      withBusy("正在清空全部记忆...", executeClearAllMemoryData);
-    }
-  });
-  execute.addEventListener("click", () => withBusy("正在清空全部记忆...", executeClearAllMemoryData));
-  cancel.addEventListener("click", () => {
-    box.innerHTML = "";
-    showToast("已取消清空操作");
-  });
-  input.focus();
-  showToast("请在下方输入“清空”确认");
-}
-
-async function executeClearAllMemoryData() {
-  const confirmText = $("#clearAllConfirmText")?.value.trim();
-  if (confirmText !== "清空") {
-    showToast("请输入“清空”后再执行", "error");
-    return;
-  }
-  const data = await apiPost("/maintenance/clear_all", { confirm: "清空" });
-  state.activeBucketId = "all";
-  clearDetail();
-  await refreshAll();
-  showArchiveResult(data.result);
-  showToast("全部记忆已清空");
-}
-
-function scopedClearPayload(scope) {
-  const bucket = activeBucket();
-  const requiredScope = scope === "group_member" ? "group" : scope;
-  if (!bucket || bucket.id === "all" || bucket.scope !== requiredScope || !bucket.target_id) return null;
-  if (scope === "group" || scope === "group_member") {
-    const groupId = bucket.group_id || bucket.target_id;
-    if (scope === "group_member") {
-      const userId = String($("#clearGroupMemberUserId")?.value || "").trim();
-      if (!userId) return null;
-      return {
-        target_type: "group_member",
-        group_id: groupId,
-        user_id: userId,
-        label: `${bucket.label} 中的用户 ${userId}`,
-      };
-    }
-    return {
-      target_type: "group",
-      group_id: groupId,
-      label: bucket.label,
-    };
-  }
-  return {
-    target_type: "private",
-    user_id: bucket.target_id,
-    label: bucket.label,
-  };
-}
-
-function clearScopeCountsText(counts = {}) {
-  const labels = {
-    memories: "长期记忆",
-    timeline: "时间线",
-    relationship_edges: "关系边",
-    knowledge_nodes: "图谱节点",
-    knowledge_edges: "图谱边",
-    injection_logs: "注入日志",
-    summary_failures: "总结失败记录",
-    cross_window_threads: "跨窗口线程",
-  };
-  return Object.entries(labels)
-    .map(([key, label]) => `${label} ${Number(counts[key] || 0)}`)
-    .join(" / ");
-}
-
-function showScopedClearConfirm(payload, counts = {}) {
-  const drawer = $("#detailDrawer");
-  if (!drawer) return;
-  drawer.className = "detail-drawer";
-  drawer.innerHTML = `
-    <div class="clear-confirm scoped-clear-confirm">
-      <b>确认清空范围记忆</b>
-      <p>将清空：<strong>${escapeHtml(payload.label || "当前范围")}</strong></p>
-      <p class="scoped-clear-counts">${escapeHtml(clearScopeCountsText(counts))}</p>
-      <input id="clearScopeConfirmText" type="text" placeholder="输入 清空 后执行" autocomplete="off" />
-      <div class="inline-actions">
-        <button id="executeClearScopeMemoryBtn" class="danger" type="button" disabled>执行清空</button>
-        <button id="cancelClearScopeMemoryBtn" type="button">取消</button>
-      </div>
-    </div>
-  `;
-  const input = $("#clearScopeConfirmText");
-  const execute = $("#executeClearScopeMemoryBtn");
-  const cancel = $("#cancelClearScopeMemoryBtn");
-  const update = () => {
-    execute.disabled = input.value.trim() !== "清空";
-  };
-  input.addEventListener("input", update);
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !execute.disabled) {
-      withBusy("正在清空范围记忆...", () => executeScopedClearMemory(payload));
-    }
-  });
-  execute.addEventListener("click", () => withBusy("正在清空范围记忆...", () => executeScopedClearMemory(payload)));
-  cancel.addEventListener("click", () => {
-    clearDetail();
-    showToast("已取消清空操作");
-  });
-  input.focus();
-  showToast("请在右侧输入“清空”确认");
-}
-
-async function executeScopedClearMemory(payload) {
-  const confirmText = $("#clearScopeConfirmText")?.value.trim();
-  if (confirmText !== "清空") {
-    showToast("请输入“清空”后再执行", "error");
-    return;
-  }
-  const data = await apiPost("/maintenance/clear_scope", { ...payload, confirm: "清空" });
-  state.activeBucketId = "all";
-  await refreshAll();
-  showGenericDetail("范围清理结果", data.result);
-  showToast("范围记忆已清空");
-}
-
-async function clearCurrentScopedMemory(scope) {
-  const payload = scopedClearPayload(scope);
-  if (!payload) {
-    const message = scope === "group_member" ? "请先选择具体群聊并填写群成员 QQ" : `请先选择具体${scope === "group" ? "群聊" : "私聊用户"}`;
-    showToast(message, "error");
-    return;
-  }
-  const preview = await apiPost("/maintenance/clear_scope", { ...payload, preview: true });
-  const counts = preview.result?.counts || {};
-  const total = Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0);
-  if (total <= 0) {
-    showToast("这个范围内没有可清理的数据");
-    return;
-  }
-  showScopedClearConfirm(payload, counts);
-}
-
-async function previewImport() {
-  const path = livingMemoryPathValue();
-  const params = new URLSearchParams();
-  if (path) params.set("path", path);
-  const data = await apiGet(`/import/livingmemory/preview?${params.toString()}`);
-  showArchiveResult(data.report, "preview");
-  showToast("预览已生成");
-}
-
-async function runImport() {
-  const path = livingMemoryPathValue();
-  showInlineConfirmation({
-    host: "#importResult",
-    title: "导入 LivingMemory",
-    message: path
-      ? `将从 ${path} 导入完整摘要，跳过派生碎片；执行前会自动备份当前数据库。`
-      : "将从自动发现的 LivingMemory 数据库导入完整摘要，跳过派生碎片；执行前会自动备份当前数据库。",
-    confirmLabel: "执行导入",
-    busyText: "正在导入 LivingMemory...",
-    onConfirm: () => executeLivingMemoryImport(path),
-  });
-}
-
-async function executeLivingMemoryImport(path) {
-  const data = await apiPost("/import/livingmemory/run", { path });
-  await refreshAll();
-  showArchiveResult(data.result, "import");
-  showToast("导入已完成");
-}
-
-function renderMemoryAuditBatch(batch) {
-  const host = $("#memoryAuditResult");
-  if (!host) return;
-  state.memoryAuditBatch = batch && typeof batch === "object" ? batch : null;
-  if (!state.memoryAuditBatch) {
-    host.innerHTML = '<div class="empty-state">尚未读取审计批次。</div>';
-    return;
-  }
-  const items = Array.isArray(batch.items) ? batch.items : [];
-  const status = String(batch.status || "unknown");
-  host.innerHTML = `
-    <div class="memory-audit-summary">
-      <span><em>批次</em><strong>${escapeHtml(batch.batch_id || "-")}</strong></span>
-      <span><em>状态</em><strong>${escapeHtml(status)}</strong></span>
-      <span><em>候选</em><strong>${escapeHtml(batch.candidate_count || 0)}</strong></span>
-      <span><em>建议</em><strong>${escapeHtml(items.length)}</strong></span>
-    </div>
-    ${items.length ? `<div class="memory-audit-items">${items.map((item) => `
-      <article>
-        <div><b>${escapeHtml(item.action === "archive" ? "建议归档" : "建议修正")}</b><code>${escapeHtml(shortId(item.memory_id || ""))}</code></div>
-        <p>${escapeHtml(item.reason || "未提供原因")}</p>
-        ${item.proposed_content ? `<small>${escapeHtml(compact(item.proposed_content, ""))}</small>` : ""}
-      </article>
-    `).join("")}</div>` : '<div class="empty-state">该批次没有需要修改的建议。</div>'}
-    <div class="inline-actions memory-audit-result-actions">
-      ${status === "preview" ? '<button data-memory-audit-action="apply" class="danger subtle" type="button">应用此批次</button>' : ""}
-      ${["applied", "partial"].includes(status) ? '<button data-memory-audit-action="rollback" class="danger subtle" type="button">回滚此批次</button>' : ""}
-    </div>
-  `;
-  host.querySelector('[data-memory-audit-action="apply"]')?.addEventListener("click", () => confirmMemoryAuditAction("apply"));
-  host.querySelector('[data-memory-audit-action="rollback"]')?.addEventListener("click", () => confirmMemoryAuditAction("rollback"));
-}
-
-async function previewMemoryAudit() {
-  const limit = Math.max(0, Math.min(100, Number($("#memoryAuditLimit")?.value || 0)));
-  const data = await apiPost("/maintenance/audit/preview", { limit });
-  const batch = data.result || {};
-  if ($("#memoryAuditBatchId")) $("#memoryAuditBatchId").value = batch.batch_id || "";
-  renderMemoryAuditBatch(batch);
-  showToast("审计预览已生成");
-}
-
-async function loadMemoryAuditStatus() {
-  const batchId = String($("#memoryAuditBatchId")?.value || "").trim();
-  if (!batchId) throw new Error("请先填写审计批次 ID");
-  const data = await apiGet(`/maintenance/audit/status?batch_id=${encodeURIComponent(batchId)}`);
-  renderMemoryAuditBatch(data.result || {});
-}
-
-function confirmMemoryAuditAction(action) {
-  const batch = state.memoryAuditBatch;
-  if (!batch?.batch_id) return;
-  const rollback = action === "rollback";
-  showInlineConfirmation({
-    host: "#memoryAuditResult",
-    title: rollback ? "回滚记忆审计" : "应用记忆审计",
-    message: rollback
-      ? "将按该批次保存的变更前快照恢复记录。执行前会再次备份当前数据库。"
-      : `将应用 ${Array.isArray(batch.items) ? batch.items.length : 0} 条证据约束建议。执行前会自动备份数据库。`,
-    confirmLabel: rollback ? "确认回滚" : "确认应用",
-    busyText: rollback ? "正在回滚审计..." : "正在应用审计...",
-    dangerous: true,
-    onConfirm: () => executeMemoryAuditAction(action, batch.batch_id),
-    onCancel: () => renderMemoryAuditBatch(batch),
-  });
-}
-
-async function executeMemoryAuditAction(action, batchId) {
-  const endpoint = action === "rollback" ? "/maintenance/audit/rollback" : "/maintenance/audit/apply";
-  const data = await apiPost(endpoint, { batch_id: batchId, confirm: "确认" });
-  renderMemoryAuditBatch(data.result || {});
-  await loadStats();
-  showToast(action === "rollback" ? "审计批次已回滚" : "审计批次已应用");
-}
-
-async function refreshAll() {
-  await loadCompanionAvailability();
-  await loadStats();
-  const bucketsLoaded = await loadBuckets();
-  if (!bucketsLoaded) return;
-  await loadActiveView();
-}
-
-function bindActions() {
-  bindArchiveJumpButtons(document);
-  const stage = document.querySelector(".projection-stage");
-  const layoutButtons = $$(".overview-layout-option");
-  layoutButtons.forEach((button, index) => {
-    button.addEventListener("click", () => setOverviewLayout(button.dataset.overviewLayout));
-    button.addEventListener("keydown", (event) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      let nextIndex = index;
-      if (event.key === "ArrowLeft") nextIndex = (index - 1 + layoutButtons.length) % layoutButtons.length;
-      if (event.key === "ArrowRight") nextIndex = (index + 1) % layoutButtons.length;
-      if (event.key === "Home") nextIndex = 0;
-      if (event.key === "End") nextIndex = layoutButtons.length - 1;
-      const next = layoutButtons[nextIndex];
-      setOverviewLayout(next?.dataset.overviewLayout);
-      next?.focus();
-    });
-  });
-  $("#standardOverview")?.addEventListener("click", (event) => {
-    const button = event.target.closest("button[data-overview-view]");
-    if (!button || !$("#standardOverview").contains(button)) return;
-    const view = button.dataset.overviewView;
-    if (!VIEWS[view]) return;
-    if (button.dataset.userMemoryFilter) state.userMemoryFilter = button.dataset.userMemoryFilter;
-    const bucketId = button.dataset.overviewBucket || "";
-    if (bucketId && state.buckets.some((bucket) => bucket.id === bucketId)) {
-      state.activeBucketId = bucketId;
-      void openView(view, { preserveBucket: true });
-      return;
-    }
-    void openView(view);
-  });
-  $$(".filmstrip").forEach((strip) => {
-    const style = strip.getAttribute("style") || "";
-    const ang = parseFloat((style.match(/--a:\s*(-?[\d.]+)deg/) || [0,0])[1]);
-    const off = parseFloat((style.match(/--off:\s*(-?[\d.]+)px/) || [0,0])[1]);
-    const initialAxis = parseFloat((style.match(/--tx:\s*(-?[\d.]+)px/) || [0,0])[1]);
-    const a   = ang * Math.PI / 180;
-    const label = strip.querySelector(".strip-label");
-    let baseAxisOffset = 0;
-    let labelBaseShift = 0;
-    const measureStrip = () => {
-      const r = stage.getBoundingClientRect();
-      const s = strip.getBoundingClientRect();
-      const cx = s.left + s.width / 2 - r.left - r.width / 2;
-      const cy = s.top + s.height / 2 - r.top - r.height / 2;
-      baseAxisOffset = cx * Math.cos(a) + cy * Math.sin(a);
-      const labelCenter = label ? label.offsetLeft + label.offsetWidth / 2 : strip.clientWidth / 2;
-      labelBaseShift = strip.clientWidth / 2 - labelCenter;
-    };
-    measureStrip();
-    const setStripTransform = (offset, axis = initialAxis, duration = ".86s") => {
-      strip.style.transition = `transform ${duration} cubic-bezier(.16,.72,.18,1)`;
-      strip.style.transform = `rotate(${ang}deg) translateY(${offset}px) translateX(${axis}px)`;
-    };
-    strip.addEventListener("mouseenter", measureStrip);
-    strip.addEventListener("mousemove", (e) => {
-      const r = stage.getBoundingClientRect();
-      const dx = e.clientX - r.left - r.width/2;
-      const dy = e.clientY - r.top  - r.height/2;
-      // 仅沿胶卷轴向移动，并把胶卷标签带到鼠标投影位置。
-      const raw = dx * Math.cos(a) + dy * Math.sin(a) - baseAxisOffset;
-      const axis = initialAxis + raw + labelBaseShift;
-      setStripTransform(off, axis, ".86s");
-    });
-    strip.addEventListener("mouseleave", () => {
-      strip.style.transition = "transform .95s cubic-bezier(.18,.88,.22,1)";
-      strip.style.transform  = `rotate(${ang}deg) translateY(${off}px) translateX(${initialAxis}px)`;
-    });
-    strip.addEventListener("click", () => {
-      if (strip.dataset.userMemoryFilter) state.userMemoryFilter = strip.dataset.userMemoryFilter;
-      openView(strip.dataset.view);
-    });
-  });
-  $("#backHomeBtn").addEventListener("click", returnHome);
-  $("#refreshBtn").addEventListener("click", () => playRailRefreshTransition(refreshAll));
-  $("#loadActiveBtn").addEventListener("click", () => withBusy("正在重载当前帧...", loadActiveView));
-  $("#clearTargetBtn").addEventListener("click", () => {
-    if (state.activeView === "review") {
-      selectPersonalDate(todayKey());
-    } else if (currentRailScope()) {
-      selectBucket("all");
-    } else if (secondaryNavItems(state.activeView).length) {
-      selectSecondaryNav(defaultSecondaryNav(state.activeView));
-    } else {
-      selectBucket("all");
-    }
-  });
-  $("#runSearchBtn").addEventListener("click", runSearch);
-  $$('[data-user-memory-filter]').forEach((button) => {
-    if (!button.closest('#view-relations')) return;
-    button.addEventListener('click', () => selectUserMemoryFilter(button.dataset.userMemoryFilter));
-  });
-  $("#microscopeContext")?.addEventListener("change", (event) => {
-    state.microscopeBucketId = event.currentTarget.value || "all";
-    updateMicroscopeContextMeta();
-    invalidateMicroscopeSearch("检索范围已切换，请重新检索。");
-    $("#searchQuery")?.focus();
-  });
-  $("#searchQuery")?.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
-    event.preventDefault();
-    const button = $("#runSearchBtn");
-    if (button && !button.disabled) runSearch();
-  });
-  $("#searchQuery")?.addEventListener("input", () => {
-    invalidateMicroscopeSearch("检索内容已修改，请重新检索。");
-  });
-  $("#maintenanceBtn").addEventListener("click", () => withBusy("正在运行维护...", runMaintenance));
-  $("#operationsDiagnosticsBtn").addEventListener("click", () => withBusy("正在生成运维诊断...", runOperationsDiagnostics));
-  $("#memoryAuditPreviewBtn")?.addEventListener("click", () => withBusy("正在生成记忆审计预览...", previewMemoryAudit));
-  $("#memoryAuditStatusBtn")?.addEventListener("click", () => withBusy("正在读取审计批次...", loadMemoryAuditStatus));
-  $$('[data-operation-preset]').forEach((button) => {
-    button.addEventListener("click", () => withBusy("正在应用运行预设...", () => applyOperationPreset(button.dataset.operationPreset)));
-  });
-  $("#portableExportBtn").addEventListener("click", () => withBusy("正在导出可移植档案...", exportPortableArchive));
-  $("#portablePreviewBtn").addEventListener("click", () => withBusy("正在读取可移植档案...", previewPortableArchive));
-  $("#portableImportBtn").addEventListener("click", () => withBusy("正在导入可移植档案...", importPortableArchive));
-  const conversationImportTabs = $$('[data-import-source-tab]');
-  conversationImportTabs.forEach((button, index) => {
-    button.addEventListener("click", async () => {
-      try {
-        await selectConversationImportSource(button.dataset.importSourceTab);
-      } catch (error) {
-        showToast(error.message || "切换导入来源失败", "error");
-      }
-    });
-    button.addEventListener("keydown", (event) => {
-      if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
-      event.preventDefault();
-      const offset = event.key === "ArrowRight" ? 1 : -1;
-      const next = conversationImportTabs[(index + offset + conversationImportTabs.length) % conversationImportTabs.length];
-      next?.focus();
-      next?.click();
-    });
-  });
-  $("#qqHistoryCapabilityBtn")?.addEventListener("click", (event) => withButton(event.currentTarget, "检测中", () => loadQQHistoryCapabilities(true)));
-  $("#qqHistoryPreviewBtn")?.addEventListener("click", () => withBusy("正在读取 QQ 历史...", previewQQHistoryImport));
-  $("#historicalChatRecentRefreshBtn")?.addEventListener("click", (event) => withButton(event.currentTarget, "刷新中", loadHistoricalChatBatchList));
-  $$("#qqHistoryPlatform, #qqHistoryUserId, #qqHistoryStartAt, #qqHistoryEndAt").forEach((control) => {
-    control.addEventListener("change", updateQQHistoryValidation);
-    control.addEventListener("input", updateQQHistoryValidation);
-  });
-  $("#qqHistoryUserId")?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !$("#qqHistoryPreviewBtn")?.disabled) {
-      event.preventDefault();
-      $("#qqHistoryPreviewBtn")?.click();
-    }
-  });
-  $("#historicalChatPreviewBtn")?.addEventListener("click", () => withBusy("正在解析历史对话...", previewHistoricalChatImport));
-  $("#historicalChatRecentTopBtn")?.addEventListener("click", () => withBusy("正在读取最近任务...", loadRecentHistoricalChatBatch));
-  $("#historicalChatFile")?.addEventListener("change", (event) => selectHistoricalChatFile(event.target.files?.[0]));
-  $("#historicalChatBaseYear")?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !$("#historicalChatPreviewBtn")?.disabled) {
-      event.preventDefault();
-      $("#historicalChatPreviewBtn")?.click();
-    }
-  });
-  const historicalDropzone = $("#historicalChatDropzone");
-  historicalDropzone?.addEventListener("dragover", (event) => {
-    event.preventDefault();
-    historicalDropzone.classList.add("is-dragging");
-  });
-  historicalDropzone?.addEventListener("dragleave", () => historicalDropzone.classList.remove("is-dragging"));
-  historicalDropzone?.addEventListener("drop", (event) => {
-    event.preventDefault();
-    historicalDropzone.classList.remove("is-dragging");
-    selectHistoricalChatFile(event.dataTransfer?.files?.[0]);
-  });
-  historicalDropzone?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      $("#historicalChatFile")?.click();
-    }
-  });
-  $("#repairLivingMemoryBtn").addEventListener("click", () => withBusy("正在修复 LivingMemory 内容...", repairLivingMemoryContent));
-  $("#clearAllMemoryBtn").addEventListener("click", clearAllMemoryData);
-  $("#clearCurrentGroupMemoryBtn")?.addEventListener("click", () => withBusy("正在预览范围清理...", () => clearCurrentScopedMemory("group")));
-  $("#clearGroupMemberMemoryBtn")?.addEventListener("click", () => withBusy("正在预览群成员记忆清理...", () => clearCurrentScopedMemory("group_member")));
-  $("#clearCurrentPrivateMemoryBtn")?.addEventListener("click", () => withBusy("正在预览范围清理...", () => clearCurrentScopedMemory("private")));
-  $("#previewImportBtn").addEventListener("click", () => withBusy("正在扫描 LivingMemory...", previewImport));
-  $("#runImportBtn").addEventListener("click", () => withBusy("正在导入 LivingMemory...", runImport));
-  $("#globalSearch").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") loadActiveView();
-  });
-  $("#bucketList").addEventListener("scroll", requestRailCoverflow, { passive: true });
-  $("#bucketList").addEventListener("pointermove", requestRailCoverflow, { passive: true });
-  window.addEventListener("resize", requestRailCoverflow);
-}
-
-async function loadPersonaState() {
-  const panel = $("#personaStatePanel");
-  if (!panel) return;
-  panel.innerHTML = `<div class="persona-loading">正在读取互动协同数据...</div>`;
-  let data;
-  try {
-    data = await apiGet("/persona-state");
-    try {
-      const traces = await apiGet("/emotion/traces?scope=private&limit=20");
-      data.emotion_trace_diagnostics = traces?.result || traces || {};
-    } catch (_) {
-      data.emotion_trace_diagnostics = { state: "degraded", items: [], error_code: "trace_summary_unavailable" };
-    }
-  } catch (err) {
-    panel.innerHTML = `<div class="persona-error">读取失败：${escapeHtml(err?.message || "未知错误")}</div>`;
-    return;
-  }
-  panel.innerHTML = renderPersonaState(data || {});
-  panel.querySelectorAll("[data-memory-emotion-trace]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const traceId = String(button.dataset.memoryEmotionTrace || "");
-      const target = panel.querySelector("[data-memory-emotion-trace-detail]");
-      if (!traceId || !target) return;
-      target.textContent = "正在读取脱敏链路...";
-      try {
-        const response = await apiGet(`/emotion/trace?trace_id=${encodeURIComponent(traceId)}&scope=private`);
-        const result = response?.result || response || {};
-        target.textContent = JSON.stringify(result, null, 2);
-      } catch (error) {
-        target.textContent = `degraded: ${error?.message || "trace unavailable"}`;
-      }
-    });
-  });
-}
-
-function renderPersonaState(d) {
-  const coordination = d.expression_coordination || {};
-  const trends = d.memory_touch_trends || [];
-  const events = d.memory_touch_events || [];
-  const crossState = d.cross_window_emotional_state || {};
-  const timeOfDay = d.time_of_day || "";
-  const legacyLabels = d.legacy_context_labels || {};
-  const timeLabels = d.time_of_day_labels || {};
-  const traceDiagnostics = d.emotion_trace_diagnostics || {};
-  const traceItems = Array.isArray(traceDiagnostics.items) ? traceDiagnostics.items.slice(0, 20) : [];
-
-  const timeLabel = timeLabels[timeOfDay] || timeOfDay || "未知";
-  const crossTotal = crossState.total || 0;
-  const crossScar = crossState.scar_count || 0;
-  const crossWarm = crossState.warm_count || 0;
-  const crossVuln = crossState.vulnerable_count || 0;
-
-  let html = '<div class="persona-grid">';
-
-  html += `
-    <div class="persona-card persona-card-wide">
-      <div class="persona-card-head"><b>情绪链路诊断</b><span class="persona-badge">${escapeHtml(traceDiagnostics.state || "degraded")}</span></div>
-      <div class="persona-card-body">
-        <div class="persona-event-list">
-          ${traceItems.map((item) => `<button type="button" class="persona-event-item" data-memory-emotion-trace="${escapeHtml(item.trace_id || "")}"><b>${escapeHtml(item.event_type || "neutral")} · r${escapeHtml(item.revision || 1)}</b><small>${escapeHtml(item.status || "observed")} · ${escapeHtml(item.occurred_at || "")}</small></button>`).join("") || '<p class="persona-empty">暂无可展示的脱敏 trace。</p>'}
-        </div>
-        <pre class="json-box" data-memory-emotion-trace-detail>选择一条 trace 查看事件 revision 与投递确认状态。</pre>
-      </div>
-    </div>
-  `;
-
-  html += `
-    <div class="persona-card persona-card-wide">
-      <div class="persona-card-head">
-        <b>陪伴表达协同状态</b>
-        <span class="persona-badge">只读</span>
-      </div>
-      <div class="persona-card-body">
-        <div class="persona-cross-window">
-          <span class="persona-cw-label">最终语气、称呼、互动档位由陪伴插件统一决定</span>
-          <div class="persona-cw-stats">
-            <span class="persona-cw-stat is-active">${escapeHtml(coordination.contract || "未检测到合同")}</span>
-            <span class="persona-cw-stat">请求级消费</span>
-            <span class="persona-cw-stat">不持久化表达状态</span>
-          </div>
-          <small class="persona-cw-empty">记忆插件只负责事实、可见性、召回和记忆提及上限，不会建立第二套好感度、互动状态或称呼系统。</small>
-        </div>
-      </div>
-    </div>
-  `;
-
-  html += `
-    <div class="persona-card persona-card-wide">
-      <div class="persona-card-head">
-        <b>当前时段</b>
-        <span class="persona-badge persona-badge-time">${escapeHtml(timeLabel)}</span>
-      </div>
-      <div class="persona-card-body">
-        <div class="persona-cross-window">
-          <span class="persona-cw-label">跨窗口情绪余波</span>
-          <div class="persona-cw-stats">
-            <span class="persona-cw-stat ${crossTotal > 0 ? 'is-active' : ''}">总计 ${crossTotal}</span>
-            ${crossScar > 0 ? `<span class="persona-cw-stat persona-cw-scar">伤痕 ${crossScar}</span>` : ''}
-            ${crossWarm > 0 ? `<span class="persona-cw-stat persona-cw-warm">温暖 ${crossWarm}</span>` : ''}
-            ${crossVuln > 0 ? `<span class="persona-cw-stat persona-cw-vuln">脆弱 ${crossVuln}</span>` : ''}
-          </div>
-          ${crossTotal === 0 ? '<small class="persona-cw-empty">近 30 分钟内无跨窗口情绪残留</small>' : '<small class="persona-cw-active">情绪正在跨窗口传递中</small>'}
-        </div>
-      </div>
-    </div>
-  `;
-
-  if (trends.length === 0) {
-    html += `
-      <div class="persona-card persona-card-wide">
-        <div class="persona-card-head"><b>记忆触动趋势</b></div>
-        <div class="persona-card-body">
-          <p class="persona-empty">暂无历史记忆触动记录。该区域只反映记忆被触动的趋势，不代表当前好感度或互动状态。</p>
-        </div>
-      </div>
-    `;
-  } else {
-    html += `
-      <div class="persona-card persona-card-wide">
-        <div class="persona-card-head"><b>记忆触动趋势</b><span class="persona-badge">${trends.length} 个会话</span></div>
-        <div class="persona-card-body">
-          <div class="persona-phase-list">
-            ${trends.map(item => renderMemoryTouchTrend(item, legacyLabels)).join('')}
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  if (events.length > 0) {
-    html += `
-      <div class="persona-card persona-card-wide">
-        <div class="persona-card-head"><b>记忆触动事件</b><span class="persona-badge">${events.length} 条待处理</span></div>
-        <div class="persona-card-body">
-          <div class="persona-event-list">
-            ${events.map(e => renderPersonaEventItem(e)).join('')}
-          </div>
-          <small class="persona-cw-empty">这些事件只作为陪伴插件 Bot 心情与精力的输入，最终表达仍由陪伴插件裁决。</small>
-        </div>
-      </div>
-    `;
-  }
-
-  html += '</div>';
-  return html;
-}
-
-function renderMemoryTouchTrend(p, legacyLabels) {
-  const trend = p.trend_band || 'steady';
-  const trendLabels = { rising: '升温触动', steady: '平稳触动', cooling: '降温触动' };
-  const trendLabel = trendLabels[trend] || trend;
-  const trendPercent = trend === 'rising' ? 82 : trend === 'cooling' ? 24 : 52;
-  const trendClass = trend === 'rising' ? 'is-high' : trend === 'cooling' ? 'is-low' : 'is-mid';
-  const touchCount = p.touch_count || 0;
-  const legacyContext = p.legacy_context || '';
-  const legacyLabel = legacyLabels[legacyContext] || legacyContext;
-  const updatedAt = p.updated_at || '';
-  const sessionKey = p.session_label || p.session_key || '';
-  const shortSession = sessionKey.length > 40 ? sessionKey.slice(0, 37) + '...' : sessionKey;
-
-  return `
-    <div class="persona-phase-item">
-      <div class="persona-phase-header">
-        <div class="persona-phase-info">
-          <span class="persona-phase-name">${escapeHtml(trendLabel)}</span>
-          <small class="persona-phase-session">${escapeHtml(shortSession)}</small>
-        </div>
-        <div class="persona-phase-meta">
-          <span class="persona-phase-touch">${touchCount} 次触动</span>
-          ${legacyLabel ? `<span class="persona-phase-address">历史情境：${escapeHtml(legacyLabel)}</span>` : ''}
-        </div>
-      </div>
-      <div class="persona-momentum">
-        <span class="persona-momentum-label">触动趋势</span>
-        <div class="persona-momentum-bar">
-          <div class="persona-momentum-fill ${trendClass}" style="width:${trendPercent}%"></div>
-        </div>
-        <span class="persona-momentum-value">${escapeHtml(trendLabel)}</span>
-      </div>
-      ${updatedAt ? `<small class="persona-phase-updated">更新于 ${escapeHtml(updatedAt.slice(0, 16))}</small>` : ''}
-    </div>
-  `;
-}
-
-function renderPersonaEventItem(e) {
-  const type = e.event_type || '';
-  const delta = Number(e.energy_delta) || 0;
-  const hint = e.mood_hint || '';
-  const preview = e.content_preview || '';
-  const sessionId = e.session_id || '';
-  const shortSession = sessionId.length > 30 ? sessionId.slice(0, 27) + '...' : sessionId;
-  const typeLabels = {
-    'scar_touched': { label: '伤痕触动', class: 'is-scar' },
-    'warm_memory': { label: '温暖记忆', class: 'is-warm' },
-    'vulnerable_resonance': { label: '脆弱共鸣', class: 'is-vuln' },
-  };
-  const typeInfo = typeLabels[type] || { label: type, class: '' };
-  const deltaSign = delta >= 0 ? '+' : '';
-  const deltaClass = delta >= 0 ? 'is-positive' : 'is-negative';
-
-  return `
-    <div class="persona-event-item ${typeInfo.class}">
-      <div class="persona-event-head">
-        <span class="persona-event-type">${escapeHtml(typeInfo.label)}</span>
-        <span class="persona-event-delta ${deltaClass}">${deltaSign}${delta.toFixed(1)}</span>
-      </div>
-      <div class="persona-event-body">
-        ${hint ? `<span class="persona-event-hint">${escapeHtml(hint)}</span>` : ''}
-        ${preview ? `<small class="persona-event-preview">${escapeHtml(preview)}</small>` : ''}
-        <small class="persona-event-session">${escapeHtml(shortSession)}</small>
-      </div>
-    </div>
-  `;
-}
-
-/* ====== 权限拓扑可视化 ====== */
-
-let _topologyState = { data: null, selectedNode: null, selectedPair: null, busy: false };
-
-async function loadAclTopology() {
-  const container = $("#aclTopologyContainer");
-  if (!container) return;
-  container.innerHTML = loadingState("正在读取权限矩阵...");
-  try {
-    const data = await apiGet("/acl/matrix");
-    _topologyState.data = data;
-    _topologyState.selectedNode = null;
-    _topologyState.selectedPair = null;
-    _topologyState.busy = false;
-    container.innerHTML = renderAclTopology(data);
-    bindAclTopologyInteractions(container);
-  } catch (err) {
-    container.innerHTML = `<div class="persona-error">权限矩阵读取失败：${escapeHtml(err?.message || "未知错误")}</div>`;
-  }
-}
-
-function _policyFor(policies, scope, id) {
-  const found = policies.find(p => p.window_scope === scope && p.window_id === id);
-  if (found) {
-    return {
-      read_mode: found.read_mode,
-      share_mode: found.share_mode,
-      capture_enabled: found.capture_enabled ?? null,
-      recall_enabled: found.recall_enabled ?? null,
-    };
-  }
-  const defaultMode = scope === "group" ? "blacklist" : "whitelist";
-  return {
-    read_mode: defaultMode,
-    share_mode: defaultMode,
-    capture_enabled: null,
-    recall_enabled: null,
-  };
-}
-
-const CORE_MEMORY_KIND_LABELS = {
-  rule: "规则",
-  boundary: "边界",
-  preference: "偏好",
-  profile: "画像",
-  fact: "事实",
-  state: "稳定状态",
+function openLightbox(src, caption) {
+  const box = document.createElement("div");
+  box.className = "lightbox";
+  box.innerHTML = '<img src="' + esc(src) + '" alt="" /><div class="lightbox-cap">' + esc(caption || "") + "</div>";
+  box.addEventListener("click", () => box.remove());
+  document.body.appendChild(box);
+}
+
+/* ============================================================
+   知识星图 · 星系模型
+   中央恒星 = 选中的核心记忆；卫星 = 关联记忆，按关联强度落在
+   内 / 中 / 外三条星轨上，带透视与流动尾迹。
+   ============================================================ */
+const ORBIT_TIERS = [
+  { key: "inner", label: "内轨 · 强关联", ratio: 0.34, speed: 4.0, color: "#a99bff" },
+  { key: "mid", label: "中轨 · 相关", ratio: 0.56, speed: 2.6, color: "#7c6cf0" },
+  { key: "outer", label: "外轨 · 弱相关", ratio: 0.79, speed: 1.7, color: "#4c5a7a" },
+];
+
+const TYPE_COLORS = {
+  profile: "#f472b6",
+  preference: "#f472b6",
+  relationship: "#f472b6",
+  fact: "#60a5fa",
+  state: "#60a5fa",
+  event: "#2dd4bf",
+  action: "#2dd4bf",
+  image_action: "#fb923c",
+  schedule: "#fb923c",
+  promise: "#fcd34d",
+  emotion: "#f87171",
+  thought: "#a99bff",
 };
 
-const CORE_MEMORY_SCOPE_LABELS = {
-  global: "全局 / Bot",
-  private: "私聊用户",
-  group: "群聊",
-};
-
-function resetCoreMemoryForm() {
-  const form = $("#coreMemoryForm");
-  if (!form) return;
-  form.reset();
-  form.elements.id.value = "";
-  form.elements.expected_revision.value = "0";
-  form.elements.kind.value = "fact";
-  form.elements.scope.value = "global";
-  form.elements.priority.value = "50";
-  form.elements.enabled.checked = true;
-  $("#coreMemoryFormState").textContent = "新建核心块";
-  syncCoreMemoryTargetRequirement();
+function satelliteColor(memory) {
+  const source = compact(memory.source_plugin);
+  if (source && source !== "self" && source !== "astrbot_plugin_memory_companion") return "#7dd3fc";
+  return TYPE_COLORS[compact(memory.memory_type)] || "#a99bff";
 }
 
-function syncCoreMemoryTargetRequirement() {
-  const form = $("#coreMemoryForm");
-  if (!form) return;
-  const scoped = ["private", "group"].includes(form.elements.scope.value);
-  form.elements.target_id.required = scoped;
-  form.elements.target_id.disabled = !scoped;
-  if (!scoped) form.elements.target_id.value = "";
+function typeLabel(memory) {
+  const type = compact(memory.memory_type);
+  return TYPE_LABEL[type] || type || "记忆";
 }
 
-function renderCoreMemoryBlocks() {
-  const host = $("#coreMemoryList");
-  if (!host) return;
-  const blocks = Array.isArray(state.coreMemoryBlocks) ? state.coreMemoryBlocks : [];
-  host.innerHTML = blocks.length ? blocks.map((block) => `
-    <article class="core-memory-row${block.enabled ? "" : " is-disabled"}">
-      <div class="core-memory-row-head">
-        <span>
-          <b>${escapeHtml(block.label || block.id)}</b>
-          <small>${escapeHtml(CORE_MEMORY_KIND_LABELS[block.kind] || block.kind || "事实")} · ${escapeHtml(CORE_MEMORY_SCOPE_LABELS[block.scope] || block.scope || "全局")} · P${escapeHtml(block.priority ?? 50)} · r${escapeHtml(block.revision ?? 0)}</small>
-        </span>
-        <div class="inline-actions">
-          <button class="subtle" type="button" data-core-memory-edit="${escapeHtml(block.id)}">编辑</button>
-          <button class="danger subtle" type="button" data-core-memory-delete="${escapeHtml(block.id)}">删除</button>
-        </div>
-      </div>
-      <p>${escapeHtml(block.content || "")}</p>
-      <div class="badges">
-        <span class="badge ${block.enabled ? "green" : "gray"}">${block.enabled ? "已启用" : "已停用"}</span>
-        ${block.target_id ? `<span class="badge blue">目标 ${escapeHtml(block.target_id)}</span>` : ""}
-        ${block.bot_id && block.bot_id !== "self" ? `<span class="badge blue">Bot ${escapeHtml(block.bot_id)}</span>` : ""}
-        ${block.persona_id ? `<span class="badge blue">人格 ${escapeHtml(block.persona_id)}</span>` : ""}
-      </div>
-    </article>
-  `).join("") : `<div class="empty-state">当前还没有核心记忆块。</div>`;
-  host.querySelectorAll("[data-core-memory-edit]").forEach((button) => {
-    button.addEventListener("click", () => editCoreMemoryBlock(button.dataset.coreMemoryEdit));
-  });
-  host.querySelectorAll("[data-core-memory-delete]").forEach((button) => {
-    button.addEventListener("click", () => deleteCoreMemoryBlock(button.dataset.coreMemoryDelete));
-  });
+function memoryTimestamp(memory) {
+  const value = compact(memory.occurred_at) || compact(memory.created_at) || compact(memory.updated_at);
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function editCoreMemoryBlock(memoryId) {
-  const block = state.coreMemoryBlocks.find((item) => item.id === memoryId);
-  const form = $("#coreMemoryForm");
-  if (!block || !form) return;
-  for (const key of ["id", "label", "kind", "scope", "target_id", "bot_id", "persona_id", "priority"]) {
-    if (form.elements[key]) form.elements[key].value = block[key] ?? "";
+function relationScore(center, other) {
+  if (!center || !other || center.id === other.id) return 0;
+  let score = 0;
+  const centerTags = new Set((Array.isArray(center.tags) ? center.tags : []).map((t) => compact(t)).filter(Boolean));
+  const otherTags = Array.isArray(other.tags) ? other.tags : [];
+  const sharedTags = otherTags.filter((tag) => centerTags.has(compact(tag)));
+  score += Math.min(3, sharedTags.length) * 0.22;
+
+  const centerSubject = compact(center.subject && center.subject.id);
+  const otherSubject = compact(other.subject && other.subject.id);
+  if (centerSubject && centerSubject === otherSubject) score += 0.3;
+
+  const centerSession = compact(center.session_id);
+  if (centerSession && centerSession === compact(other.session_id)) score += 0.2;
+  const centerGroup = compact(center.group_id);
+  if (centerGroup && centerGroup === compact(other.group_id)) score += 0.16;
+
+  if (compact(center.scope) === compact(other.scope)) score += 0.1;
+  if (compact(center.memory_type) === compact(other.memory_type)) score += 0.08;
+
+  const batch = compact(center.import_batch_id);
+  if (batch && batch === compact(other.import_batch_id)) score += 0.18;
+
+  const ct = memoryTimestamp(center);
+  const ot = memoryTimestamp(other);
+  if (ct && ot) {
+    const days = Math.abs(ct - ot) / 86400000;
+    if (days <= 1) score += 0.16;
+    else if (days <= 7) score += 0.1;
+    else if (days <= 30) score += 0.05;
   }
-  form.elements.expected_revision.value = block.revision ?? 0;
-  form.elements.enabled.checked = block.enabled !== false;
-  form.elements.content.value = block.content || "";
-  $("#coreMemoryFormState").textContent = `编辑 ${block.label || block.id} · revision ${block.revision ?? 0}`;
-  syncCoreMemoryTargetRequirement();
-  form.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+  return clamp(score, 0, 1);
 }
 
-async function saveCoreMemoryBlock(form) {
-  const data = new FormData(form);
-  const payload = {
-    id: String(data.get("id") || ""),
-    expected_revision: Number(data.get("expected_revision") || 0),
-    label: String(data.get("label") || "").trim(),
-    kind: String(data.get("kind") || "fact"),
-    scope: String(data.get("scope") || "global"),
-    target_id: String(data.get("target_id") || "").trim(),
-    bot_id: String(data.get("bot_id") || "").trim(),
-    persona_id: String(data.get("persona_id") || "").trim(),
-    priority: Number(data.get("priority") || 50),
-    enabled: data.get("enabled") === "on",
-    content: String(data.get("content") || "").trim(),
-  };
-  await apiPost("/core-memory/upsert", payload);
-  showToast(payload.id ? "核心块已更新" : "核心块已创建");
-  resetCoreMemoryForm();
-  await loadCoreMemoryBlocks();
+
+
+function hexAlpha(hex, alpha) {
+  const value = compact(hex).replace("#", "");
+  const full = value.length === 3 ? value.split("").map((c) => c + c).join("") : value;
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
+  return "rgba(" + r + "," + g + "," + b + "," + clamp(alpha, 0, 1).toFixed(3) + ")";
 }
 
-async function deleteCoreMemoryBlock(memoryId) {
-  const block = state.coreMemoryBlocks.find((item) => item.id === memoryId);
-  if (!block) return;
-  showInlineConfirmation({
-    host: "#detailDrawer",
-    title: `删除核心块“${block.label || block.id}”`,
-    message: "删除后，这条约定将不再进入后续对话上下文。",
-    confirmLabel: "确认删除",
-    busyText: "正在删除核心块...",
-    dangerous: true,
-    onConfirm: async () => {
-      await apiPost("/core-memory/delete", { id: memoryId });
-      showToast("核心块已删除");
-      resetCoreMemoryForm();
-      clearDetail();
-      await loadCoreMemoryBlocks();
-    },
-    onCancel: clearDetail,
-  });
-}
 
-async function loadCoreMemoryBlocks() {
-  const host = $("#coreMemoryList");
-  if (host) host.innerHTML = loadingState("正在读取核心记忆...");
-  const data = await apiGet("/core-memory");
-  state.coreMemoryBlocks = Array.isArray(data.blocks) ? data.blocks : [];
-  renderCoreMemoryBlocks();
-  const form = $("#coreMemoryForm");
-  if (!form?.dataset.bound) {
-    form.dataset.bound = "true";
-    form.elements.scope.addEventListener("change", syncCoreMemoryTargetRequirement);
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      withButton(form.querySelector("button[type='submit']"), "保存中", () => saveCoreMemoryBlock(form));
-    });
-    $("#newCoreMemoryBtn")?.addEventListener("click", resetCoreMemoryForm);
-    $("#cancelCoreMemoryEditBtn")?.addEventListener("click", resetCoreMemoryForm);
+
+
+
+
+/* ============================================================
+   视图：记忆显微镜
+   ============================================================ */
+const microState = { query: "", scope: "all", userId: "", groupId: "", topK: 8 };
+let microResult = null;
+
+function jsonPreview(value, maxDepth) {
+  try {
+    const text = JSON.stringify(value, null, 2);
+    return text.length > 4200 ? text.slice(0, 4200) + "\n…（已截断）" : text;
+  } catch (error) {
+    return String(value);
   }
-  syncCoreMemoryTargetRequirement();
 }
 
-function _windowFeatureValue(data, node, feature) {
-  const policy = _policyFor(data?.policies || [], node.scope, node.id);
-  const override = policy[`${feature}_enabled`];
-  if (override !== null && override !== undefined) return Boolean(override);
-  return Boolean(data?.scope_control?.[`${node.scope}_${feature}_enabled`]);
-}
+defineView("microscope", {
+  title: "记忆显微镜",
+  navLabel: "记忆显微镜",
+  eyebrow: "Insight · Microscope",
+  hint: "模拟一次真实召回：看哪些记忆被选中、拿到多少分，以及哪些被过滤掉",
+  async load() {
+    return { result: microResult, form: microState };
+  },
+  render(data) {
+    const form = data.form || microState;
+    const result = data.result;
 
-function _renderWindowFeatureControls(data, windows) {
-  const selectedKey = _topologyState.selectedNode;
-  const node = (windows || []).find(item => _topologyNodeKey(item) === selectedKey);
-  if (!node) {
-    return '<div class="topo-window-controls topo-window-controls-empty">选择一个群聊或私聊窗口，可单独调整记录和召回。</div>';
-  }
-  const policy = _policyFor(data?.policies || [], node.scope, node.id);
-  const scopeLabel = node.scope === "group" ? "群聊" : "私聊";
-  const renderFeature = (feature, label) => {
-    const override = policy[`${feature}_enabled`];
-    const checked = _windowFeatureValue(data, node, feature);
-    const source = override === null || override === undefined ? "跟随全局" : "本窗口覆盖";
-    return `
-      <label class="topo-window-feature">
-        <span>${label}<small>${source}</small></span>
-        <input type="checkbox" data-window-feature="${feature}"${checked ? " checked" : ""} />
-      </label>`;
-  };
-  return `
-    <div class="topo-window-controls" data-window-scope="${escapeHtml(node.scope)}" data-window-id="${escapeHtml(node.id)}">
-      <div class="topo-window-controls-title"><b>${escapeHtml(scopeLabel)}：${escapeHtml(_shortId(node.label || node.id, 32))}</b><small>单独窗口设置</small></div>
-      <div class="topo-window-feature-grid">
-        ${renderFeature("capture", "记录")}
-        ${renderFeature("recall", "召回")}
-      </div>
-      <button type="button" class="topo-window-reset" data-window-feature-reset>恢复跟随全局</button>
-    </div>`;
-}
+    const queryPanel =
+      '<div class="config-form">' +
+      '<label class="field"><span>模拟提问</span><textarea id="microQuery" rows="4" placeholder="例如：你最近写了什么 / 那个蓝色渐变小猪是什么">' +
+      esc(form.query) + "</textarea></label>" +
+      '<label class="field"><span>检索范围</span><select id="microScope">' +
+        [["all", "全部可检索记忆（管理检索）"], ["private", "指定私聊窗口"], ["group", "指定群聊窗口"]]
+          .map((row) => '<option value="' + row[0] + '"' + (form.scope === row[0] ? " selected" : "") + ">" + row[1] + "</option>")
+          .join("") +
+      "</select></label>" +
+      '<label class="field is-inline"><span>用户 ID</span><input id="microUser" type="text" value="' + esc(form.userId) + '" placeholder="私聊时填写" /></label>' +
+      '<label class="field is-inline"><span>群 ID</span><input id="microGroup" type="text" value="' + esc(form.groupId) + '" placeholder="群聊时填写" /></label>' +
+      '<label class="field is-inline"><span>召回条数</span><input id="microTopK" type="number" min="1" max="50" value="' + int(form.topK || 8) + '" /></label>' +
+      '<div class="pill-row"><button class="btn is-primary" type="button" id="microRunBtn">开始检索</button>' +
+      '<button class="btn is-ghost" type="button" id="microClearBtn">清空结果</button></div>' +
+      "</div>";
 
-function _findRule(rules, ownerScope, ownerId, readerScope, readerId) {
-  return rules.find(r =>
-    r.owner_scope === ownerScope && r.owner_id === ownerId &&
-    r.reader_scope === readerScope && r.reader_id === readerId && r.enabled
-  );
-}
+    let hits = emptyState("还没有检索结果", "输入一句模拟提问，看看记忆库会召回什么。");
+    let blocked = emptyState("暂无过滤记录", "召回过程中被 ACL、作用域或策略拦截的记忆会列在这里。");
+    let retrieval = "";
 
-function _permissionState(owner, reader, rules, policies) {
-  const rule = _findRule(rules, owner.scope, owner.id, reader.scope, reader.id);
-  if (rule) return rule.effect === "deny" ? "deny" : "allow";
-  return "default";
-}
+    if (result) {
+      const rows = Array.isArray(result.results) ? result.results : [];
+      hits = rows.length
+        ? rows
+            .map((memory, index) => {
+              const tone = memoryTone(memory);
+              return (
+                '<button class="hit" type="button" data-memory="' + esc(memory.id) + '" data-rank="' + (index + 1) + '">' +
+                '<span class="hit-rank">' + (index + 1) + "</span>" +
+                '<span class="hit-main"><span class="hit-content">' + esc(clip(memoryTitle(memory), 110)) + "</span>" +
+                '<span class="hit-meta">' +
+                  badge(typeLabel(memory), tone || "fact") +
+                  badge(VISIBILITY_LABEL[compact(memory.visibility)] || compact(memory.visibility) || "-") +
+                  (compact(memory.reason) ? badge(clip(memory.reason, 24)) : "") +
+                  '<span class="hit-score">' + num(memory.score) + "</span>" +
+                "</span></span></button>"
+              );
+            })
+            .join("")
+        : emptyState("没有召回任何记忆", "这句话没有命中记忆库，可以换个说法或放宽范围再试。");
 
-function _defaultEffect(owner, reader, policies) {
-  const ownerPolicy = _policyFor(policies, owner.scope, owner.id);
-  const readerPolicy = _policyFor(policies, reader.scope, reader.id);
-  const requiresExplicit = owner.scope === "private" && reader.scope === "group";
-  if (requiresExplicit) return "deny";
-  if (ownerPolicy.share_mode === "blacklist" && readerPolicy.read_mode === "blacklist") return "allow";
-  return "deny";
-}
+      const blockedRows = Array.isArray(result.blocked) ? result.blocked : [];
+      blocked = blockedRows.length
+        ? blockedRows
+            .slice(0, 12)
+            .map((item) => {
+              const text =
+                typeof item === "string"
+                  ? item
+                  : compact(item.reason) || compact(item.memory_type) || jsonPreview(item);
+              const title =
+                typeof item === "object" && item !== null
+                  ? clip(compact(item.content) || compact(item.title) || compact(item.id), 60)
+                  : "";
+              return '<div class="block-row"><span>' + esc(text) + (title ? "<br /><b>" + esc(title) + "</b>" : "") + "</span></div>";
+            })
+            .join("")
+        : emptyState("没有过滤记录", "本次召回没有记忆被拦截。");
 
-function _permStateInfo(state, defaultEffect) {
-  if (state === "allow") return { color: "var(--acl-allow, #4a9)", label: "手动允许", solid: true };
-  if (state === "deny") return { color: "var(--acl-deny, #c43)", label: "手动屏蔽", solid: true };
-  // default
-  if (defaultEffect === "allow") return { color: "var(--acl-default-allow, #7ba)", label: "默认放行", solid: false };
-  return { color: "var(--acl-default-deny, #e95)", label: "默认禁止", solid: false };
-}
-
-function _topologyNodeKey(w) { return `${w.scope}:${w.id}`; }
-
-function _shortId(id, max) {
-  if (!id) return "";
-  const s = String(id);
-  if (s.length <= max) return s;
-  return s.slice(0, max - 1) + "…";
-}
-
-function _topologyNodeLabels(node) {
-  const bucketTitle = splitWindowBucketTitle({
-    scope: node.scope,
-    target_id: node.id,
-    group_id: node.scope === "group" ? node.id : "",
-    label: node.label || "",
-    sublabel: node.identifier_label || "",
-    target_name: node.target_name || node.display_name || "",
-    target_kind: node.target_kind || "",
-  });
-  const missingName = node.scope === "group" ? "未记录群名" : "未记录昵称";
-  const name = bucketTitle.secondary && bucketTitle.secondary !== bucketTitle.primary
-    ? bucketTitle.secondary
-    : missingName;
-  return {
-    name,
-    id: bucketTitle.primary || windowIdentifierLabel(node.scope, node.id, node.target_kind || ""),
-  };
-}
-
-function _topologyMidArrow(pathPoint, fromPoint, toPoint, ownerKey, readerKey, info, extraClass = "") {
-  const angle = Math.atan2(toPoint.y - fromPoint.y, toPoint.x - fromPoint.x) * 180 / Math.PI;
-  return `<text class="topo-mid-arrow ${extraClass}" x="${pathPoint.x}" y="${pathPoint.y}" transform="rotate(${angle} ${pathPoint.x} ${pathPoint.y})" fill="${info.color}" data-owner="${escapeHtml(ownerKey)}" data-reader="${escapeHtml(readerKey)}">➤</text>`;
-}
-
-function _topologyNodeBadgeClass(node) {
-  return node?.scope === "group" ? "topo-node-group-badge" : "topo-node-private-badge";
-}
-
-function _layoutNodes(windows) {
-  const groups = windows.filter(w => w.scope === "group");
-  const privates = windows.filter(w => w.scope === "private");
-  const colGap = 500;
-  const rowGap = 108;
-  const startY = 74;
-  const groupX = 120;
-  const privateX = groupX + colGap;
-  const nodes = [];
-  groups.forEach((w, i) => {
-    nodes.push({ ...w, key: _topologyNodeKey(w), x: groupX, y: startY + i * rowGap });
-  });
-  privates.forEach((w, i) => {
-    nodes.push({ ...w, key: _topologyNodeKey(w), x: privateX, y: startY + i * rowGap });
-  });
-  const maxCount = Math.max(groups.length, privates.length);
-  const width = Math.max(760, privateX + 160);
-  const height = Math.max(360, startY + maxCount * rowGap + 86);
-  return { nodes, width, height, groupCount: groups.length, privateCount: privates.length };
-}
-
-function renderAclTopology(data) {
-  const windows = data.windows || [];
-  const rules = data.rules || [];
-  const policies = data.policies || [];
-
-  if (!windows.length) {
-    return '<div class="empty-state">当前还没有可配置的群聊或私聊窗口。</div>';
-  }
-
-  const { nodes, width, height } = _layoutNodes(windows);
-  const nodeMap = new Map(nodes.map(n => [n.key, n]));
-
-  const pairs = [];
-  for (let i = 0; i < nodes.length; i++) {
-    for (let j = i + 1; j < nodes.length; j++) {
-      const a = nodes[i], b = nodes[j];
-      const ab = _permissionState(a, b, rules, policies);
-      const ba = _permissionState(b, a, rules, policies);
-      const abDefault = ab === "default" ? _defaultEffect(a, b, policies) : "";
-      const baDefault = ba === "default" ? _defaultEffect(b, a, policies) : "";
-      pairs.push({ a, b, ab, ba, abDefault, baDefault });
+      const info = result.retrieval || {};
+      const slotCounts = info.slot_counts || {};
+      retrieval =
+        '<dl class="kv" style="margin-bottom:10px">' +
+        "<dt>检索模式</dt><dd>" + esc(compact((result.search_context || {}).mode) || "-") + "</dd>" +
+        "<dt>编排</dt><dd>" + (info.orchestration_enabled ? "已启用" : "未启用") + "</dd>" +
+        "<dt>Top K</dt><dd>" + int(info.top_k) + "</dd>" +
+        "<dt>命中</dt><dd>" + ((result.results || []).length) + " 条</dd>" +
+        "</dl>" +
+        (Object.keys(slotCounts).length
+          ? '<div class="tag-row">' + Object.keys(slotCounts).map((slot) => badge(slot + " " + int(slotCounts[slot]), "accent")).join("") + "</div>"
+          : "") +
+        ((info.capped_slots || []).length
+          ? '<div class="tag-row" style="margin-top:6px">' + info.capped_slots.map((slot) => badge("受限 " + slot, "warn")).join("") + "</div>"
+          : "");
     }
-  }
 
-  const selectedKey = _topologyState.selectedNode;
-  const selectedPair = _topologyState.selectedPair;
-
-  let arrowsHtml = "";
-  let arrowHitsHtml = "";
-  let nodesHtml = "";
-
-  for (const pair of pairs) {
-    const { a, b, ab, ba, abDefault, baDefault } = pair;
-    const isPairSelected = selectedPair && (
-      (selectedPair[0] === a.key && selectedPair[1] === b.key) ||
-      (selectedPair[0] === b.key && selectedPair[1] === a.key)
+    return (
+      '<div class="micro-grid">' +
+      card("召回测试", "模拟一次真实提问", queryPanel + (retrieval ? '<div style="margin-top:14px">' + retrieval + "</div>" : "")) +
+      card("命中记忆", result ? (result.results || []).length + " 条" : "待运行", '<div class="row-list">' + hits + "</div>") +
+      card("过滤原因", "被拦截的记忆", '<div style="display:grid;gap:6px">' + blocked + "</div>") +
+      "</div>"
     );
-    const involvesSelected = selectedKey && (a.key === selectedKey || b.key === selectedKey);
-    const dim = !isPairSelected && !involvesSelected ? " is-dim" : "";
-    const highlight = isPairSelected ? " is-highlighted" : "";
-    const hitDisabled = selectedPair && !isPairSelected ? " is-disabled" : "";
-    const arrowDisabled = selectedPair && !isPairSelected ? " is-locked" : "";
-
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-    const ox = -dy / dist * 18;
-    const oy = dx / dist * 18;
-    const ox2 = -dy / dist * 34;
-    const oy2 = dx / dist * 34;
-
-    const abInfo = _permStateInfo(ab, abDefault);
-    const baInfo = _permStateInfo(ba, baDefault);
-
-    // a -> b curve (upper)
-    const ax1 = a.x + ox, ay1 = a.y + oy;
-    const bx1 = b.x + ox, by1 = b.y + oy;
-    const mx1 = (a.x + b.x) / 2 + ox2, my1 = (a.y + b.y) / 2 + oy2;
-    const pathAb = `M ${ax1} ${ay1} Q ${mx1} ${my1} ${bx1} ${by1}`;
-    const midAb = { x: 0.25 * ax1 + 0.5 * mx1 + 0.25 * bx1, y: 0.25 * ay1 + 0.5 * my1 + 0.25 * by1 };
-    const abDashAttr = abInfo.solid ? "" : 'stroke-dasharray="5 4"';
-    const abMarkerId = ab === "default" ? `topo-m-default-${abDefault}` : `topo-m-${ab}`;
-    arrowsHtml += `<path class="topo-arrow${dim}${highlight}${arrowDisabled}" d="${pathAb}" data-owner="${escapeHtml(a.key)}" data-reader="${escapeHtml(b.key)}" data-state="${ab}" stroke="${abInfo.color}" fill="none" stroke-width="${abInfo.solid ? 2.5 : 1.8}" marker-end="url(#${abMarkerId})" ${abDashAttr}><title>${escapeHtml(a.label)} → ${escapeHtml(b.label)}: ${abInfo.label}</title></path>`;
-    arrowsHtml += _topologyMidArrow(midAb, { x: ax1, y: ay1 }, { x: bx1, y: by1 }, a.key, b.key, abInfo, `${dim}${highlight}${hitDisabled}`);
-    arrowHitsHtml += `<path class="topo-arrow-hit${hitDisabled}" d="${pathAb}" data-owner="${escapeHtml(a.key)}" data-reader="${escapeHtml(b.key)}" fill="none"><title>${escapeHtml(a.label)} → ${escapeHtml(b.label)}: 点击切换权限</title></path>`;
-
-    // b -> a curve (lower)
-    const ax2 = a.x - ox, ay2 = a.y - oy;
-    const bx2 = b.x - ox, by2 = b.y - oy;
-    const mx2 = (a.x + b.x) / 2 - ox2, my2 = (a.y + b.y) / 2 - oy2;
-    const pathBa = `M ${bx2} ${by2} Q ${mx2} ${my2} ${ax2} ${ay2}`;
-    const midBa = { x: 0.25 * bx2 + 0.5 * mx2 + 0.25 * ax2, y: 0.25 * by2 + 0.5 * my2 + 0.25 * ay2 };
-    const baDashAttr = baInfo.solid ? "" : 'stroke-dasharray="5 4"';
-    const baMarkerId = ba === "default" ? `topo-m-default-${baDefault}` : `topo-m-${ba}`;
-    arrowsHtml += `<path class="topo-arrow${dim}${highlight}${arrowDisabled}" d="${pathBa}" data-owner="${escapeHtml(b.key)}" data-reader="${escapeHtml(a.key)}" data-state="${ba}" stroke="${baInfo.color}" fill="none" stroke-width="${baInfo.solid ? 2.5 : 1.8}" marker-end="url(#${baMarkerId})" ${baDashAttr}><title>${escapeHtml(b.label)} → ${escapeHtml(a.label)}: ${baInfo.label}</title></path>`;
-    arrowsHtml += _topologyMidArrow(midBa, { x: bx2, y: by2 }, { x: ax2, y: ay2 }, b.key, a.key, baInfo, `${dim}${highlight}${hitDisabled}`);
-    arrowHitsHtml += `<path class="topo-arrow-hit${hitDisabled}" d="${pathBa}" data-owner="${escapeHtml(b.key)}" data-reader="${escapeHtml(a.key)}" fill="none"><title>${escapeHtml(b.label)} → ${escapeHtml(a.label)}: 点击切换权限</title></path>`;
-  }
-
-  // Column headers
-  nodesHtml += `
-    <text class="topo-col-header" x="120" y="30" text-anchor="middle">群聊</text>
-    <text class="topo-col-header" x="620" y="30" text-anchor="middle">私聊</text>`;
-
-  // Nodes
-  for (const n of nodes) {
-    const isSelected = n.key === selectedKey;
-    const isInPair = selectedPair && (selectedPair[0] === n.key || selectedPair[1] === n.key);
-    const cls = `topo-node topo-node-${n.scope}${isSelected ? " is-selected" : ""}${isInPair ? " is-paired" : ""}`;
-    const r = 24;
-    const icon = n.scope === "group" ? "#" : "♡";
-    const label = _topologyNodeLabels(n);
-    const textX = n.scope === "group" ? 42 : -42;
-    const anchor = n.scope === "group" ? "start" : "end";
-    nodesHtml += `
-      <g class="${cls}" data-node-key="${escapeHtml(n.key)}" transform="translate(${n.x},${n.y})">
-        <circle r="${r}" />
-        <text class="topo-node-icon" y="3">${escapeHtml(icon)}</text>
-        <text class="topo-node-label" x="${textX}" y="-8" text-anchor="${anchor}">${escapeHtml(compact(label.name, 18))}</text>
-        <text class="topo-node-id" x="${textX}" y="10" text-anchor="${anchor}">${escapeHtml(compact(label.id, 24))}</text>
-        <text class="topo-node-count" x="${textX}" y="27" text-anchor="${anchor}">${n.memory_count || 0} 条记忆</text>
-      </g>`;
-  }
-
-  return `
-    <div class="topo-wrapper">
-      <div class="topo-legend">
-        <span class="topo-legend-item"><span class="topo-legend-line topo-allow"></span>手动允许</span>
-        <span class="topo-legend-item"><span class="topo-legend-line topo-deny"></span>手动屏蔽</span>
-        <span class="topo-legend-item"><span class="topo-legend-line topo-default-allow"></span>默认放行</span>
-        <span class="topo-legend-item"><span class="topo-legend-line topo-default-deny"></span>默认禁止</span>
-        <span class="topo-legend-hint">点击两个节点选中，再点击箭头切换</span>
-      </div>
-      <div class="topo-canvas-wrap">
-        <svg class="topo-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="xMidYMin meet">
-          <defs>
-            <marker id="topo-m-allow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--acl-allow, #4a9)" /></marker>
-            <marker id="topo-m-deny" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--acl-deny, #c43)" /></marker>
-            <marker id="topo-m-default-allow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--acl-default-allow, #7ba)" /></marker>
-            <marker id="topo-m-default-deny" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--acl-default-deny, #e95)" /></marker>
-          </defs>
-          <g class="topo-arrows">${arrowsHtml}</g>
-          <g class="topo-arrow-hits">${arrowHitsHtml}</g>
-          <g class="topo-nodes">${nodesHtml}</g>
-        </svg>
-      </div>
-      ${_renderWindowFeatureControls(data, windows)}
-    </div>`;
-}
-
-function bindAclTopologyInteractions(container) {
-  // Node click
-  container.querySelectorAll("[data-node-key]").forEach(el => {
-    el.addEventListener("click", () => {
-      const key = el.dataset.nodeKey;
-      if (_topologyState.selectedNode === key) {
-        _topologyState.selectedNode = null;
-        _topologyState.selectedPair = null;
-      } else if (_topologyState.selectedNode && _topologyState.selectedNode !== key) {
-        _topologyState.selectedPair = [_topologyState.selectedNode, key];
-        _topologyState.selectedNode = null;
-      } else {
-        _topologyState.selectedNode = key;
-        _topologyState.selectedPair = null;
-      }
-      _rerenderTopology();
-    });
-  });
-
-  container.querySelectorAll("input[data-window-feature]").forEach(input => {
-    input.addEventListener("change", () => _updateWindowFeature(input));
-  });
-  container.querySelectorAll("[data-window-feature-reset]").forEach(button => {
-    button.addEventListener("click", () => _resetWindowFeatures());
-  });
-
-  // Arrow click
-  container.querySelectorAll(".topo-arrow[data-owner][data-reader], .topo-arrow-hit[data-owner][data-reader], .topo-mid-arrow[data-owner][data-reader]").forEach(el => {
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      e.preventDefault();
-      if (_topologyState.busy) return;
-      const ownerKey = el.dataset.owner;
-      const readerKey = el.dataset.reader;
-      if (
-        _topologyState.selectedPair
-        && !(
-          (_topologyState.selectedPair[0] === ownerKey && _topologyState.selectedPair[1] === readerKey)
-          || (_topologyState.selectedPair[0] === readerKey && _topologyState.selectedPair[1] === ownerKey)
-        )
-      ) {
+  },
+  mount(node) {
+    const run = async () => {
+      microState.query = $("#microQuery", node).value.trim();
+      microState.scope = $("#microScope", node).value;
+      microState.userId = $("#microUser", node).value.trim();
+      microState.groupId = $("#microGroup", node).value.trim();
+      microState.topK = int($("#microTopK", node).value) || 8;
+      if (!microState.query) {
+        toast("请先输入一句模拟提问", "error");
         return;
       }
-      if (!_topologyState.selectedPair) {
-        _topologyState.selectedPair = [ownerKey, readerKey];
-      }
-      _toggleTopologyPermission(ownerKey, readerKey);
+      await withBusy("正在召回…", async () => {
+        microResult = await apiPost("/search", {
+          query: microState.query,
+          scope: microState.scope === "all" ? "unknown" : microState.scope,
+          user_id: microState.userId,
+          group_id: microState.groupId,
+          top_k: microState.topK,
+          context_mode: microState.scope === "all" ? "all" : "session",
+        });
+        toast("召回完成", "ok");
+        go("microscope");
+      });
+    };
+    $("#microRunBtn", node).addEventListener("click", run);
+    $("#microClearBtn", node).addEventListener("click", () => {
+      microResult = null;
+      go("microscope");
     });
+    $$("[data-memory]", node).forEach((row) => {
+      row.addEventListener("click", () => openMemory(row.dataset.memory));
+    });
+  },
+});
+
+/* ============================================================
+   视图：互动协同
+   ============================================================ */
+defineView("synergy", {
+  title: "互动协同",
+  navLabel: "互动协同",
+  eyebrow: "Insight · Synergy",
+  hint: "表达权威归属、记忆触动趋势与情绪连续性 —— 只读，由陪伴插件主导",
+  async load() {
+    const [persona, coord] = await Promise.all([
+      apiTry(() => apiGet("/persona-state"), null),
+      apiTry(() => apiGet("/coordination/status"), { status: {} }),
+    ]);
+    return { persona, coord: (coord && coord.status) || {} };
+  },
+  render(data) {
+    const persona = data.persona;
+    if (!persona) {
+      return card("互动协同不可用", "读取失败", emptyState("无法读取互动协同数据", "请确认插件运行正常后重试。"));
+    }
+    const expr = persona.expression_coordination || {};
+    const trends = Array.isArray(persona.memory_touch_trends) ? persona.memory_touch_trends : [];
+    const events = Array.isArray(persona.memory_touch_events) ? persona.memory_touch_events : [];
+    const cross = persona.cross_window_emotional_state || {};
+    const legacyLabels = persona.legacy_context_labels || {};
+    const todLabels = persona.time_of_day_labels || {};
+
+    const authority =
+      '<dl class="kv">' +
+      "<dt>契约</dt><dd>" + esc(compact(expr.contract) || "-") + "</dd>" +
+      "<dt>模式</dt><dd>" + esc(compact(expr.mode) || "-") + "</dd>" +
+      "<dt>表达权威</dt><dd>" + badge(compact(expr.expression_authority) || "-", "accent") + "</dd>" +
+      "<dt>记忆角色</dt><dd>" + esc(compact(expr.memory_role) || "-") + "</dd>" +
+      "<dt>是否持久化</dt><dd>" + (expr.persistent ? "是" : "否（请求级只读）") + "</dd>" +
+      "</dl>";
+
+    const trendRows = trends.length
+      ? trends
+          .slice(0, 10)
+          .map((item) => {
+            const tone = item.trend_band === "rising" ? "ok" : item.trend_band === "cooling" ? "warn" : "";
+            const bandLabel = item.trend_band === "rising" ? "升温" : item.trend_band === "cooling" ? "降温" : "平稳";
+            return (
+              '<button class="row" type="button" style="cursor:default">' +
+              '<div class="row-main"><div class="row-title">' + esc(clip(compact(item.session_label), 46)) + "</div>" +
+              '<div class="row-sub">' + esc(legacyLabels[compact(item.legacy_context)] || compact(item.legacy_context) || "未定阶段") +
+              " · 触动 " + int(item.touch_count) + " 次</div></div>" +
+              '<div class="row-meta">' + badge(bandLabel, tone) + badge(fmtTime(item.updated_at)) + "</div></button>"
+            );
+          })
+          .join("")
+      : emptyState("暂无触动趋势", "还没有记录到记忆被表达层触动的趋势。");
+
+    const eventRows = events.length
+      ? events
+          .slice(0, 10)
+          .map(
+            (item) =>
+              '<div class="row" style="cursor:default;align-items:flex-start"><div class="row-main">' +
+              '<div class="row-title">' + esc(compact(item.event_type) || "情绪事件") + " · " + esc(compact(item.mood_hint) || "—") + "</div>" +
+              '<div class="row-sub">' + esc(clip(compact(item.content_preview), 56)) + (compact(item.energy_delta) ? " · 能量 " + num(item.energy_delta) : "") + "</div>" +
+              "</div>" + badge(shortId(item.session_id)) + "</div>"
+          )
+          .join("")
+      : emptyState("暂无情绪事件", "近期没有记录到情绪事件。");
+
+    const crossCards = [
+      kpi("跨窗口总量", fmtInt(cross.total), "", "accent"),
+      kpi("伤痕", fmtInt(cross.scar_count), "scar", "relation"),
+      kpi("温暖", fmtInt(cross.warm_count), "warm", "personal"),
+      kpi("脆弱", fmtInt(cross.vulnerable_count), "vulnerable", "fact"),
+    ].join("");
+
+    const coordStatus = data.coord || {};
+    const bridge = coordStatus.bridge || {};
+    const links = [
+      bridge.health === "ready" ? "is-ok" : bridge.health === "degraded" ? "is-warn" : "is-bad",
+      "陪伴桥接",
+      compact(bridge.reason_code) || compact(bridge.health) || "未知",
+    ];
+
+    return (
+      '<div class="grid" style="gap:16px">' +
+      '<div class="section-label"><h2>表达协同</h2><span class="section-note">当前时段：' + esc(todLabels[compact(persona.time_of_day)] || compact(persona.time_of_day) || "未知") + "</span></div>" +
+      '<div class="grid split-2">' +
+        card("表达权威", "谁决定怎么说话", authority) +
+        '<div style="display:grid;gap:16px">' +
+          card("记忆触动趋势", trends.length + " 个窗口", '<div class="row-list">' + trendRows + "</div>") +
+          card("联动状态", "", '<div class="row-list"><div class="link-item ' + links[0] + '"><span class="link-dot"></span><b>' + esc(links[1]) + "</b><span>" + esc(links[2]) + "</span></div></div>") +
+        "</div>" +
+      "</div>" +
+      '<div class="kpi-row">' + crossCards + "</div>" +
+      card("近期情绪事件", events.length + " 条 · 只读投影", '<div class="row-list">' + eventRows + "</div>") +
+      "</div>"
+    );
+  },
+});
+
+/* ============================================================
+   视图：陪伴插件联动
+   ============================================================ */
+defineView("companion", {
+  title: "陪伴插件联动",
+  navLabel: "陪伴插件",
+  eyebrow: "Bridge · Companion",
+  hint: "主动陪伴插件的桥接状态、能力开关与个人记忆产出",
+  async load() {
+    const [caps, coord, personal] = await Promise.all([
+      apiTry(() => apiGet("/capabilities/bot-personal"), null),
+      apiTry(() => apiGet("/coordination/status"), { status: {} }),
+      apiTry(() => apiGet("/companion/personal-memory?limit=40"), null),
+    ]);
+    return { caps, coord: (coord && coord.status) || {}, personal };
+  },
+  render(data) {
+    const coord = data.coord || {};
+    const bridge = coord.bridge || {};
+    const status = companionStatus(data.caps, data.personal);
+
+    const installed = status.installed;
+    const offOr = (ok, warn) => (installed ? (ok ? "is-ok" : warn ? "is-warn" : "is-bad") : "is-off");
+
+    const items = [];
+    items.push([
+      installed ? (status.available ? "is-ok" : "is-warn") : "is-off",
+      "插件安装",
+      installed ? status.pluginName || "已安装" : "未安装 astrbot_plugin_private_companion",
+    ]);
+    items.push([
+      !installed ? "is-off" : bridge.health === "ready" ? "is-ok" : bridge.health === "degraded" ? "is-warn" : "is-bad",
+      "桥接状态",
+      !installed ? "需先安装陪伴插件" : bridgeHealthText(bridge),
+    ]);
+    items.push([
+      offOr(status.dailyPlanEnabled, true),
+      "每日日程",
+      installed ? (status.dailyPlanEnabled ? "已启用" : "未启用") : "不可用",
+    ]);
+    items.push([
+      offOr(status.detailEnabled, true),
+      "细化增强",
+      installed ? (status.detailEnabled ? "已启用" : "未启用") : "不可用",
+    ]);
+    if (installed && data.personal && data.personal.available) {
+      items.push(["is-ok", "可选日期", (data.personal.dates || []).length + " 天有记录"]);
+      items.push(["is-ok", "相册", ((data.personal.snapshot || {}).album || []).length + " 张"]);
+    }
+
+    const bridgeReason = compact(bridge.reason_code);
+    const p6 = coord.p6 || null;
+    const runtime = coord.runtime || {};
+    const runtimeLabel = runtimeHealthText(runtime);
+
+    return (
+      '<div class="grid" style="gap:16px">' +
+      '<div class="grid split-2">' +
+        card(
+          "联动状态",
+          !installed ? "未安装陪伴插件" : status.available ? "已连接" : "已安装但未连通",
+          '<div class="row-list" style="gap:6px">' +
+            items.map((item) => '<div class="link-item ' + item[0] + '"><span class="link-dot"></span><b>' + esc(item[1]) + "</b><span>" + esc(item[2]) + "</span></div>").join("") +
+            "</div>" +
+            (bridgeReason && installed
+              ? '<p class="section-note"' + (REASON_TEXT[bridgeReason] ? ' title="' + esc(bridgeReason) + '"' : "") + ">"
+                + esc(REASON_TEXT[bridgeReason] || bridgeReason) + "</p>"
+              : !installed ? '<p class="section-note">未安装陪伴插件 astrbot_plugin_private_companion。记忆与注入照常工作，日程、相册与表达权威归属需要它。安装并启用后本页会自动显示真实状态。</p>' : "") +
+            (installed
+              ? '<div class="pill-row" style="margin-top:12px"><button class="btn is-sm" type="button" data-goto="botlife">查看 Bot 日程与相册</button></div>'
+              : "")
+        ) +
+        card(
+          "协调契约",
+          "只读投影 · 不在本插件持久化",
+          '<dl class="kv">' +
+            "<dt>契约版本</dt><dd>" + esc(compact(coord.schema_version) || "-") + "</dd>" +
+            "<dt>契约指纹</dt><dd>" + esc(compact(coord.contract_fingerprint) || "-") + "</dd>" +
+            "<dt>兼容等级</dt><dd>" + esc(runtimeLabel) + "</dd>" +
+            "<dt>桥接状态</dt><dd>" + esc(bridgeHealthText(bridge)) + "</dd>" +
+            (installed
+              ? "<dt>表达权威</dt><dd>private_companion</dd>"
+              : "<dt>表达权威</dt><dd>无（未安装陪伴插件）</dd>") +
+            "<dt>记忆角色</dt><dd>召回可见性与提及上限</dd>" +
+            (p6 ? "<dt>P6 状态</dt><dd>" + esc(compact(p6.health) || compact(p6.state) || "-") + "</dd>" : "") +
+            "</dl>"
+        ) +
+      "</div>" +
+      (p6
+        ? card("P6 只读状态", "由陪伴插件产出", '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(p6)) + "</pre>")
+        : "") +
+      "</div>"
+    );
+  },
+});
+
+/* ============================================================
+   视图：外部接口记忆
+   ============================================================ */
+defineView("external", {
+  title: "外部接口记忆",
+  navLabel: "外部接口",
+  eyebrow: "Bridge · External",
+  hint: "由其他插件经 bridge 写入的记忆，按来源插件归类并可单独检索",
+  async load() {
+    const pool = await loadPool();
+    const external = pool.filter((memory) => {
+      const source = compact(memory.source_plugin);
+      return source && source !== "self" && source !== "astrbot_plugin_memory_companion";
+    });
+    const bySource = {};
+    external.forEach((memory) => {
+      const source = compact(memory.source_plugin);
+      bySource[source] = bySource[source] || { count: 0, types: {}, latest: "" };
+      bySource[source].count += 1;
+      const type = compact(memory.memory_type) || "unknown";
+      bySource[source].types[type] = (bySource[source].types[type] || 0) + 1;
+      const ts = compact(memory.created_at);
+      if (ts > bySource[source].latest) bySource[source].latest = ts;
+    });
+    return { external, bySource, poolSize: pool.length, capped: external.length >= pool.length && pool.length >= 800 };
+  },
+  render(data) {
+    const external = data.external || [];
+    const bySource = data.bySource || {};
+    const sources = Object.keys(bySource).sort((a, b) => bySource[b].count - bySource[a].count);
+
+    const sourceCards = sources.length
+      ? sources
+          .map((source) => {
+            const info = bySource[source];
+            const types = Object.entries(info.types)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 3)
+              .map((entry) => (TYPE_LABEL[entry[0]] || entry[0]) + " " + entry[1])
+              .join(" · ");
+            return (
+              '<button class="scope-card" type="button" data-tone="external" data-goto="inspect" data-filter="external:' + esc(source) + '">' +
+              '<div class="scope-top">' + icon("plug", "scope-icon") + '<span class="scope-count">' + fmtInt(info.count) + " 条</span></div>" +
+              '<div class="scope-body"><div class="scope-name">' + esc(source) + "</div>" +
+              '<div class="scope-desc">' + esc(types || "无类型信息") + "</div></div>" +
+              '<div class="scope-bar"><i style="width:' + ((info.count / Math.max(1, external.length)) * 100).toFixed(1) + '%"></i></div>' +
+              '<div class="scope-foot"><span>最近 ' + esc(fmtDate(info.latest)) + "</span><span>查看 ›</span></div></button>"
+            );
+          })
+          .join("")
+      : emptyState("没有外部写入的记忆", "其他插件通过 bridge 写入记忆后，会按来源插件归类显示在这里。");
+
+    const rows = external.length
+      ? external
+          .slice(0, 60)
+          .map((memory) => memoryRow(memory))
+          .join("")
+      : "";
+
+    return (
+      '<div class="grid" style="gap:16px">' +
+      (data.capped
+        ? card("抽样提示", "", '<p style="font-size:12px;color:var(--text-2)">当前统计基于最近 ' + fmtInt(data.poolSize) + " 条记忆抽样，实际数量可能更多。</p>")
+        : "") +
+      '<div class="section-label"><h2>来源插件</h2><span class="section-note">' + sources.length + " 个来源 · 共 " + fmtInt(external.length) + " 条</span></div>" +
+      '<div class="grid g3">' + sourceCards + "</div>" +
+      (rows ? card("最近写入", "最多显示 60 条", '<div class="row-list">' + rows + "</div>") : "") +
+      "</div>"
+    );
+  },
+  mount(node) {
+    $$("[data-memory]", node).forEach((row) => {
+      row.addEventListener("click", () => openMemory(row.dataset.memory));
+    });
+  },
+});
+
+/* ============================================================
+   视图：历史聊天导入
+   ============================================================ */
+const importState = { tab: "qq", caps: null, preview: null, status: null, batchId: "" };
+
+function previewSummary(result) {
+  if (!result || typeof result !== "object") return "";
+  const stats = result.stats && typeof result.stats === "object" ? result.stats : {};
+  const speakers = Array.isArray(stats.speakers) ? stats.speakers : Object.keys(stats.speakers || {});
+  const pairs = [
+    ["来源", compact(result.source_name)],
+    ["类型", compact(result.source_kind)],
+    ["消息数", int(stats.message_count ?? stats.messages ?? stats.total ?? 0)],
+    ["说话人", speakers.length ? speakers.join(" / ") : "-"],
+    ["时间跨度", compact(stats.first_time) && compact(stats.last_time) ? compact(stats.first_time) + " → " + compact(stats.last_time) : "-"],
+    ["截断", result.truncated ? "是" : "否"],
+  ].filter((row) => row[1] !== "" && row[1] !== "-" || row[0] === "截断");
+  return '<dl class="kv">' + pairs.map((row) => "<dt>" + esc(row[0]) + "</dt><dd>" + esc(row[1]) + "</dd>").join("") + "</dl>";
+}
+
+function speakerConfirmHtml(result) {
+  const stats = (result && result.stats && typeof result.stats === "object" ? result.stats : {});
+  const speakers = Array.isArray(stats.speakers) ? stats.speakers : Object.keys(stats.speakers || {});
+  const suggestions = Array.isArray(result.speaker_suggestions) ? result.speaker_suggestions : [];
+  const identity = (result && result.identity_context && typeof result.identity_context === "object") ? result.identity_context : {};
+  const matches = identity.matches && typeof identity.matches === "object" ? identity.matches : {};
+  const botInfo = identity.bot && typeof identity.bot === "object" ? identity.bot : {};
+
+  const rows = speakers
+    .map((speaker) => {
+      const suggestion = suggestions.find((item) => compact(item.speaker) === compact(speaker));
+      const role = compact(suggestion && suggestion.role) || (matches[speaker] ? "bot" : "user");
+      const entity = compact(suggestion && suggestion.entity_id) || compact(matches[speaker] && (matches[speaker].entity_id || matches[speaker].id)) || "";
+      return (
+        '<div class="acl-row" style="grid-template-columns:minmax(0,1fr) 110px minmax(0,1fr)">' +
+        '<div class="acl-node"><b>' + esc(speaker) + "</b></div>" +
+        '<select data-speaker="' + esc(speaker) + '" class="speaker-role" style="height:30px;padding:0 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px">' +
+          '<option value="user"' + (role === "bot" ? "" : " selected") + ">用户</option>" +
+          '<option value="bot"' + (role === "bot" ? " selected" : "") + ">Bot</option>" +
+        "</select>" +
+        '<input data-speaker-id="' + esc(speaker) + '" class="speaker-entity" type="text" value="' + esc(entity) + '" placeholder="实体 ID（可留空）" style="height:30px;padding:0 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px" />' +
+        "</div>"
+      );
+    })
+    .join("");
+
+  return (
+    '<div class="section-label" style="margin-top:4px"><h2>确认身份</h2><span class="section-note">必须恰好一个 Bot，至少一个用户</span></div>' +
+    (rows || '<p class="section-note">未能解析出说话人。</p>') +
+    '<div class="grid g3" style="margin-top:12px">' +
+      '<label class="field"><span>目标用户 ID</span><input id="impUserId" type="text" placeholder="例如 QQ 号" /></label>' +
+      '<label class="field"><span>目标用户名称</span><input id="impUserName" type="text" placeholder="可留空" /></label>' +
+      '<label class="field"><span>目标 Bot ID</span><input id="impBotId" type="text" placeholder="多 Bot 时必填" value="' + esc(compact(botInfo.bot_id) || compact(botInfo.id)) + '" /></label>' +
+      '<label class="field"><span>平台</span><input id="impPlatform" type="text" value="qq" /></label>' +
+      '<label class="field"><span>会话 ID</span><input id="impSession" type="text" placeholder="留空自动推断" /></label>' +
+      '<label class="field"><span>关联人物 ID</span><input id="impPersonId" type="text" placeholder="person_...（可留空）" /></label>' +
+    "</div>" +
+    '<div class="pill-row" style="margin-top:12px">' +
+      '<button class="btn is-primary" type="button" id="impStartBtn">开始生成记忆</button>' +
+      '<button class="btn is-ghost" type="button" id="impDiscardBtn">放弃预览</button>' +
+    "</div>"
+  );
+}
+
+defineView("chatimport", {
+  title: "历史聊天导入",
+  navLabel: "历史聊天",
+  eyebrow: "Import · Chat",
+  hint: "从当前 QQ 连接读取时段记录，或导入已有聊天文件，确认身份后再生成记忆",
+  async load() {
+    if (importState.tab === "qq" && !importState.caps) {
+      importState.caps = await apiTry(() => apiGet("/conversation-import/qq/capabilities"), null);
+    }
+    if (importState.batchId) {
+      importState.status = await apiTry(
+        () => apiGet("/conversation-import/status?batch_id=" + encodeURIComponent(importState.batchId)),
+        null
+      );
+    }
+    return { caps: importState.caps, preview: importState.preview, status: importState.status, tab: importState.tab };
+  },
+  render(data) {
+    const caps = data.caps || {};
+    const adapters = Array.isArray(caps.adapters) ? caps.adapters : [];
+    const available = caps.available === true;
+    const adapterError = adapters.map((item) => compact(item.error)).find((value) => value) || "";
+
+    const qqPanel =
+      '<div class="config-form">' +
+      '<label class="field"><span>当前 Bot 连接</span><select id="qqPlatform"' + (available ? "" : " disabled") + ">" +
+        (adapters.length
+          ? adapters.map((p) => '<option value="' + esc(compact(p.platform_id)) + '">' + esc(compact(p.platform_name) || compact(p.platform_id)) + "</option>").join("")
+          : '<option value="">等待能力检测</option>') +
+      "</select></label>" +
+      '<label class="field"><span>目标好友 QQ</span><input id="qqUserId" type="text" inputmode="numeric" placeholder="输入纯数字 QQ 号" /></label>' +
+      '<div class="grid g2" style="gap:10px">' +
+        '<label class="field"><span>开始时间</span><input id="qqStart" type="datetime-local" /></label>' +
+        '<label class="field"><span>结束时间</span><input id="qqEnd" type="datetime-local" /></label>' +
+      "</div>" +
+      '<div class="pill-row">' +
+        '<button class="btn is-sm is-ghost" type="button" id="qqCapBtn">重新检测</button>' +
+        '<button class="btn is-primary" type="button" id="qqPreviewBtn">读取并生成预览</button>' +
+      "</div>" +
+      (caps.available === false ? '<p class="section-note">' + esc(adapterError || "当前连接不支持读取历史") + "</p>" : "") +
+      "</div>";
+
+    const filePanel =
+      '<div class="config-form">' +
+      '<label class="dropzone" id="fileDrop" for="fileInput">' +
+        '<span aria-hidden="true" style="font-size:20px">＋</span>' +
+        "<b>拖入聊天记录，或点击选择文件</b>" +
+        "<small>支持 TXT、LOG、Markdown 和 QQChatExporter 私聊 JSON，最大 8 MiB</small>" +
+      "</label>" +
+      '<input id="fileInput" type="file" accept=".txt,.log,.md,.json,text/plain,text/markdown,application/json" style="display:none" />' +
+      '<label class="field is-inline"><span>缺失年份</span><input id="fileBaseYear" type="number" min="1970" max="2200" placeholder="通常留空" /></label>' +
+      '<div class="pill-row"><button class="btn is-primary" type="button" id="filePreviewBtn" disabled>解析并预览</button></div>' +
+      '<p class="section-note" id="fileMeta">尚未选择文件</p>' +
+      "</div>";
+
+    const recentPanel =
+      '<div class="config-form">' +
+      '<div class="pill-row"><button class="btn is-sm" type="button" id="recentRefreshBtn">刷新状态</button></div>' +
+      '<div id="recentList"><p class="section-note">点击刷新读取当前导入状态。</p></div>' +
+      "</div>";
+
+    const tabs = [
+      ["qq", "QQ 直接读取"],
+      ["file", "文件导入"],
+      ["recent", "最近任务"],
+    ]
+      .map((item) => '<button class="pill' + (data.tab === item[0] ? " is-active" : "") + '" type="button" data-tab="' + item[0] + '">' + esc(item[1]) + "</button>")
+      .join("");
+
+    const output = data.preview
+      ? card(
+          "预览结果",
+          compact(data.preview.source_name),
+          previewSummary(data.preview) +
+            ((data.preview.warnings || []).length
+              ? '<div class="tag-row" style="margin-top:8px">' + data.preview.warnings.map((w) => badge(clip(w, 40), "warn")).join("") + "</div>"
+              : "") +
+            speakerConfirmHtml(data.preview)
+        )
+      : emptyState("预览会显示在这里", "先选择 QQ 时段或聊天文件。系统只会在你确认身份后开始生成记忆。");
+
+    const statusCard = data.status
+      ? card("导入进度", compact(data.status.state) || "进行中", '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(data.status.result || data.status)) + "</pre>" +
+          (importState.batchId
+            ? '<div class="pill-row" style="margin-top:12px">' +
+              '<button class="btn is-sm" type="button" id="impPauseBtn">暂停</button>' +
+              '<button class="btn is-sm" type="button" id="impResumeBtn">继续</button>' +
+              '<button class="btn is-sm is-danger" type="button" id="impRollbackBtn">回滚批次</button>' +
+              "</div>"
+            : ""))
+      : "";
+
+    return (
+      '<div class="grid" style="gap:16px">' +
+      '<div class="section-label"><h2>选择来源</h2><span class="section-note">两种来源共用身份确认与记忆整理流程</span></div>' +
+      '<div class="pill-row">' + tabs + "</div>" +
+      '<div class="grid split-2">' +
+        card(
+          data.tab === "qq" ? "QQ 直接读取" : data.tab === "file" ? "文件导入" : "最近任务",
+          data.tab === "qq" ? "通过 NapCat / aiocqhttp 好友历史接口读取" : data.tab === "file" ? "适合接口不可用或已有导出文件" : "查看、继续或回滚批次",
+          data.tab === "qq" ? qqPanel : data.tab === "file" ? filePanel : recentPanel
+        ) +
+        '<div style="display:grid;gap:16px">' + output + statusCard + "</div>" +
+      "</div>" +
+      "</div>"
+    );
+  },
+  mount(node) {
+    $$("[data-tab]", node).forEach((button) => {
+      button.addEventListener("click", () => {
+        importState.tab = button.dataset.tab;
+        go("chatimport");
+      });
+    });
+
+    const qqCap = $("#qqCapBtn", node);
+    if (qqCap) {
+      qqCap.addEventListener("click", async () => {
+        await withBusy("正在检测能力…", async () => {
+          importState.caps = await apiTry(() => apiGet("/conversation-import/qq/capabilities"), null);
+          toast("能力检测完成", "ok");
+          go("chatimport");
+        });
+      });
+    }
+
+    const qqPreview = $("#qqPreviewBtn", node);
+    if (qqPreview) {
+      qqPreview.addEventListener("click", async () => {
+        const payload = {
+          platform_id: $("#qqPlatform", node).value,
+          user_id: $("#qqUserId", node).value.trim(),
+          start_at: $("#qqStart", node).value,
+          end_at: $("#qqEnd", node).value,
+        };
+        if (!payload.user_id) {
+          toast("请填写目标好友 QQ", "error");
+          return;
+        }
+        await withBusy("正在读取历史…", async () => {
+          try {
+            const result = await apiPost("/conversation-import/qq/preview", payload);
+            const preview = result.result || result;
+            const previewStats = preview && preview.stats && typeof preview.stats === "object" ? preview.stats : {};
+            const messageCount = int(previewStats.message_count ?? previewStats.messages ?? 0);
+            if (!preview || messageCount <= 0) {
+              toast("没读到这个 QQ 号的历史消息：确认号是否填对、时间范围覆盖到聊天、当前连接支持读取历史", "warn");
+              return;
+            }
+            importState.preview = preview;
+            toast("预览已生成：" + messageCount + " 条消息", "ok");
+            go("chatimport");
+          } catch (error) {
+            toast("读取失败：" + (error.message || error), "error");
+          }
+        }, 1200);
+      });
+    }
+
+    const fileInput = $("#fileInput", node);
+    if (fileInput) {
+      fileInput.addEventListener("change", () => {
+        const file = fileInput.files && fileInput.files[0];
+        const meta = $("#fileMeta", node);
+        const btn = $("#filePreviewBtn", node);
+        if (!file) return;
+        meta.textContent = file.name + " · " + (file.size / 1048576).toFixed(2) + " MiB";
+        btn.disabled = false;
+      });
+    }
+
+    const filePreview = $("#filePreviewBtn", node);
+    if (filePreview) {
+      filePreview.addEventListener("click", async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        const buffer = await file.arrayBuffer();
+        let binary = "";
+        const bytes = new Uint8Array(buffer);
+        for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+        await withBusy("正在解析文件…", async () => {
+          const result = await apiPost("/conversation-import/upload", {
+            filename: file.name,
+            content_base64: window.btoa(binary),
+            base_year: int($("#fileBaseYear", node).value) || 0,
+          });
+          importState.preview = result.result || result;
+          toast("预览已生成", "ok");
+          go("chatimport");
+        });
+      });
+    }
+
+    const recentRefresh = $("#recentRefreshBtn", node);
+    if (recentRefresh) {
+      recentRefresh.addEventListener("click", async () => {
+        await withBusy("正在读取状态…", async () => {
+          const result = await apiTry(() => apiGet("/conversation-import/status"), null);
+          const list = $("#recentList", node);
+          const payload = result && result.result ? result.result : result;
+          list.innerHTML =
+            '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' +
+            esc(jsonPreview(payload)) +
+            "</pre>";
+        });
+      });
+    }
+
+    const startBtn = $("#impStartBtn", node);
+    if (startBtn) {
+      startBtn.addEventListener("click", async () => {
+        const speakerMap = {};
+        $$(".speaker-role", node).forEach((select) => {
+          const idInput = $('[data-speaker-id="' + CSS.escape(select.dataset.speaker) + '"]', node);
+          speakerMap[select.dataset.speaker] = {
+            role: select.value,
+            entity_id: idInput ? idInput.value.trim() : "",
+            display_name: select.dataset.speaker,
+          };
+        });
+        const payload = {
+          upload_id: compact(importState.preview.upload_id),
+          speaker_map: speakerMap,
+          user_id: $("#impUserId", node).value.trim(),
+          user_name: $("#impUserName", node).value.trim(),
+          bot_id: $("#impBotId", node).value.trim(),
+          bot_name: "Bot",
+          platform: $("#impPlatform", node).value.trim() || "qq",
+          session_id: $("#impSession", node).value.trim(),
+          subject_person_id: $("#impPersonId", node).value.trim(),
+        };
+        if (!payload.user_id || !payload.bot_id) {
+          toast("请填写目标用户 ID 与 Bot ID", "error");
+          return;
+        }
+        await withBusy("正在生成记忆…", async () => {
+          const result = await apiPost("/conversation-import/start", payload);
+          const body = result.result || result;
+          importState.batchId = compact(body.batch_id) || compact(body.id);
+          importState.preview = null;
+          invalidatePool();
+          toast("导入已启动", "ok");
+          go("chatimport");
+        });
+      });
+    }
+
+    const discard = $("#impDiscardBtn", node);
+    if (discard) {
+      discard.addEventListener("click", () => {
+        importState.preview = null;
+        go("chatimport");
+      });
+    }
+
+    const bindBatch = (id, action) => {
+      const button = $(id, node);
+      if (!button) return;
+      button.addEventListener("click", async () => {
+        await withBusy("正在处理…", async () => {
+          await apiPost("/conversation-import/" + action, { batch_id: importState.batchId });
+          toast("操作已提交", "ok");
+          go("chatimport");
+        });
+      });
+    };
+    bindBatch("#impPauseBtn", "pause");
+    bindBatch("#impResumeBtn", "resume");
+    bindBatch("#impRollbackBtn", "rollback");
+  },
+});
+
+/* ============================================================
+   视图：维护与迁移
+   ============================================================ */
+const PRESET_LABELS = { light: "轻量", standard: "标准", companion: "陪伴" };
+let migrateOutput = null;
+
+defineView("migrate", {
+  title: "维护与迁移",
+  navLabel: "维护与迁移",
+  eyebrow: "Import · Maintenance",
+  hint: "运行预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
+  async load() {
+    const preset = await apiTry(() => apiGet("/operations/preset"), { preset: {} });
+    return { preset: preset.preset || {}, output: migrateOutput };
+  },
+  render(data) {
+    const preset = data.preset || {};
+    const current = compact(preset.preset) || compact(preset.current) || "-";
+
+    const presets =
+      '<div class="tool-block"><b>1. 运行预设</b>' +
+      "<p>轻量关闭外部检索调用；标准平衡功能与成本；陪伴提高关系与连续性记忆预算。已有 Provider 选择不会被覆盖。</p>" +
+      '<div class="tool-actions">' +
+      Object.keys(PRESET_LABELS)
+        .map((key) => '<button class="btn is-sm' + (current === key ? " is-primary" : "") + '" type="button" data-preset="' + key + '">' + PRESET_LABELS[key] + "</button>")
+        .join("") +
+      '<span class="badge" style="margin-left:auto">当前：' + esc(PRESET_LABELS[current] || current) + "</span>" +
+      "</div></div>";
+
+    const tools = [
+      {
+        title: "2. 运维诊断",
+        desc: "查看检索路径、缓存命中率、模型 Token 与耗时。",
+        action: "diagnosticsBtn",
+        label: "生成诊断",
+      },
+      {
+        title: "3. 可移植数据",
+        desc: "仅用于本插件导出的 UTF-8 JSONL，包含记忆、身份、关系、时间线与 ACL。",
+        input: "portablePath",
+        placeholder: "导入时填写 JSONL 路径；导出无需填写",
+        actions: [
+          ["portableExportBtn", "导出"],
+          ["portablePreviewBtn", "预览"],
+          ["portableImportBtn", "导入"],
+        ],
+      },
+      {
+        title: "4. LivingMemory 导入",
+        desc: "先预览可导入数量和跳过原因，再执行导入。当前策略只导入完整摘要。",
+        input: "lmPath",
+        placeholder: "LivingMemory 数据库路径，可留空自动扫描",
+        actions: [
+          ["lmPreviewBtn", "预览导入"],
+          ["lmRunBtn", "执行导入"],
+        ],
+      },
+      {
+        title: "5. 内容修复",
+        desc: "修复早期导入后只剩旧库编号的记忆。",
+        input: "lmRepairPath",
+        placeholder: "LivingMemory 数据库路径，可留空自动扫描",
+        actions: [["lmRepairBtn", "修复内容"]],
+      },
+      {
+        title: "6. 维护检查",
+        desc: "修复索引、刷新统计并整理数据库状态。",
+        actions: [["maintenanceBtn", "运行维护"]],
+      },
+      {
+        title: "7. 汇总批次释放",
+        desc: "被证据门禁隔离的批次会永远持有其时间线事件，那些原文不会再进入任何后续批次。填批次 ID 后由人工复核决定：重新排队（事件交还，可被新批次消费）或放弃（永久删除原文，无法通过重新排队恢复）。",
+        input: "releaseBatchId",
+        placeholder: "sb_... 批次 ID",
+        actions: [
+          ["releaseRetryBtn", "重新排队"],
+          ["releaseDiscardBtn", "放弃并关闭"],
+        ],
+      },
+      {
+        title: "8. 可回滚记忆审计",
+        desc: "先生成证据约束的预览，再明确应用；已应用批次可回滚。",
+        audits: true,
+        actions: [
+          ["auditPreviewBtn", "生成预览"],
+          ["auditStatusBtn", "读取状态"],
+          ["auditApplyBtn", "应用"],
+          ["auditRollbackBtn", "回滚"],
+        ],
+      },
+      {
+        title: "9. 危险清理",
+        desc: "清空会先备份数据库，再删除记忆、权限规则、时间线、关系、身份与注入日志。",
+        danger: true,
+        actions: [["clearAllBtn", "清空全部记忆"]],
+      },
+    ]
+      .map((tool) => {
+        const input = tool.input
+          ? '<input id="' + tool.input + '" type="text" placeholder="' + esc(tool.placeholder || "") + '" style="height:30px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px" />'
+          : "";
+        const audits = tool.audits
+          ? '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+            '<input id="auditLimit" type="number" min="0" max="100" value="0" style="width:92px;height:30px;padding:0 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px" />' +
+            '<input id="auditBatch" type="text" placeholder="audit_..." style="flex:1;min-width:150px;height:30px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px" />' +
+            "</div>"
+          : "";
+        return (
+          '<div class="tool-block"><b>' + esc(tool.title) + "</b><p>" + esc(tool.desc) + "</p>" +
+          input + audits +
+          '<div class="tool-actions">' +
+          (tool.actions || [])
+            .map((row) => '<button class="btn is-sm' + (tool.danger ? " is-danger" : "") + '" type="button" id="' + row[0] + '">' + esc(row[1]) + "</button>")
+            .join("") +
+          "</div></div>"
+        );
+      })
+      .join("");
+
+    return (
+      '<div class="grid split-2">' +
+      card("维护工具", "按顺序执行更稳妥", presets + tools) +
+      card(
+        "输出",
+        "最近一次操作结果",
+        data.output
+          ? '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(data.output)) + "</pre>"
+          : emptyState("还没有输出", "执行任一操作后，结果会显示在这里。")
+      ) +
+      "</div>"
+    );
+  },
+  mount(node) {
+    const run = async (label, fn) => {
+      await withBusy(label + "…", async () => {
+        try {
+          migrateOutput = await fn();
+          toast(label + "完成", "ok");
+        } catch (error) {
+          migrateOutput = { error: error.message };
+          toast(label + "失败：" + error.message, "error");
+        }
+        go("migrate");
+      });
+    };
+
+    $$("[data-preset]", node).forEach((button) => {
+      button.addEventListener("click", () => run("应用预设", () => apiPost("/operations/preset", { preset: button.dataset.preset })));
+    });
+
+    const bind = (id, fn, label) => {
+      const button = $(id, node);
+      if (button) button.addEventListener("click", () => run(label, fn));
+    };
+
+    bind("#diagnosticsBtn", () => apiGet("/operations/diagnostics"), "生成诊断");
+    bind("#portableExportBtn", () => apiPost("/data/export", {}), "导出数据");
+    bind("#portablePreviewBtn", () => {
+      const path = $("#portablePath", node).value.trim();
+      if (!path) throw new Error("请先填写 JSONL 路径");
+      return apiGet("/data/import/preview?path=" + encodeURIComponent(path));
+    }, "预览导入");
+    bind("#portableImportBtn", () => {
+      const path = $("#portablePath", node).value.trim();
+      if (!path) throw new Error("请先填写 JSONL 路径");
+      return apiPost("/data/import/run", { path });
+    }, "导入数据");
+    bind("#lmPreviewBtn", () => {
+      const input = $("#lmPath", node);
+      const path = input ? input.value.trim() : "";
+      return apiGet("/import/livingmemory/preview?path=" + encodeURIComponent(path));
+    }, "预览迁移");
+    bind("#lmRunBtn", () => apiPost("/import/livingmemory/run", { path: $("#lmPath", node).value.trim() }), "执行迁移");
+    bind("#lmRepairBtn", () => apiPost("/maintenance/repair_livingmemory_content", { path: $("#lmRepairPath", node).value.trim() }), "修复内容");
+    bind("#maintenanceBtn", () => apiPost("/maintenance", {}), "运行维护");
+    bind("#releaseRetryBtn", () => {
+      const batchId = $("#releaseBatchId", node).value.trim();
+      if (!batchId) throw new Error("请先填写批次 ID");
+      return apiPost("/maintenance/release_summary_batch", { batch_id: batchId, mode: "retry" });
+    }, "释放批次事件");
+    bind("#releaseDiscardBtn", async () => {
+      const batchId = $("#releaseBatchId", node).value.trim();
+      if (!batchId) throw new Error("请先填写批次 ID");
+      const confirmed = await showInlineConfirmation(
+        "放弃该批次的事件",
+        "这些原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？",
+        "放弃"
+      );
+      if (!confirmed) throw new Error("已取消");
+      return apiPost("/maintenance/release_summary_batch", { batch_id: batchId, mode: "discard" });
+    }, "放弃批次事件");
+    bind("#auditPreviewBtn", () => apiPost("/maintenance/audit/preview", { limit: int($("#auditLimit", node).value) }), "生成审计预览");
+    bind("#auditStatusBtn", () => apiGet("/maintenance/audit/status?batch_id=" + encodeURIComponent($("#auditBatch", node).value.trim())), "读取审计状态");
+    bind("#auditApplyBtn", () => apiPost("/maintenance/audit/apply", { batch_id: $("#auditBatch", node).value.trim(), confirm: "应用" }), "应用审计");
+    bind("#auditRollbackBtn", () => apiPost("/maintenance/audit/rollback", { batch_id: $("#auditBatch", node).value.trim(), confirm: "回滚" }), "回滚审计");
+    bind("#clearAllBtn", async () => {
+      const confirmed = await showInlineConfirmation("清空全部记忆", "将清空全部记忆数据（会先备份数据库）。确定继续？", "清空");
+      if (!confirmed) throw new Error("已取消");
+      return apiPost("/maintenance/clear_all", { confirm: "清空" });
+    }, "清空记忆");
+  },
+});
+
+/* ============================================================
+   视图：待修复批次
+   ============================================================ */
+const QUARANTINE_PAGE_SIZE = 50;
+let quarantineOffset = 0;
+let queueOffset = 0;
+let processedOffset = 0;
+let quarantineTab = "quarantined";
+
+const BATCH_TAB_META = {
+  quarantined: {
+    title: "待修复批次",
+    eyebrow: "Quarantine · Review",
+    hint: "被隔离的总结批次：原文事件已冻结，需人工复核后重新排队或放弃",
+  },
+  pending: {
+    title: "排队处理",
+    eyebrow: "Queue · Pending",
+    hint: "排队等待整理的批次，只读；具体等待原因见整理进度，总结失败的会进入「待修复」",
+  },
+  processed: {
+    title: "已处理批次",
+    eyebrow: "Processed · History",
+    hint: "已经总结完的批次：产出记忆或确认没有新增，只读",
+  },
+};
+
+const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
+  const meta = BATCH_TAB_META[fixedTab];
+  const isRepair = fixedTab === "quarantined";
+  return {
+    title: meta.title,
+    navLabel: meta.title,
+    eyebrow: meta.eyebrow,
+    hint: meta.hint,
+    async load() {
+      const [batches, recovery] = await Promise.all([
+        apiTry(() => apiGet("/maintenance/summary_batches?state=" + fixedTab + "&limit=" + QUARANTINE_PAGE_SIZE + "&offset=" + getOffset()), { total: 0, legacy_failures: 0, batches: [] }),
+        fixedTab === "pending" ? apiTry(() => apiGet("/maintenance/summary_status"), null) : null,
+      ]);
+      return { ...batches, recovery: recovery && recovery.status };
+    },
+    render(data) {
+      const total = int(data.total);
+      const legacy = int(data.legacy_failures);
+      const batches = Array.isArray(data.batches) ? data.batches : [];
+      const offset = getOffset();
+      const pageTo = offset + batches.length;
+
+      const tone = isRepair ? "gold" : fixedTab === "pending" ? "accent" : "private";
+      const summary =
+        '<div class="pill-row" style="gap:8px;margin-bottom:12px">' +
+        badge(meta.title + " " + fmtInt(total), tone) +
+        (isRepair ? badge("旧版失败记录 " + fmtInt(legacy), "fact") : "") +
+        "</div>";
+
+      const bulk = isRepair
+        ? '<div class="tool-actions" style="margin-bottom:12px">' +
+          '<button class="btn is-sm" type="button" id="qRetryAllBtn">全部重新排队</button>' +
+          '<button class="btn is-sm is-danger" type="button" id="qDiscardAllBtn">全部放弃</button>' +
+          '<button class="btn is-sm" type="button" id="qRefreshBtn">刷新</button>' +
+          '<button class="btn is-sm" type="button" data-goto="queue">看排队处理</button>' +
+          '<button class="btn is-sm" type="button" data-goto="processed">看已处理</button>' +
+          "</div>"
+        : '<div class="tool-actions" style="margin-bottom:12px">' +
+          '<span class="kpi-foot" style="align-self:center">' +
+          (fixedTab === "pending"
+            ? "请结合整理进度查看等待原因；身份缺失或冲突的批次不会自动调用模型。"
+            : "这些批次已经处理完，仅供查阅；失败的会进「待修复」。") +
+          "</span>" +
+          '<button class="btn is-sm" type="button" id="qRefreshBtn">刷新</button>' +
+          '<button class="btn is-sm" type="button" data-goto="quarantine">去待修复</button>' +
+          (fixedTab === "pending"
+            ? '<button class="btn is-sm" type="button" data-goto="processed">看已处理</button>'
+            : '<button class="btn is-sm" type="button" data-goto="queue">看排队处理</button>') +
+          "</div>";
+
+      const pager =
+        '<div class="pill-row" style="justify-content:space-between;align-items:center;margin-top:12px">' +
+        '<button class="btn is-sm" type="button" id="qPrevBtn"' + (offset <= 0 ? " disabled" : "") + ">上一页</button>" +
+        '<span class="kpi-foot">' + (batches.length ? offset + 1 + "–" + pageTo + " / " + fmtInt(total) : "无记录") + "</span>" +
+        '<button class="btn is-sm" type="button" id="qNextBtn"' + (pageTo >= total ? " disabled" : "") + ">下一页</button>" +
+        "</div>";
+
+      const rows = batches.length
+        ? '<div class="row-list">' +
+          batches
+            .map((item) =>
+              '<div class="row">' +
+              '<div class="row-main">' +
+              '<div class="row-title">' + esc(compact(item.session_id)) + "</div>" +
+              '<div class="row-sub">' + esc(compact(item.last_error) || "（无错误摘要）") + "</div>" +
+              '<div class="row-sub" style="font-family:var(--font-mono)">' + esc(item.id) + "</div>" +
+              '<div class="row-meta">' +
+              badge("事件 " + fmtInt(item.event_count), "group") +
+              badge(compact(item.scope), "fact") +
+              (fixedTab === "processed"
+                ? badge(item.state === "no_memory" ? "无新增记忆" : "已总结", item.state === "no_memory" ? "gold" : "accent")
+                : "") +
+              badge(String(item.updated_at || "").slice(0, 16), "private") +
+              "</div></div>" +
+              (isRepair
+                ? '<div class="tool-actions" style="margin-top:0">' +
+                  '<button class="btn is-sm" type="button" data-q-action="retry" data-q-batch="' + esc(item.id) + '">重新排队</button>' +
+                  '<button class="btn is-sm is-danger" type="button" data-q-action="discard" data-q-batch="' + esc(item.id) + '">放弃</button>' +
+                  "</div>"
+                : "") + "</div>"
+            )
+            .join("") +
+          "</div>"
+        : isRepair
+          ? emptyState("没有待修复批次", "被隔离的总结批次会出现在这里，可逐条或整批重新排队 / 放弃。")
+          : fixedTab === "pending"
+            ? emptyState("没有排队中的批次", "未分批原文另见整理进度，不能据此判断所有原文已处理。")
+            : emptyState("没有已处理批次", "总结完成的批次会出现在这里。");
+
+      return (
+        '<div class="grid">' +
+        (fixedTab === "pending" ? summaryRecoveryCard(data.recovery) : "") +
+        card(
+          meta.title,
+          isRepair
+            ? "隔离批次持有其原文事件，释放后事件才会重新进入总结流程"
+            : fixedTab === "pending"
+              ? "排队等待整理的批次，只读；具体等待原因见上方整理进度，总结失败的会进入「待修复」"
+              : "已完成的总结批次，仅供查阅",
+          summary + bulk + rows + pager
+        ) +
+        "</div>"
+      );
+    },
+    mount(node) {
+      const run = async (label, fn, minMs) => {
+        await withBusy(label + "…", async () => {
+          try {
+            const result = await fn();
+            const payload = result && typeof result === "object"
+              ? (result.data && typeof result.data === "object" ? result.data : result)
+              : {};
+            const released = payload.released;
+            toast(label + (released !== undefined ? "：" + released + " 条" : "完成"), "ok");
+          } catch (error) {
+            toast(label + "失败：" + error.message, "error");
+          }
+          go(viewId);
+        }, minMs === undefined ? 3000 : minMs);
+      };
+      const bulkRelease = async (mode, label) => {
+        const info = await apiTry(() => apiGet("/maintenance/summary_batches?state=quarantined&limit=1&offset=0"), { total: 0 });
+        const total = int(info.total);
+        let done = 0;
+        let guard = 0;
+        while (guard < 500) {
+          guard += 1;
+          setBusyText(label + " " + done + " / " + total);
+          const result = await apiPost("/maintenance/release_summary_batches", { all: true, mode, limit: 10 });
+          const payload = result && typeof result === "object"
+            ? (result.data && typeof result.data === "object" ? result.data : result)
+            : {};
+          const released = int(payload.released);
+          if (released <= 0) break;
+          done += released;
+        }
+        setBusyText(label + " " + done + " / " + total + " · 完成");
+        return { data: { released: done, total } };
+      };
+      const bind = (id, fn, label, minMs) => {
+        const button = $(id, node);
+        if (button) button.addEventListener("click", () => run(label, fn, minMs));
+      };
+      bind("#qRefreshBtn", () => Promise.resolve({}), "刷新");
+      if (isRepair) {
+        bind("#qRetryAllBtn", async () => {
+          const confirmed = await showInlineConfirmation("全部重新排队", "把全部待修复批次的事件交还，交给后续会话重新总结。确定继续？", "重新排队");
+          if (!confirmed) throw new Error("已取消");
+          return bulkRelease("retry", "已重新排队");
+        }, "全部重新排队", 800);
+        bind("#qDiscardAllBtn", async () => {
+          const confirmed = await showInlineConfirmation("全部放弃", "全部待修复批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？", "全部放弃");
+          if (!confirmed) throw new Error("已取消");
+          return bulkRelease("discard", "已放弃");
+        }, "全部放弃", 800);
+      }
+      const prev = $("#qPrevBtn", node);
+      if (prev) prev.addEventListener("click", () => { setOffset(Math.max(0, getOffset() - QUARANTINE_PAGE_SIZE)); go(viewId); });
+      const next = $("#qNextBtn", node);
+      if (next) next.addEventListener("click", () => { setOffset(getOffset() + QUARANTINE_PAGE_SIZE); go(viewId); });
+      $$("[data-q-action]", node).forEach((button) => {
+        button.addEventListener("click", () => {
+          const batchId = button.dataset.qBatch;
+          if (button.dataset.qAction === "discard") {
+            run("放弃批次", async () => {
+              const confirmed = await showInlineConfirmation("放弃该批次", "该批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？", "放弃");
+              if (!confirmed) throw new Error("已取消");
+              return apiPost("/maintenance/release_summary_batches", { batch_ids: [batchId], mode: "discard" });
+            });
+          } else {
+            run("重新排队", () => apiPost("/maintenance/release_summary_batches", { batch_ids: [batchId], mode: "retry" }));
+          }
+        });
+      });
+    },
+  };
+};
+
+defineView("quarantine", batchesView("quarantined", "quarantine", () => quarantineOffset, (value) => { quarantineOffset = value; }));
+defineView("queue", batchesView("pending", "queue", () => queueOffset, (value) => { queueOffset = value; }));
+defineView("processed", batchesView("processed", "processed", () => processedOffset, (value) => { processedOffset = value; }));
+
+/* ============================================================
+   视图：模块配置
+   ============================================================ */
+const MODULE_LABELS = {
+  appearance: "外观",
+  memory_capture: "记忆捕获",
+  scope_control: "范围控制",
+  portrait: "统一画像",
+  memory_summary: "记忆摘要",
+  historical_chat_import: "历史聊天导入",
+  retrieval: "检索",
+  retrieval_advanced: "检索进阶",
+  memory_injection: "记忆注入",
+  conversation_memory: "对话记忆",
+  conversation_memory_advanced: "对话记忆进阶",
+  core_memory: "核心记忆",
+  context_orchestration: "上下文编排",
+  context_orchestration_advanced: "上下文编排进阶",
+  private_companion_bridge: "陪伴桥接",
+  visibility: "可见性",
+  memory_tools: "记忆工具",
+  memory_reconstruction: "记忆重建",
+  knowledge_graph: "知识图谱",
+  livingmemory_migration: "LivingMemory 迁移",
+  maintenance: "维护",
+  maintenance_audit: "记忆审计",
+  maintenance_decay: "记忆衰减",
+  memory_assertions: "记忆断言",
+  source_semantic: "原文语义",
+  startup: "启动",
+};
+
+// 2.6.2：面板里只把每个模块最常用的几项摆在明面上，其余收进「高级项」折叠，
+// 免得一个模块几十个输入框糊一屏、找不到该改哪一项。完整配置仍在 AstrBot 配置页。
+const CONFIG_COMMON_KEYS = {
+  appearance: ["theme", "ui_style"],
+  memory_capture: ["enabled", "capture_user_messages", "capture_bot_responses", "extract_stable_facts"],
+  scope_control: [
+    "private_capture_enabled",
+    "group_capture_enabled",
+    "private_recall_enabled",
+    "group_recall_enabled",
+    "private_topology_enabled",
+    "group_topology_enabled",
+  ],
+  portrait: ["daily_dispatch_enabled", "min_independent_evidence", "daily_success_limit_per_person"],
+  memory_assertions: ["enabled", "max_per_batch"],
+  memory_summary: [
+    "enabled",
+    "provider_id",
+    "private_provider_id",
+    "group_provider_id",
+    "trigger_event_count",
+    "trigger_interval_minutes",
+    "max_summary_chars",
+  ],
+  historical_chat_import: ["qq_max_range_days", "qq_max_messages", "max_retries"],
+  retrieval: ["embedding_enabled", "embedding_provider_id", "mode", "rerank_provider_id"],
+  retrieval_advanced: ["embedding_top_k", "embedding_weight", "embedding_score_threshold", "mmr_redundancy_weight"],
+  source_semantic: ["enabled", "provider_id"],
+  memory_injection: ["enabled", "top_k", "max_chars", "enable_injection_logs"],
+  memory_humanization: ["enabled", "vivid_full_days", "no_recall_hint_enabled"],
+  conversation_memory: ["enabled", "capture_private_messages", "capture_group_messages", "idle_gap_minutes"],
+  conversation_memory_advanced: [
+    "cross_window_group_to_private_enabled",
+    "cross_window_private_to_group_enabled",
+    "recent_fact_guard_enabled",
+    "topic_shift_guard_enabled",
+  ],
+  core_memory: ["enabled", "max_blocks", "max_chars"],
+  context_orchestration: ["enabled", "query_mode", "include_intent_context"],
+  context_orchestration_advanced: ["stable_memory_limit", "user_profile_limit", "current_window_limit"],
+  persona_memory: ["enabled", "max_chars", "max_items"],
+  private_companion_bridge: ["enabled", "prefer_memory_companion_memory", "accept_external_records"],
+  visibility: ["allow_group_public_in_private", "hide_pending_review", "enable_acl_rules"],
+  memory_tools: ["enable_recall_tool", "enable_remember_tool", "allow_group_remember", "enable_query_progress"],
+  memory_reconstruction: ["enabled", "max_steps", "per_step_limit"],
+  knowledge_graph: ["enabled", "retrieval_expansion_enabled"],
+  livingmemory_migration: ["import_limit", "livingmemory_db_path"],
+  maintenance: ["memory_decay_enabled", "auto_schedule_enabled", "retention_raw_event_days", "backup_before_import"],
+  maintenance_audit: ["enabled", "max_candidates"],
+  maintenance_decay: ["memory_decay_after_days", "memory_decay_idle_days", "memory_decay_gradual_enabled"],
+  startup: ["background_grace_seconds"],
+};
+
+// P8：后端下发的受保护键（可见性 / 桥接闸门 / 凭据类）在面板里只读，
+// 保存时也不提交——面板不能成为修改安全键的通道。
+function protectedConfigSets(data) {
+  const keys = data && Array.isArray(data.protected_keys) ? data.protected_keys : [];
+  const modules = data && Array.isArray(data.protected_modules) ? data.protected_modules : [];
+  return { keys: new Set(keys), modules: new Set(modules) };
+}
+
+function isProtectedConfigKey(guard, moduleId, key) {
+  return guard.modules.has(moduleId) || guard.keys.has(moduleId + "." + key);
+}
+
+defineView("config", {
+  title: "模块配置",
+  navLabel: "模块配置",
+  eyebrow: "Settings · Config",
+  hint: "按模块调整检索、注入、编排与维护策略，保存后立即写入插件配置",
+  async load() {
+    const result = await apiGet("/config/schema");
+    state.configSchema = result;
+    return result;
+  },
+  render(data) {
+    const schema = data.schema || {};
+    const values = data.values || {};
+    const modules = Object.keys(schema);
+    if (!modules.includes(state.configModule)) state.configModule = modules[0] || "appearance";
+    const moduleId = state.configModule;
+    const moduleSchema = schema[moduleId] || { items: {} };
+    const moduleValues = values[moduleId] || {};
+    const items = moduleSchema.items || {};
+    const guard = protectedConfigSets(data);
+
+    const nav = modules
+      .map(
+        (key) =>
+          '<button type="button" class="' + (key === moduleId ? "is-active" : "") + '" data-module="' + esc(key) + '">' +
+          "<span>" + esc(MODULE_LABELS[key] || key) + "</span>" +
+          "<em>" + Object.keys((schema[key] || {}).items || {}).length + "</em></button>"
+      )
+      .join("");
+
+    const commonKeySet = new Set(CONFIG_COMMON_KEYS[moduleId] || []);
+    const commonKeys = Object.keys(items).filter((key) => commonKeySet.has(key));
+    const advancedKeys = Object.keys(items).filter((key) => !commonKeySet.has(key));
+    const renderFields = (keys) =>
+      keys
+        .map((key) => {
+        const item = items[key] || {};
+        const value = moduleValues[key] === undefined ? item.default : moduleValues[key];
+        const desc = compact(item.description) || key;
+        const hint = compact(item.hint);
+        const locked = isProtectedConfigKey(guard, moduleId, key);
+        let input;
+        if (Array.isArray(item.options) && item.options.length) {
+          input =
+            '<select id="cfg_' + esc(key) + '">' +
+            item.options
+              .map((opt) => '<option value="' + esc(opt) + '"' + (String(value) === String(opt) ? " selected" : "") + ">" + esc(opt) + "</option>")
+              .join("") +
+            "</select>";
+        } else if (item.type === "bool" || item.type === "boolean") {
+          input =
+            '<label class="switch"><input type="checkbox" id="cfg_' + esc(key) + '"' + (value ? " checked" : "") + ' /><span class="switch-track"></span><span>' + (value ? "已启用" : "已关闭") + "</span></label>";
+        } else if (item.type === "int" || item.type === "float" || item.type === "number") {
+          input = '<input type="number" id="cfg_' + esc(key) + '" value="' + esc(value === undefined || value === null ? "" : value) + '" step="' + (item.type === "float" ? "0.01" : "1") + '" />';
+        } else if (item.type === "list" || Array.isArray(value)) {
+          input = '<input type="text" id="cfg_' + esc(key) + '" value="' + esc(Array.isArray(value) ? value.join(",") : compact(value)) + '" />';
+        } else {
+          input = '<input type="text" id="cfg_' + esc(key) + '" value="' + esc(value === undefined || value === null ? "" : value) + '" />';
+        }
+        if (locked) input = input.replace(/<(input|select)/, "<$1 disabled");
+        return (
+          '<div class="config-field"><div><div class="cf-label">' + esc(desc) +
+          (locked ? ' <span class="cf-desc">（安全键 · 只读）</span>' : "") + "</div>" +
+          (hint ? '<div class="cf-desc">' + esc(hint) + "</div>" : "") +
+          '<div class="cf-desc mono" style="opacity:.7;margin-top:4px">' + esc(key) + "</div></div>" +
+          '<div class="cf-input">' + input + "</div></div>"
+        );
+      })
+      .join("");
+    const fields = renderFields(commonKeys);
+    const advancedFields = renderFields(advancedKeys);
+
+    return (
+      '<div class="config-layout">' +
+      '<nav class="config-nav">' + nav + "</nav>" +
+      '<div style="display:grid;gap:14px">' +
+        card(
+          MODULE_LABELS[moduleId] || moduleId,
+          compact(moduleSchema.description) || moduleId,
+          '<form id="configForm" class="config-form">' +
+  (fields || (advancedFields ? "" : emptyState("该模块没有可配置项", ""))) +
+  (advancedFields
+    ? '<details class="config-advanced"><summary>高级项（' + advancedKeys.length + " 个）· 一般不用改</summary>" + advancedFields + "</details>"
+    : "") +
+  "</form>",
+          '<button class="btn is-primary is-sm" type="button" id="configSaveBtn">保存本模块</button>'
+        ) +
+        (moduleSchema.hint ? '<p class="section-note">' + esc(moduleSchema.hint) + "</p>" : "") +
+      "</div>" +
+      "</div>"
+    );
+  },
+  mount(node, data) {
+    const schema = data.schema || {};
+    $$("[data-module]", node).forEach((button) => {
+      button.addEventListener("click", () => {
+        state.configModule = button.dataset.module;
+        go("config");
+      });
+    });
+
+    const saveBtn = $("#configSaveBtn", node);
+    if (saveBtn) {
+      saveBtn.addEventListener("click", async () => {
+        const moduleId = state.configModule;
+        const items = (schema[moduleId] || {}).items || {};
+        const guard = protectedConfigSets(data);
+        const values = {};
+        Object.keys(items).forEach((key) => {
+          if (isProtectedConfigKey(guard, moduleId, key)) return;
+          const item = items[key] || {};
+          const el = $("#cfg_" + key, node);
+          if (!el) return;
+          if (el.type === "checkbox") values[key] = el.checked;
+          else if (el.type === "number") values[key] = el.value === "" ? null : Number(el.value);
+          else if (Array.isArray(item.options)) values[key] = el.value;
+          else if (item.type === "list" || Array.isArray(items[key].default)) {
+            values[key] = el.value.trim() === "" ? [] : el.value.split(",").map((v) => v.trim());
+          } else values[key] = el.value;
+        });
+        await withBusy("正在保存…", async () => {
+          await apiPost("/config/module/update", { module: moduleId, values });
+          toast("已保存 " + (MODULE_LABELS[moduleId] || moduleId), "ok");
+          invalidatePool();
+          // 配色改完当场生效，不用刷新页面——不然用户会以为这项又没生效
+          if (moduleId === "appearance") syncPalette();
+          go("config");
+        });
+      });
+    }
+
+    $$(".switch input", node).forEach((input) => {
+      input.addEventListener("change", () => {
+        const label = input.parentElement.querySelector("span:last-child");
+        if (label) label.textContent = input.checked ? "已启用" : "已关闭";
+      });
+    });
+  },
+});
+
+/* ============================================================
+   视图：权限拓扑
+   ============================================================ */
+const ACL_MODE_LABELS = { whitelist: "白名单", blacklist: "黑名单" };
+
+const SCOPE_SWITCHES = [
+  ["private_capture_enabled", "私聊捕获"],
+  ["group_capture_enabled", "群聊捕获"],
+  ["private_recall_enabled", "私聊召回"],
+  ["group_recall_enabled", "群聊召回"],
+  ["private_topology_enabled", "私聊参与拓扑"],
+  ["group_topology_enabled", "群聊参与拓扑"],
+];
+
+const ACL_MAX_MATRIX = 8;
+const ACL_MAX_EXPANDED = 16;
+
+const aclState = { query: "", onlyLinked: false, selected: "", expanded: false };
+
+function winKey(scope, id) {
+  return compact(scope) + ":" + compact(id);
+}
+
+function winName(win) {
+  return compact(win.label) || compact(win.target_name) || compact(win.id) || "未命名窗口";
+}
+
+function winColor(scope) {
+  return compact(scope) === "private" ? "var(--c-private)" : compact(scope) === "group" ? "var(--c-group)" : "var(--text-3)";
+}
+
+function winTone(scope) {
+  return compact(scope) === "private" ? "private" : compact(scope) === "group" ? "group" : "";
+}
+
+defineView("acl", {
+  title: "权限拓扑",
+  navLabel: "权限拓扑",
+  eyebrow: "Settings · ACL",
+  hint: "谁可以读到哪个窗口的记忆 —— 授权矩阵、单个窗口策略与全局范围开关",
+  async load() {
+    const result = await apiTry(() => apiGet("/acl/matrix"), null);
+    if (!result) return { error: "权限矩阵读取失败" };
+    return result;
+  },
+  render(data) {
+    if (data.error) return card("权限拓扑", "", emptyState("读取失败", data.error));
+
+    const windows = Array.isArray(data.windows) ? data.windows : [];
+    const rules = Array.isArray(data.rules) ? data.rules : [];
+    const policies = Array.isArray(data.policies) ? data.policies : [];
+    const scopeControl = data.scope_control || {};
+
+    const ruleMap = {};
+    rules.forEach((rule) => {
+      ruleMap[winKey(rule.owner_scope, rule.owner_id) + ">" + winKey(rule.reader_scope, rule.reader_id)] = rule;
+    });
+    const policyMap = {};
+    policies.forEach((policy) => {
+      policyMap[winKey(policy.window_scope, policy.window_id)] = policy;
+    });
+
+    const outDeg = {};
+    const inDeg = {};
+    rules.forEach((rule) => {
+      const owner = winKey(rule.owner_scope, rule.owner_id);
+      const reader = winKey(rule.reader_scope, rule.reader_id);
+      outDeg[owner] = (outDeg[owner] || 0) + 1;
+      inDeg[reader] = (inDeg[reader] || 0) + 1;
+    });
+
+    const query = aclState.query.trim().toLowerCase();
+    let candidates = windows.slice();
+    if (aclState.onlyLinked) {
+      candidates = candidates.filter(
+        (win) => (outDeg[winKey(win.scope, win.id)] || 0) + (inDeg[winKey(win.scope, win.id)] || 0) > 0
+      );
+    }
+    if (query) {
+      candidates = candidates.filter((win) => (winName(win) + " " + compact(win.id)).toLowerCase().indexOf(query) >= 0);
+    }
+    candidates.sort((a, b) => int(b.memory_count) - int(a.memory_count));
+
+    const cap = aclState.expanded ? ACL_MAX_EXPANDED : ACL_MAX_MATRIX;
+    const shown = candidates.slice(0, cap);
+
+    if (!shown.some((win) => winKey(win.scope, win.id) === aclState.selected)) {
+      const ranked = shown.slice().sort((a, b) => {
+        const ka = winKey(a.scope, a.id);
+        const kb = winKey(b.scope, b.id);
+        const diff = (outDeg[kb] || 0) + (inDeg[kb] || 0) - ((outDeg[ka] || 0) + (inDeg[ka] || 0));
+        return diff !== 0 ? diff : int(b.memory_count) - int(a.memory_count);
+      });
+      aclState.selected = ranked.length ? winKey(ranked[0].scope, ranked[0].id) : "";
+    }
+    const selKey = aclState.selected;
+    const selected = shown.find((win) => winKey(win.scope, win.id) === selKey) || null;
+
+    /* ---------- 矩阵 ---------- */
+    let matrix = "";
+    if (!shown.length) {
+      matrix = emptyState("没有可展示的窗口", "调整筛选条件，或先在记忆库里产生一些窗口。");
+    } else {
+      const cols = "grid-template-columns: 138px repeat(" + shown.length + ", 68px)";
+      const headRow =
+        '<div class="mx-corner">被读方 ＼ 读取方</div>' +
+        shown
+          .map(
+            (win, index) =>
+              '<div class="mx-ch" data-c="' + index + '"><b>' + esc(shortId(win.id)) + "</b><span>" +
+              esc(clip(winName(win), 8)) + "</span></div>"
+          )
+          .join("");
+      const bodyRows = shown
+        .map((owner, r) => {
+          const ownerKey = winKey(owner.scope, owner.id);
+          const rowHead =
+            '<button class="mx-rh' + (ownerKey === selKey ? " is-sel" : "") + '" type="button" data-r="' + r +
+            '" data-pick="' + esc(ownerKey) + '"><i style="background:' + winColor(owner.scope) + '"></i><b>' +
+            esc(winName(owner)) + "</b></button>";
+          const cells = shown
+            .map((reader, c) => {
+              if (r === c) return '<div class="mx-cell" data-state="self">自身</div>';
+              const rule = ruleMap[ownerKey + ">" + winKey(reader.scope, reader.id)];
+              const state = rule ? (rule.effect === "deny" ? "deny" : "allow") : "";
+              const glyph =
+                state === "allow"
+                  ? '<span class="dot"></span>'
+                  : state === "deny"
+                  ? '<span class="cross">×</span>'
+                  : "";
+              return (
+                '<button class="mx-cell" type="button" data-state="' + state + '" data-r="' + r + '" data-c="' + c + '"' +
+                ' data-owner-scope="' + esc(owner.scope) + '" data-owner-id="' + esc(owner.id) + '"' +
+                ' data-reader-scope="' + esc(reader.scope) + '" data-reader-id="' + esc(reader.id) + '"' +
+                (rule ? ' data-rule="' + esc(rule.id) + '"' : "") +
+                ' aria-label="' + esc(winName(owner) + " 授权给 " + winName(reader)) + '">' + glyph + "</button>"
+              );
+            })
+            .join("");
+          return rowHead + cells;
+        })
+        .join("");
+      matrix =
+        '<div class="mx-scroll"><div class="mx" id="mxGrid" style="' + cols + '">' + headRow + bodyRows + "</div>" +
+        '<div class="mx-tip" id="mxTip"></div></div>';
+    }
+
+    /* ---------- 授权密度 ---------- */
+    const density = candidates
+      .slice(0, 12)
+      .map((win) => {
+        const key = winKey(win.scope, win.id);
+        return (
+          '<button class="density-chip' + (key === selKey ? " is-sel" : "") + '" type="button" data-pick="' + esc(key) + '">' +
+          esc(winName(win)) + "<em>出 " + int(outDeg[key]) + " · 入 " + int(inDeg[key]) + "</em></button>"
+        );
+      })
+      .join("");
+
+    /* ---------- 选中窗口 ---------- */
+    let windowCard = "";
+    if (selected) {
+      const key = winKey(selected.scope, selected.id);
+      const policy = policyMap[key] || null;
+      const defaultMode = compact(selected.scope) === "group" ? "blacklist" : "whitelist";
+      const readMode = compact(policy && policy.read_mode) || defaultMode;
+      const shareMode = compact(policy && policy.share_mode) || defaultMode;
+      const captureOn = policy && policy.capture_enabled === false ? false : true;
+      const recallOn = policy && policy.recall_enabled === false ? false : true;
+
+      const outbound = rules.filter((rule) => winKey(rule.owner_scope, rule.owner_id) === key);
+      const inbound = rules.filter((rule) => winKey(rule.reader_scope, rule.reader_id) === key);
+
+      const ruleRow = (rule, direction) =>
+        '<div class="row" style="cursor:default"><div class="row-main">' +
+        '<div class="row-title">' + esc(shortId(direction === "out" ? rule.reader_id : rule.owner_id)) + "</div>" +
+        '<div class="row-sub">' + esc(SCOPE_META[compact(direction === "out" ? rule.reader_scope : rule.owner_scope)] ? SCOPE_META[compact(direction === "out" ? rule.reader_scope : rule.owner_scope)].label : compact(direction === "out" ? rule.reader_scope : rule.owner_scope)) + "</div></div>" +
+        '<div class="row-meta">' +
+        badge(rule.effect === "deny" ? "拒绝" : "允许", rule.effect === "deny" ? "danger" : "ok") +
+        (rule.enabled ? "" : badge("停用", "warn")) +
+        '<button class="btn is-sm is-ghost" type="button" data-del-acl="' + esc(rule.id) + '">删除</button>' +
+        "</div></div>";
+
+      const otherOptions = candidates
+        .filter((win) => winKey(win.scope, win.id) !== key)
+        .map(
+          (win) =>
+            '<option value="' + esc(winKey(win.scope, win.id)) + '">' + esc(winName(win)) + "（" +
+            esc(SCOPE_META[compact(win.scope)] ? SCOPE_META[compact(win.scope)].label : compact(win.scope)) + "）</option>"
+        )
+        .join("");
+
+      windowCard =
+        card(
+          "选中窗口",
+          policy ? "已单独设置策略" : "沿用范围默认",
+          '<div style="display:flex;align-items:center;gap:9px;margin-bottom:12px">' +
+            '<span style="width:8px;height:8px;border-radius:99px;background:' + winColor(selected.scope) + ';flex:none"></span>' +
+            '<div style="min-width:0"><div style="font-size:14px;font-weight:620">' + esc(winName(selected)) + "</div>" +
+            '<div class="mono" style="font-size:11px;color:var(--text-3)">' + esc(compact(selected.id)) + " · " + fmtInt(selected.memory_count) + " 条记忆</div></div>" +
+            badge(SCOPE_META[compact(selected.scope)] ? SCOPE_META[compact(selected.scope)].label : compact(selected.scope), winTone(selected.scope)) +
+          "</div>" +
+          '<div class="section-label" style="margin:2px 0 8px"><h2 style="font-size:11px">出站授权</h2><span class="section-note">谁可以读这里的记忆 · ' + outbound.length + " 条</span></div>" +
+          (outbound.length
+            ? '<div class="row-list">' + outbound.map((rule) => ruleRow(rule, "out")).join("") + "</div>"
+            : '<p class="section-note" style="margin-bottom:10px">还没有把这里的记忆授权给任何窗口。</p>') +
+          '<div class="section-label" style="margin:14px 0 8px"><h2 style="font-size:11px">入站授权</h2><span class="section-note">这里能读到哪些记忆 · ' + inbound.length + " 条</span></div>" +
+          (inbound.length
+            ? '<div class="row-list">' + inbound.map((rule) => ruleRow(rule, "in")).join("") + "</div>"
+            : '<p class="section-note" style="margin-bottom:10px">这里还不能读到其他窗口的记忆。</p>') +
+          '<div class="section-label" style="margin:14px 0 8px"><h2 style="font-size:11px">快速授权</h2></div>' +
+          '<div style="display:grid;grid-template-columns:minmax(0,1fr) 96px auto;gap:7px;align-items:center">' +
+            '<select id="aclAddTarget" style="height:32px;padding:0 9px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px">' +
+            (otherOptions || '<option value="">没有其他窗口</option>') + "</select>" +
+            '<select id="aclAddEffect" style="height:32px;padding:0 9px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px">' +
+              '<option value="allow">允许</option><option value="deny">拒绝</option>' +
+            "</select>" +
+            '<button class="btn is-sm is-primary" type="button" id="aclAddBtn">添加</button>' +
+          "</div>" +
+          '<p class="section-note" style="margin-top:7px">等价于在矩阵里点这一格：从「本窗口」授权给所选窗口。</p>'
+        ) +
+        card(
+          "窗口策略",
+          policy ? "已单独设置" : "沿用范围默认（" + ACL_MODE_LABELS[defaultMode] + "）",
+          '<div class="config-form">' +
+            '<div class="field is-inline"><span>读取模式</span><select id="aclReadMode">' +
+              Object.keys(ACL_MODE_LABELS).map((key) => '<option value="' + key + '"' + (readMode === key ? " selected" : "") + ">" + ACL_MODE_LABELS[key] + "</option>").join("") +
+            "</select></div>" +
+            '<div class="field is-inline"><span>共享模式</span><select id="aclShareMode">' +
+              Object.keys(ACL_MODE_LABELS).map((key) => '<option value="' + key + '"' + (shareMode === key ? " selected" : "") + ">" + ACL_MODE_LABELS[key] + "</option>").join("") +
+            "</select></div>" +
+            '<label class="switch"><input type="checkbox" id="aclCapture"' + (captureOn ? " checked" : "") + ' /><span class="switch-track"></span><span>捕获新记忆</span></label>' +
+            '<label class="switch"><input type="checkbox" id="aclRecall"' + (recallOn ? " checked" : "") + ' /><span class="switch-track"></span><span>参与召回</span></label>' +
+            '<div class="pill-row" style="justify-content:flex-end">' +
+              '<button class="btn is-sm is-primary" type="button" id="aclPolicySave">保存策略</button>' +
+            "</div>" +
+          "</div>"
+        );
+    } else {
+      windowCard = card("选中窗口", "", emptyState("没有可选窗口", "先在左侧矩阵里选择一个窗口。")) +
+        card("窗口策略", "", emptyState("无策略", "选择窗口后可单独设置读写模式。"));
+    }
+
+    /* ---------- 范围开关 ---------- */
+    const scopeGrid =
+      '<div class="grid g3" style="gap:10px 14px">' +
+      SCOPE_SWITCHES.map(
+        (row) =>
+          '<label class="switch"><input type="checkbox" data-scope-control="' + row[0] + '"' +
+          (scopeControl[row[0]] ? " checked" : "") + ' /><span class="switch-track"></span><span>' + esc(row[1]) + "</span></label>"
+      ).join("") +
+      "</div>";
+
+    const denyCount = rules.filter((rule) => rule.effect === "deny").length;
+
+    return (
+      '<div class="grid" style="gap:14px">' +
+      '<div class="kpi-row">' +
+        kpi("参与拓扑的窗口", fmtInt(windows.length), "矩阵展示 " + fmtInt(shown.length) + " 个", "fact") +
+        kpi("授权规则", fmtInt(rules.length), "跨窗口读写授权", "gold") +
+        kpi("其中拒绝", fmtInt(denyCount), "显式禁止读取", denyCount ? "relation" : "fact") +
+        kpi("窗口策略", fmtInt(policies.length), "未设置走范围默认", "accent") +
+      "</div>" +
+      '<div class="grid split-2">' +
+        card(
+          "授权矩阵",
+          "行＝被读方 · 列＝读取方",
+          '<div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:11px">' +
+            '<div class="pill-row">' +
+              '<button class="pill' + (aclState.onlyLinked ? "" : " is-active") + '" type="button" data-acl-filter="all">全部窗口</button>' +
+              '<button class="pill' + (aclState.onlyLinked ? " is-active" : "") + '" type="button" data-acl-filter="linked">仅显示有规则</button>' +
+            "</div>" +
+            '<input id="aclQuery" type="search" placeholder="搜索窗口名或 ID" value="' + esc(aclState.query) +
+              '" style="flex:1;min-width:150px;height:30px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px;outline:none" />' +
+            (candidates.length > shown.length || aclState.expanded
+              ? '<button class="pill" type="button" data-acl-filter="expand">' +
+                (aclState.expanded ? "收起" : "显示全部 " + fmtInt(candidates.length) + " 个 ›") + "</button>"
+              : "") +
+          "</div>" +
+          matrix +
+          '<div class="pill-row" style="margin-top:11px;font-size:11px;color:var(--text-3)">' +
+            '<span class="badge" data-tone="ok">● 允许读取</span>' +
+            '<span class="badge" data-tone="danger">× 拒绝读取</span>' +
+            '<span class="badge">空 未显式授权</span>' +
+            '<span class="badge">自身 同窗口无需授权</span>' +
+          "</div>" +
+          '<p class="section-note" style="margin-top:9px">点击格子循环切换：未授权 → 允许 → 拒绝 → 未授权。灰色空格不代表禁止，由两侧窗口策略共同判定。</p>' +
+          (density
+            ? '<div class="section-label" style="margin:16px 0 8px"><h2 style="font-size:11px">窗口授权密度</h2><span class="section-note">出站 / 入站</span></div>' +
+              '<div class="density-wrap">' + density + "</div>"
+            : "")
+        ) +
+        '<div style="display:grid;gap:14px;align-content:start">' + windowCard + "</div>" +
+      "</div>" +
+      card(
+        "范围开关",
+        "关闭只停用对应能力，不删除已有记忆；参与拓扑关闭后，该范围的窗口不再出现在矩阵里",
+        scopeGrid,
+        '<button class="btn is-sm is-primary" type="button" id="aclScopeSave">保存范围开关</button>'
+      ) +
+      "</div>"
+    );
+  },
+  mount(node) {
+    const grid = $("#mxGrid", node);
+    const tip = $("#mxTip", node);
+
+    if (grid) {
+      const clearHot = () => {
+        $$(".is-hot", grid).forEach((item) => item.classList.remove("is-hot"));
+      };
+      grid.addEventListener("mouseover", (event) => {
+        const cell = event.target.closest(".mx-cell");
+        if (!cell || cell.dataset.state === "self") {
+          clearHot();
+          if (tip) tip.classList.remove("is-on");
+          return;
+        }
+        const r = cell.dataset.r;
+        const c = cell.dataset.c;
+        clearHot();
+        $$('.mx-cell[data-r="' + r + '"], .mx-cell[data-c="' + c + '"]', grid).forEach((item) =>
+          item.classList.add("is-hot")
+        );
+        const rowHead = $('.mx-rh[data-r="' + r + '"]', grid);
+        if (rowHead) rowHead.classList.add("is-hot");
+        const colHead = $('.mx-ch[data-c="' + c + '"]', grid);
+        if (colHead) colHead.classList.add("is-hot");
+        cell.classList.add("is-hot");
+        if (tip) {
+          const state = cell.dataset.state;
+          const now =
+            state === "allow"
+              ? "当前：允许读取"
+              : state === "deny"
+              ? "当前：拒绝读取"
+              : "当前：未显式授权（按双方策略判定）";
+          const next =
+            state === "allow" ? "点击改为「拒绝」" : state === "deny" ? "点击「清除规则」" : "点击授权「允许」";
+          tip.innerHTML =
+            '<div class="tip-title">' + esc(cell.getAttribute("aria-label") || "") + "</div>" +
+            '<div class="tip-now">' + esc(now) + "</div>" +
+            '<div class="tip-hint">' + esc(next) + "</div>";
+          tip.style.left = cell.offsetLeft + cell.offsetWidth / 2 + "px";
+          tip.style.top = cell.offsetTop + "px";
+          tip.classList.add("is-on");
+        }
+      });
+      grid.addEventListener("mouseleave", () => {
+        clearHot();
+        if (tip) tip.classList.remove("is-on");
+      });
+    }
+
+    const cycle = async (cell) => {
+      const payload = {
+        owner_scope: cell.dataset.ownerScope,
+        owner_id: cell.dataset.ownerId,
+        reader_scope: cell.dataset.readerScope,
+        reader_id: cell.dataset.readerId,
+      };
+      const state = cell.dataset.state;
+      const ruleId = compact(cell.dataset.rule);
+      if (state === "allow") {
+        await apiPost("/acl/upsert", Object.assign({ effect: "deny", enabled: true }, payload));
+        toast("已改为拒绝读取", "ok");
+      } else if (state === "deny") {
+        if (!ruleId) {
+          toast("找不到对应规则，请刷新后重试", "error");
+          return;
+        }
+        await apiPost("/acl/delete", { id: ruleId });
+        toast("已清除授权规则", "ok");
+      } else {
+        await apiPost("/acl/upsert", Object.assign({ effect: "allow", enabled: true }, payload));
+        toast("已授权读取", "ok");
+      }
+      invalidatePool();
+      go("acl");
+    };
+
+    $$(".mx-cell[data-owner-id]", node).forEach((cell) => {
+      cell.addEventListener("click", async () => {
+        await withBusy("正在更新授权…", () => cycle(cell));
+      });
+    });
+
+    $$("[data-pick]", node).forEach((button) => {
+      button.addEventListener("click", () => {
+        aclState.selected = button.dataset.pick;
+        go("acl");
+      });
+    });
+
+    $$("[data-acl-filter]", node).forEach((button) => {
+      button.addEventListener("click", () => {
+        const mode = button.dataset.aclFilter;
+        if (mode === "all") aclState.onlyLinked = false;
+        else if (mode === "linked") aclState.onlyLinked = true;
+        else if (mode === "expand") aclState.expanded = !aclState.expanded;
+        go("acl");
+      });
+    });
+
+    const queryInput = $("#aclQuery", node);
+    if (queryInput) {
+      const apply = () => {
+        aclState.query = queryInput.value.trim();
+        go("acl");
+      };
+      queryInput.addEventListener("change", apply);
+      queryInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") apply();
+      });
+    }
+
+    $$("[data-del-acl]", node).forEach((button) => {
+      button.addEventListener("click", async () => {
+        await withBusy("正在删除…", async () => {
+          await apiPost("/acl/delete", { id: button.dataset.delAcl });
+          invalidatePool();
+          toast("规则已删除", "ok");
+          go("acl");
+        });
+      });
+    });
+
+    const addBtn = $("#aclAddBtn", node);
+    if (addBtn) {
+      addBtn.addEventListener("click", async () => {
+        const target = $("#aclAddTarget", node).value;
+        const effect = $("#aclAddEffect", node).value;
+        const parts = target.split(":");
+        if (parts.length < 2) {
+          toast("请先选择目标窗口", "error");
+          return;
+        }
+        const current = compact(aclState.selected).split(":");
+        await withBusy("正在添加…", async () => {
+          await apiPost("/acl/upsert", {
+            owner_scope: current[0] || "",
+            owner_id: current.slice(1).join(":") || "",
+            reader_scope: parts[0] || "",
+            reader_id: parts.slice(1).join(":") || "",
+            effect,
+            enabled: true,
+          });
+          invalidatePool();
+          toast("授权已添加", "ok");
+          go("acl");
+        });
+      });
+    }
+
+    const policySave = $("#aclPolicySave", node);
+    if (policySave) {
+      policySave.addEventListener("click", async () => {
+        const current = compact(aclState.selected).split(":");
+        await withBusy("正在保存…", async () => {
+          await apiPost("/acl/policy", {
+            window_scope: current[0] || "",
+            window_id: current.slice(1).join(":") || "",
+            read_mode: $("#aclReadMode", node).value,
+            share_mode: $("#aclShareMode", node).value,
+            capture_enabled: $("#aclCapture", node).checked,
+            recall_enabled: $("#aclRecall", node).checked,
+          });
+          invalidatePool();
+          toast("窗口策略已保存", "ok");
+          go("acl");
+        });
+      });
+    }
+
+    const scopeSave = $("#aclScopeSave", node);
+    if (scopeSave) {
+      scopeSave.addEventListener("click", async () => {
+        const values = {};
+        SCOPE_SWITCHES.forEach((row) => {
+          const input = $('[data-scope-control="' + row[0] + '"]', node);
+          if (input) values[row[0]] = input.checked;
+        });
+        await withBusy("正在保存…", async () => {
+          await apiPost("/config/module/update", { module: "scope_control", values });
+          invalidatePool();
+          toast("范围开关已保存", "ok");
+          go("acl");
+        });
+      });
+    }
+  },
+});
+
+/* ============================================================
+   启动
+   ============================================================ */
+function bindShell() {
+  $("#themeToggle").addEventListener("click", () => {
+    applyTheme(state.theme === "dark" ? "light" : "dark");
   });
 
-}
+  $("#drawerClose").addEventListener("click", closeDrawer);
+  $("#scrim").addEventListener("click", closeDrawer);
+  $("#assemblyViewerClose")?.addEventListener("click", closeAssemblyViewer);
+  $("#assemblyViewerRetry")?.addEventListener("click", () => {
+    const id = $("#assemblyViewerFile")?.textContent.replace(/^FILE\s+|\s+\/.*$/g, "").trim();
+    if (id) openAssemblyViewer(id);
+  });
+  $("#assemblyExplode")?.addEventListener("click", () => state.assemblyViewer?.setExploded(true));
+  $("#assemblyAssemble")?.addEventListener("click", () => state.assemblyViewer?.setExploded(false));
+  $("#assemblyReset")?.addEventListener("click", () => state.assemblyViewer?.reset());
 
-async function _updateWindowFeature(input) {
-  const controls = input.closest("[data-window-scope][data-window-id]");
-  if (!controls || _topologyState.busy) return;
-  const feature = input.dataset.windowFeature || "";
-  if (!(feature === "capture" || feature === "recall")) return;
-  _topologyState.busy = true;
-  input.disabled = true;
-  try {
-    await apiPost("/acl/policy", {
-      scope: controls.dataset.windowScope,
-      id: controls.dataset.windowId,
-      [`${feature}_enabled`]: Boolean(input.checked),
+  $("#refreshBtn").addEventListener("click", () => {
+    invalidatePool();
+    refresh();
+  });
+
+  const modeToggle = $("#modeToggle");
+  if (modeToggle) {
+    modeToggle.addEventListener("click", () => {
+      applyMode(state.mode === "cinema" ? "standard" : "cinema");
+      toast(state.mode === "cinema" ? "已进入终端模式" : "已切回标准模式", "ok");
+      go(state.mode === "cinema" ? "overview" : state.view);
     });
-    const fresh = await apiGet("/acl/matrix");
-    _topologyState.data = fresh;
-    _topologyState.busy = false;
-    _rerenderTopology();
-    showToast(`已单独${input.checked ? "启用" : "停用"}${feature === "capture" ? "记录" : "召回"}`);
-  } catch (err) {
-    _topologyState.busy = false;
-    input.checked = !input.checked;
-    input.disabled = false;
-    showToast(err?.message || "窗口设置保存失败", "error");
-  }
-}
-
-async function _resetWindowFeatures() {
-  const controls = document.querySelector("#aclTopologyContainer [data-window-scope][data-window-id]");
-  if (!controls || _topologyState.busy) return;
-  _topologyState.busy = true;
-  try {
-    await apiPost("/acl/policy", {
-      scope: controls.dataset.windowScope,
-      id: controls.dataset.windowId,
-      capture_enabled: null,
-      recall_enabled: null,
-    });
-    const fresh = await apiGet("/acl/matrix");
-    _topologyState.data = fresh;
-    _topologyState.busy = false;
-    _rerenderTopology();
-    showToast("已恢复跟随全局设置");
-  } catch (err) {
-    _topologyState.busy = false;
-    showToast(err?.message || "窗口设置恢复失败", "error");
-  }
-}
-
-function _rerenderTopology() {
-  const container = $("#aclTopologyContainer");
-  if (!container || !_topologyState.data) return;
-  container.innerHTML = renderAclTopology(_topologyState.data);
-  bindAclTopologyInteractions(container);
-}
-
-async function _toggleTopologyPermission(ownerKey, readerKey) {
-  const data = _topologyState.data;
-  if (!data) return;
-  if (_topologyState.busy) return;
-  _topologyState.busy = true;
-  _rerenderTopology();
-  const ownerIdx = ownerKey.indexOf(":");
-  const ownerScope = ownerIdx >= 0 ? ownerKey.slice(0, ownerIdx) : ownerKey;
-  const ownerId = ownerIdx >= 0 ? ownerKey.slice(ownerIdx + 1) : "";
-  const readerIdx = readerKey.indexOf(":");
-  const readerScope = readerIdx >= 0 ? readerKey.slice(0, readerIdx) : readerKey;
-  const readerId = readerIdx >= 0 ? readerKey.slice(readerIdx + 1) : "";
-  const rules = data.rules || [];
-  const policies = data.policies || [];
-  const existing = _findRule(rules, ownerScope, ownerId, readerScope, readerId);
-  const owner = { scope: ownerScope, id: ownerId };
-  const reader = { scope: readerScope, id: readerId };
-  const currentState = _permissionState(owner, reader, rules, policies);
-
-  // Three-state cycle: allow → deny → default → allow → ...
-  let action;
-  if (currentState === "allow") {
-    action = "to_deny";
-  } else if (currentState === "deny") {
-    action = "to_default";
-  } else {
-    // default → allow
-    action = "to_allow";
   }
 
-  try {
-    if (action === "to_default" && existing) {
-      await apiPost("/acl/delete", { id: existing.id });
-      showToast("已恢复默认策略");
-    } else if (action === "to_allow") {
-      await apiPost("/acl/upsert", {
-        owner_scope: ownerScope, owner_id: ownerId,
-        reader_scope: readerScope, reader_id: readerId,
-        effect: "allow", enabled: true,
-      });
-      showToast("已手动允许");
-    } else if (action === "to_deny") {
-      await apiPost("/acl/upsert", {
-        owner_scope: ownerScope, owner_id: ownerId,
-        reader_scope: readerScope, reader_id: readerId,
-        effect: "deny", enabled: true,
-      });
-      showToast("已手动屏蔽");
+  const search = $("#globalSearch");
+  search.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    const value = search.value.trim();
+    if (!value) return;
+    state.filters = { scope: "", q: value, visibility: "", lifecycle: "", memoryType: "", target: "" };
+    go("inspect");
+  });
+
+  $("#railNav").addEventListener("click", (event) => {
+    const item = event.target.closest("[data-view]");
+    if (!item) return;
+    go(item.dataset.view);
+  });
+
+  document.addEventListener("click", (event) => {
+    const target = event.target.closest("[data-goto]");
+    if (!target) return;
+    const view = target.dataset.goto;
+    const filter = compact(target.dataset.filter);
+    const options = {};
+    if (compact(target.dataset.scope)) options.scope = target.dataset.scope;
+    if (compact(target.dataset.target)) options.target = target.dataset.target;
+    const ownerBot = compact(target.dataset.ownerBot);
+    if (ownerBot) {
+      state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: ownerBot };
+    } else if (filter === "all") {
+      state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+    } else if (filter) {
+      if (filter.indexOf("scope:") === 0) {
+        state.filters = { scope: filter.slice(6), q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+      } else if (filter === "profile") {
+        state.filters = { scope: "profile", q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+      } else if (filter.indexOf("external:") === 0) {
+        state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+      } else if (filter.indexOf("tab:") === 0) {
+        quarantineTab = filter.slice(4) === "pending" ? "pending" : "quarantined";
+        quarantineOffset = 0;
+      }
     }
-    const fresh = await apiGet("/acl/matrix");
-    _topologyState.data = fresh;
-    _topologyState.busy = false;
-    _rerenderTopology();
-  } catch (err) {
-    _topologyState.busy = false;
-    _rerenderTopology();
-    showToast(err?.message || "权限切换失败", "error");
-  }
+    go(view, options);
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !$("#assemblyViewer")?.hidden) {
+      event.preventDefault();
+      closeAssemblyViewer();
+      return;
+    }
+    if (state.mode === "cinema" && state.view === "overview") {
+      const searchBox = $("#terminalSearch");
+      if (event.key === "/" && document.activeElement !== searchBox) {
+        event.preventDefault();
+        searchBox && searchBox.focus();
+        return;
+      }
+      const prevColumn = $("[data-terminal-column-prev]");
+      const nextColumn = $("[data-terminal-column-next]");
+      const prevRecord = $("[data-terminal-prev]");
+      const nextRecord = $("[data-terminal-next]");
+      const records = $$("#terminalFeed .terminal-record:not([hidden])");
+      if (event.key === "ArrowLeft" && prevColumn) {
+        event.preventDefault();
+        prevColumn.click();
+        return;
+      }
+      if (event.key === "ArrowRight" && nextColumn) {
+        event.preventDefault();
+        nextColumn.click();
+        return;
+      }
+      if (event.key === "ArrowUp" && prevRecord) {
+        event.preventDefault();
+        prevRecord.click();
+        return;
+      }
+      if (event.key === "ArrowDown" && nextRecord) {
+        event.preventDefault();
+        nextRecord.click();
+        return;
+      }
+      if (event.key === "Enter" && document.activeElement?.classList.contains("terminal-record")) {
+        event.preventDefault();
+        document.activeElement.click();
+        return;
+      }
+    }
+    if (event.key === "Escape") {
+      closeDrawer();
+      const box = $(".lightbox");
+      if (box) box.remove();
+    }
+  });
 }
 
-async function init() {
-  syncOverviewLayoutControls();
-  bindActions();
-  playInitialOverviewEntrance();
-  await loadUiCapabilities();
-  await loadConfiguredTheme();
+async function boot() {
+  bindShell();
+  applyTheme(state.theme, { persist: false });
+  applyMode(state.mode);
+  renderRail();
+  setRailStatus("loading", "正在连接…");
+
+  const initial = document.documentElement.dataset.initialNav;
+  const target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+
   try {
-    await loadCompanionAvailability();
-    await loadStats();
-    await loadBuckets();
-    renderBuckets();
+    await apiGet("/stats");
+    setRailStatus("ok", "已连接");
+    // 2.6.6：浏览器存储被清过也能恢复上次的深色/浅色选择
+    const prefs = await apiGet("/ui-preferences").catch(() => null);
+    if (prefs && typeof prefs.dark_mode === "boolean") {
+      const want = prefs.dark_mode ? "dark" : "light";
+      if (want !== state.theme) applyTheme(want, { persist: false });
+    }
   } catch (error) {
-    setMessage(`页面 API 暂不可用：${error.message}`);
-    state.buckets = normalizeBuckets([]);
-    renderBuckets();
-    renderStandardRecentBuckets();
+    setRailStatus("bad", "连接失败");
   }
+
+  state.ready = true;
+  await go(target);
+  // 配色放最后：不阻塞首屏，失败也不影响面板可用
+  syncPalette();
 }
 
-init();
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", boot);
+} else {
+  boot();
+}

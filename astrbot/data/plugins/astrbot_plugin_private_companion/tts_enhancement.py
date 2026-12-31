@@ -63,7 +63,7 @@ logger = get_module_logger(__name__)
 
 
 TTS_BLOCK_PATTERN = re.compile(r"<t{2,}s\b[^>]*>.*?</t{2,}s>", re.IGNORECASE | re.DOTALL)
-TTS_TAG_PATTERN = re.compile(r"</?(?:pc_)?t{2,}s\b[^>]*>", re.IGNORECASE)
+TTS_TAG_PATTERN = re.compile(r"</?t{2,}s\b[^>]*>", re.IGNORECASE)
 TTS_BLOCK_TOKEN_PATTERN = re.compile(r"\[\[TTSBLOCK:([0-9a-f]{16})\]\]")
 PRIVATE_TTS_BLOCK_TOKEN_PATTERN = re.compile(r"\[\[PCTTS:([0-9a-f]{16})\]\]")
 EMOTION_TAG_PATTERN = re.compile(r"\[([^\[\]\n]{1,24})\]")
@@ -1178,7 +1178,7 @@ class TtsEnhancementMixin:
 
     def _strip_any_tts_markup(self, text: str) -> str:
         cleaned = re.sub(r"</?pc[_-]?tts\b[^>]*>", "", str(text or ""), flags=re.IGNORECASE)
-        cleaned = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"</?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
         return cleaned.strip()
 
     @staticmethod
@@ -1319,7 +1319,7 @@ class TtsEnhancementMixin:
             protected[token] = match.group(0)
             return f"[[PCTTS:{token}]]"
 
-        return re.sub(r"<tts>.*?</(?:pc_)?tts>", repl, normalized, flags=re.IGNORECASE | re.DOTALL)
+        return re.sub(r"<tts>.*?</tts>", repl, normalized, flags=re.IGNORECASE | re.DOTALL)
 
     def _restore_protected_tts_blocks(self, text: str, event: Any) -> str:
         source = str(text or "")
@@ -1695,7 +1695,7 @@ class TtsEnhancementMixin:
         cleaned = self._normalize_tts_tags(text)
         cleaned = self._strip_or_keep_emotion_tags(cleaned, provider_kind=provider_kind)
         cleaned = re.sub(r"</?tts>", "", cleaned, flags=re.IGNORECASE)
-        cleaned = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"</?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
         return _single_line(cleaned, 2000)
 
     @staticmethod
@@ -1776,7 +1776,7 @@ class TtsEnhancementMixin:
             return ""
 
         cleaned = re.sub(
-            r"<(?:pc_)?tts\b[^>]*>(.*?)</tts>",
+            r"<tts\b[^>]*>(.*?)</tts>",
             _replace,
             source,
             flags=re.IGNORECASE | re.DOTALL,
@@ -2978,13 +2978,16 @@ TTS 朗读文本：
                 content=exact_text(f"{marker}\n{rule_prompt}"),
                 metadata=authored_rule_section.metadata,
             )
-            placement = append_dynamic_tts_fragment(marker, rule_section, priority=20)
-            await record_tts_fragment(
-                "TTS 基础规则注入",
-                "tts.rule",
-                rule_prompt,
-                placement=placement,
-            )
+            plan = get_conversation_injection_plan(req)
+            if plan is not None:
+                plan.materialize_system_block(
+                    req,
+                    section=rule_section,
+                    marker=marker,
+                    priority=20,
+                    placement=PLACEMENT_DYNAMIC_SYSTEM,
+                )
+            await record_tts_fragment("TTS 基础规则注入", "tts.rule", rule_prompt)
         elif marker not in prompt and mode == "postprocess" and not strong_block_reason:
             authored_postprocess_section = self._build_tts_postprocess_mode_prompt_section(
                 event,
@@ -3002,16 +3005,16 @@ TTS 朗读文本：
                 content=exact_text(f"{marker}\n{postprocess_prompt}"),
                 metadata=authored_postprocess_section.metadata,
             )
-            placement = append_dynamic_tts_fragment(
-                marker, postprocess_section, priority=20
-            )
-            await record_tts_fragment(
-                "TTS 后处理模式注入",
-                "tts.rule",
-                postprocess_prompt,
-                mode="postprocess",
-                placement=placement,
-            )
+            plan = get_conversation_injection_plan(req)
+            if plan is not None:
+                plan.materialize_system_block(
+                    req,
+                    section=postprocess_section,
+                    marker=marker,
+                    priority=20,
+                    placement=PLACEMENT_DYNAMIC_SYSTEM,
+                )
+            await record_tts_fragment("TTS 后处理模式注入", "tts.rule", postprocess_prompt, mode="postprocess")
         if strong_block_reason:
             reverse_prompt = (
                 f"本轮语音被硬性禁止，原因：{strong_block_reason}。\n"
@@ -3561,7 +3564,7 @@ TTS 朗读文本：
         if (
             tts_enabled
             and self._tts_setting("tts_generation_mode", "fast_tag") != "postprocess"
-            and re.search(r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>", normalized, flags=re.IGNORECASE | re.DOTALL)
+            and re.search(r"<tts\b[^>]*>.*?</tts>", normalized, flags=re.IGNORECASE | re.DOTALL)
         ):
             normalized, full_scope_fallback = self._enforce_full_tts_scope_markup(
                 normalized,
@@ -5277,7 +5280,7 @@ Provider 规则：{emotion_rule}
         event: Any = None,
     ) -> str:
         normalized = self._normalize_tts_tags(str(text or ""))
-        visible = re.sub(r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>", "", normalized, flags=re.IGNORECASE | re.DOTALL)
+        visible = re.sub(r"<tts\b[^>]*>.*?</tts>", "", normalized, flags=re.IGNORECASE | re.DOTALL)
         visible = re.sub(TTS_TAG_PATTERN, "", visible).strip()
         if visible:
             return self._sanitize_tts_visible_text(
@@ -5319,7 +5322,7 @@ Provider 规则：{emotion_rule}
         normalized = self._normalize_tts_tags(str(text or ""))
         if self._tts_setting("tts_conversion_scope", "partial") != "full":
             return normalized, ""
-        if not re.search(r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>", normalized, flags=re.IGNORECASE | re.DOTALL):
+        if not re.search(r"<tts\b[^>]*>.*?</tts>", normalized, flags=re.IGNORECASE | re.DOTALL):
             return normalized, ""
 
         voice_lang = self._tts_voice_language_for_event(event)
@@ -5337,7 +5340,7 @@ Provider 规则：{emotion_rule}
         ):
             authored_matches = list(
                 re.finditer(
-                    r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>",
+                    r"<tts\b[^>]*>.*?</tts>",
                     normalized,
                     flags=re.IGNORECASE | re.DOTALL,
                 )
@@ -5391,7 +5394,7 @@ Provider 规则：{emotion_rule}
         ):
             matches = list(
                 re.finditer(
-                    r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>",
+                    r"<tts\b[^>]*>.*?</tts>",
                     normalized,
                     flags=re.IGNORECASE | re.DOTALL,
                 )
@@ -5440,7 +5443,7 @@ Provider 规则：{emotion_rule}
             # substantially more visible content than the foreign block can cover.
             # Rebuild those cases from the complete visible source.
             visible = re.sub(
-                r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>",
+                r"<tts\b[^>]*>.*?</tts>",
                 "",
                 normalized,
                 flags=re.IGNORECASE | re.DOTALL,
@@ -5751,7 +5754,7 @@ Provider 规则：{emotion_rule}
                 else:
                     output.append(Plain(spoken))
             pos = match.end()
-        after = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", normalized[pos:], flags=re.IGNORECASE).strip()
+        after = re.sub(r"</?t{2,}s\b[^>]*>", "", normalized[pos:], flags=re.IGNORECASE).strip()
         visible_override = self._sanitize_tts_visible_text(
             getattr(event, "_private_companion_tts_visible_text_override", ""),
             max_chars=1000,

@@ -11123,6 +11123,16 @@ Output:
         text = str(prompt or "")
         if not text:
             return text
+        # 2026-11-13 事故：场景提示词模型（PHOTO_PROMPT_PROVIDER）只从人格里的「蓝发」自由发挥，
+        # 会把人设写成长度不符的「blue short hair」，进了 positive 之后压过参考图和
+        # 人设句，人不像就是从这来的。长度只允许由固定人设 + 参考图决定，这里统一抹掉。
+        text = re.sub(
+            r"\b(?:short|long|medium|medium[- ]length|bob|pixie|waist[- ]length|"
+            r"shoulder[- ]length)\s+(?:(?:blue|black|brown|pink|white|silver)\s+)?hair\b",
+            "hair",
+            text,
+            flags=re.I,
+        )
         stripped = text
         for pattern in cls._PERSONA_CLAUSE_PATTERNS:
             stripped = re.sub(pattern, "", stripped, flags=re.I)
@@ -11267,8 +11277,16 @@ Output:
         hands_negative = "melted fingers, fused fingers, hidden hands, extra fingers, missing fingers"
         chibi_negative = "chibi, oversized head, big head on a small body, short stubby limbs, malformed hands"
         identity_hint = (
-            "Keep the reference face, hair colour and whale-fin ears; her whale tail grows "
-            "from her lower back above the hips and her legs stay human."
+            "Same girl as the reference: waist-length blue gradient hair, never shortened, one "
+            "whale-fin ornament on each side of her head, light blue eyes, same face; whale tail "
+            "above her hips, human legs."
+        )
+        # 2026-11-13 画质投诉（「没有光影没有细节」）：原固定提示词只写了「日系二次元插画质感，
+        # 线条干净，柔和自然光」，生成图光比平、细节少。这组词放进尾部（上游按 head+tail
+        # 截断，尾部一定保留），并且刻意压短，避免把自然语言模式的场景头挤没。
+        quality_hint = (
+            "Cinematic rim light, layered shadows, glossy hair highlights, fabric texture, "
+            "shallow depth of field, crisp lineart, sharp detail, not flat."
         )
         framing_choices = (
             "full-body wide shot",
@@ -11320,9 +11338,9 @@ Output:
             # head+tail when it clamps. Production prompts used to run 4000+ chars and the
             # identity contract / pose override in the middle were dropped. Assemble the
             # whole prompt inside the budget here so nothing important relies on clamping.
-            negative_tail = self._photo_prompt_clip(negative, 250, preserve_tail=True) if negative else ""
+            negative_tail = self._photo_prompt_clip(negative, 160, preserve_tail=True) if negative else ""
             if character_present:
-                tail = f" {identity_hint} {pose_hint} {hands_positive} {watermark_positive}"
+                tail = f" {identity_hint} {quality_hint} {watermark_positive}"
                 head_prefix = f"Create a single coherent image showing {proportion_hint} "
             elif photographic:
                 # 纯场景写实：照片质感放在尾部（尾部不会被 800 字预算裁掉），
@@ -11344,7 +11362,10 @@ Output:
                 natural = self._photo_prompt_clip(natural, 800, preserve_tail=True)
             return natural
         if character_present:
-            formatted = f"Positive prompt: {proportion_hint} {positive} {hands_positive} {watermark_positive}"
+            formatted = (
+                f"Positive prompt: {proportion_hint} {positive} {identity_hint} "
+                f"{quality_hint} {hands_positive} {watermark_positive}"
+            )
         elif photographic:
             formatted = (
                 f"Positive prompt: {positive} realistic photograph, natural light, "

@@ -1,21 +1,41 @@
+# @@memory-companion-db-retry@@ 写路径已包 _run_with_database_recovery_sync
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
 import math
+import os
 
 from contextlib import closing, contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 import re
 import sqlite3
+import struct
+import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .identity import parse_scope_from_session
+from .astrbot_compat import logger
+from .memory_tier import (
+    apply_tier_to_record,
+    classify_tier,
+    durability_for_tier,
+    is_protected_from_retention,
+    tier_of,
+)
+from .person_weight import (
+    BAND_LABELS,
+    band_of,
+    clamp_weight,
+    compute_person_weight,
+)
 from .memory_atom import (
     DURABILITY_LEVELS,
     SENSITIVITY_LEVELS,
@@ -24,22 +44,305 @@ from .memory_atom import (
     normalize_durability,
     normalize_sensitivity,
     normalize_validity_status,
+    row_value,
     validity_where_clause,
 )
-from .models import EntityRef, MemoryRecord, clean_text, json_dumps, json_loads, new_id, stable_fingerprint, utc_now
+from .models import (
+    EntityRef,
+    MemoryRecord,
+    clean_text,
+    normalize_explicit_person_binding,
+    is_memory_placeholder,
+    json_dumps,
+    json_loads,
+    new_id,
+    stable_fingerprint,
+    utc_now,
+)
+from .assertions import ASSERTION_MEMORY_TYPE
 from .models import memory_embedding_text_hash
+from .memory_revision import (
+    MemoryRevisionError, correction_owner, correction_scope, current_memory, digest, memory_ref, revised_memory,
+)
 from .portrait import cross_scene_whitelisted_fact
 from .profile_quality import normalize_profile_value, profile_quality_decision
 from .portrait_namespace import portrait_scope_kind, portrait_scope_persona
 from .sensitive_data import redact_sensitive_text, redact_sensitive_value
+from .source_query import SourceQuery, SourceQueryError, source_partition
 
 
 _ACL_UNSET = object()
+_RECORD_LIGHT_CACHE_MAX_ENTRIES = 16384
 
 
-class MemoryStore:
+class _RecordLightCacheEntry:
+    """Cached immutable row template with per-max-chars embedding text hashes."""
+
+    __slots__ = (
+        "updated_at",
+        "raw_metadata",
+        "raw_tags",
+        "template",
+        "revision",
+        "embedding_hashes",
+    )
+
+    def __init__(
+        self,
+        updated_at: Any,
+        raw_metadata: Any,
+        raw_tags: Any,
+        template: MemoryRecord,
+        revision: str,
+    ) -> None:
+        self.updated_at = updated_at
+        self.raw_metadata = raw_metadata
+        self.raw_tags = raw_tags
+        self.template = template
+        self.revision = revision
+        self.embedding_hashes: dict[int, str] | None = None
+
+
+def _row_scalar_fields_match(row: Any, template: MemoryRecord) -> bool:
+    """Return whether all non-counter columns of ``row`` still match ``template``."""
+    subject = template.subject
+    obj = template.object
+    return (
+        row_value(row, "content", "") == template.content
+        and row_value(row, "visibility", "internal") == template.visibility
+        and row_value(row, "lifecycle", "raw_event") == template.lifecycle
+        and row_value(row, "validity_status", "active") == template.validity_status
+        and row_value(row, "valid_from", "") == template.valid_from
+        and row_value(row, "valid_to", "") == template.valid_to
+        and row_value(row, "review_status", "auto") == template.review_status
+        and row_value(row, "evidence", "") == template.evidence
+        and row_value(row, "memory_type", "observation") == template.memory_type
+        and row_value(row, "scope", "unknown") == template.scope
+        and row_value(row, "session_id", "") == template.session_id
+        and row_value(row, "platform", "") == template.platform
+        and row_value(row, "message_id", "") == template.message_id
+        and row_value(row, "group_id", "") == template.group_id
+        and row_value(row, "sayability", "indirect") == template.sayability
+        and row_value(row, "reality_level", "imported_summary") == template.reality_level
+        and row_value(row, "owner_bot_id", "") == template.owner_bot_id
+        and row_value(row, "subject_person_id", "") == template.subject_person_id
+        and row_value(row, "identity_assurance", "") == template.identity_assurance
+        and row_value(row, "durability", "normal") == template.durability
+        and row_value(row, "sensitivity", "private") == template.sensitivity
+        and row_value(row, "canonical_key", "") == template.canonical_key
+        and row_value(row, "created_at", "") == template.created_at
+        and row_value(row, "occurred_at", "") == template.occurred_at
+        and row_value(row, "source_plugin", "memory_companion") == template.source_plugin
+        and row_value(row, "import_batch_id", "") == template.import_batch_id
+        and row_value(row, "content_fingerprint", "") == template.content_fingerprint
+        and row_value(row, "supersedes_id", "") == template.supersedes_id
+        and row_value(row, "subject_kind", "user") == subject.kind
+        and row_value(row, "subject_id", "") == subject.id
+        and row_value(row, "subject_name", "") == subject.name
+        and row_value(row, "subject_role", "unknown") == subject.role
+        and row_value(row, "object_kind", "user") == obj.kind
+        and row_value(row, "object_id", "") == obj.id
+        and row_value(row, "object_name", "") == obj.name
+        and row_value(row, "object_role", "unknown") == obj.role
+        and float(row_value(row, "confidence", 0.5) or 0.0) == template.confidence
+        and float(row_value(row, "importance", 0.3) or 0.0) == template.importance
+        and float(row_value(row, "salience", 0.3) or 0.0) == template.salience
+        and int(row_value(row, "merged_count", 1) or 1) == template.merged_count
+    )
+
+
+class MemoryStoreUnavailableError(sqlite3.OperationalError):
+    """The memory database cannot be opened for writing.
+
+    SQLite reports every kind of "cannot open" as the same opaque
+    ``unable to open database file``: a missing file, a read-only data
+    directory, an antivirus/backup process holding the file, or a path that is
+    no longer a database all look identical.  Callers used to surface that
+    string as a bare HTTP 500, which tells the user nothing and hides whether
+    the failure is transient or permanent.
+
+    This error subclasses ``sqlite3.OperationalError`` so existing ``except``
+    clauses keep working, and carries the diagnostics collected while the
+    connection was being rebuilt (file presence/size, directory writability,
+    the original SQLite error code and a human readable hint).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "",
+        diagnostics: dict[str, Any] | None = None,
+        original: BaseException | None = None,
+    ):
+        super().__init__(message)
+        self.reason = clean_text(reason, 80)
+        self.diagnostics = dict(diagnostics or {})
+        self.original = original
+
+
+def _timeline_time_sql(alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"COALESCE(julianday(NULLIF({prefix}occurred_at, '')), "
+        f"julianday(NULLIF({prefix}created_at, '')), 0)"
+    )
+
+
+def _memory_time_sql(
+    alias: str = "",
+    *,
+    include_updated: bool = False,
+    include_valid_from: bool = False,
+) -> str:
+    prefix = f"{alias}." if alias else ""
+    columns = (["valid_from"] if include_valid_from else []) + ["occurred_at"]
+    if include_updated:
+        columns.append("updated_at")
+    columns.append("created_at")
+    values = [f"julianday(NULLIF({prefix}{column}, ''))" for column in columns]
+    return f"COALESCE({', '.join(values)}, 0)"
+
+
+def _timeline_order_key(row: dict[str, Any]) -> tuple[float, str, str]:
+    for value in (row.get("occurred_at"), row.get("created_at")):
+        text = clean_text(value, 80)
+        if not text:
+            continue
+        try:
+            moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            timestamp = moment.astimezone(timezone.utc).timestamp()
+            return timestamp, clean_text(row.get("created_at"), 80), clean_text(row.get("id"), 160)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return float("-inf"), clean_text(row.get("created_at"), 80), clean_text(row.get("id"), 160)
+
+
+class SharedTextCache:
+    """Bounded, thread-safe text cache owned by the store.
+
+    Consumers such as the retrieval engine are rebuilt per call, so a cache
+    held on the instance only survives a single recall.  Keeping the entries
+    here lets one invalidation broadcast drop them together with the other
+    projections instead of leaving a copy that nobody can reach.
+    """
+
+    def __init__(self, max_entries: int = 4096) -> None:
+        self._max_entries = max(1, int(max_entries or 1))
+        self._entries: dict[Any, str] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: Any) -> str | None:
+        with self._lock:
+            return self._entries.get(key)
+
+    def put(self, key: Any, value: str) -> None:
+        with self._lock:
+            if len(self._entries) >= self._max_entries:
+                self._entries.clear()
+            self._entries[key] = value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+# 向量二进制格式常量：little-endian float64 打包，
+# 相比 JSON 文本列可减少约 60% 存储体积并省去 json 解析开销。
+_EMBEDDING_VECTOR_FMT = "<d"
+
+# H2：分量要按真实证据算，不是按关键词猜。
+# 取样上限与情绪事件窗口保证一次刷新不会把整张表读进来，
+# 也保证三年前的旧事不会无限期压着一个人现在的分量。
+PERSON_WEIGHT_EVIDENCE_LIMIT = 400
+PERSON_WEIGHT_EVIDENCE_WINDOW_DAYS = 180.0
+# 负面情绪事件：这些事件出现说明关系里有过裂缝（道歉与和好属于修复，不算负面）。
+PERSON_WEIGHT_NEGATIVE_EVENTS = frozenset(
+    {"hurt", "boundary", "external_negative", "scar_touched"}
+)
+# 正面情绪事件：修复、亲近、被需要，都会让分量回升。
+PERSON_WEIGHT_POSITIVE_EVENTS = frozenset(
+    {
+        "apology",
+        "comfort",
+        "praise",
+        "warm_memory",
+        "intimacy",
+        "play",
+        "vulnerable_resonance",
+        "comfort_need",
+    }
+)
+
+
+def _pack_embedding_vector(values: list[float]) -> bytes:
+    """把向量序列化为二进制 bytes（兼容旧 JSON 文本读取）。"""
+    floats = [float(item) for item in values if isinstance(item, (int, float))]
+    if not floats:
+        return b""
+    return struct.pack(f"<{len(floats)}d", *floats)
+
+
+def _unpack_embedding_vector(raw: Any) -> list[float]:
+    """按二进制格式解析向量；若是旧 JSON 文本则回退 json 解析。"""
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        payload = bytes(raw)
+        count = len(payload) // 8
+        if count <= 0:
+            return []
+        return list(struct.unpack(f"<{count}d", payload[: count * 8]))
+    if isinstance(raw, str) and raw:
+        payload = json_loads(raw, [])
+        if isinstance(payload, list):
+            vector: list[float] = []
+            for item in payload:
+                try:
+                    vector.append(float(item))
+                except Exception:
+                    return []
+            return vector
+    return []
+
+
+def _normalize_embedding_vector_values(values: list[float]) -> list[float]:
+    """对向量做 L2 归一化，供候选缓存一次性归一化，避免每次召回重复计算。"""
+    if not values or not all(math.isfinite(value) for value in values):
+        return []
+    norm = math.hypot(*values)
+    if not math.isfinite(norm) or norm <= 0:
+        return []
+    return [value / norm for value in values]
+
+
+from .summary_batches import SummaryBatchStore
+
+
+class MemoryStore(SummaryBatchStore):
     EMBEDDING_CANDIDATE_CACHE_MAX = 64
+    MAINTENANCE_REPAIR_BATCH_SIZE = 200
+    MAINTENANCE_FINGERPRINT_REPAIR_VERSION = "v1"
+    MEMORY_ATOM_BACKFILL_VERSION = "v1"
     SCHEMA_VERSION = "memory-atom-v2"
+    # Redaction is idempotent but scanning the whole history at every startup
+    # is needlessly expensive for large installations.  Bump this when the
+    # storage redaction rules change so existing data gets one fresh pass.
+    MAINTENANCE_REPAIR_BATCH_SIZE = 200
+    MAINTENANCE_FINGERPRINT_REPAIR_VERSION = "v1"
+    MEMORY_ATOM_BACKFILL_VERSION = "v1"
+    SENSITIVE_REDACTION_VERSION = "storage-redaction-v1"
+    # A reopen can lose a race with antivirus/backup/sync tools that hold the
+    # database file for a moment; one attempt made recovery look random.
+    DATABASE_RECOVERY_OPEN_ATTEMPTS = 3
+    DATABASE_RECOVERY_OPEN_BACKOFF_SECONDS = (0.05, 0.2, 0.5)
+    # 2.3.7 给旧库补一次"轻重"：不够格的保持原样，够格的钉住，一条都不删。
+    MEMORY_TIER_BACKFILL_VERSION = "memory-tier-v1"
+    MEMORY_TIER_BACKFILL_CHUNK = 500
 
     PROFILE_MEMORY_TYPES = frozenset({"user_profile", "user_preference", "user_habit"})
 
@@ -48,6 +351,148 @@ class MemoryStore:
     PROFILE_RULE_PORTRAIT_VERSIONS = frozenset(
         {"req036.rule.v1", "req036.rule.v2"}
     )
+
+    # Keep storage-only archive references out of every recall index while
+    # retaining the rows for the dedicated Bot Personal profile bridge.
+    def _recallable_memory_sql(self, alias: str = "") -> str:
+        """可索引的召回判定（S4）。
+
+        以前这里是 `lower(content) NOT LIKE 'bot personal archive reference [%]'`：
+        函数作用在列上，任何索引都用不上，于是每个调用点都要拼一次字符串，
+        全表扫描也躲不掉。现在归档引用由 `is_archive_ref` 生成列预先算好，
+        谓词退化成普通的整数比较，配合索引可以直接走索引。
+
+        只读连接打开的是还没跑过迁移的老库时（`initialize` 只读分支不做 ALTER），
+        谓词退回旧写法，保证快照/离线工具不因缺列而报错。
+        """
+        normalized_alias = clean_text(alias, 40)
+        prefix = f"{normalized_alias}." if normalized_alias else ""
+        if self._memory_archive_ref_available_sync():
+            return (
+                f"{prefix}source_plugin != 'bot_personal_bridge' AND "
+                f"{prefix}is_archive_ref = 0"
+            )
+        return (
+            f"{prefix}source_plugin != 'bot_personal_bridge' AND "
+            f"lower({prefix}content) NOT LIKE 'bot personal archive reference [%]'"
+        )
+
+    def _memory_archive_ref_available_sync(self) -> bool:
+        """探测一次 `memories.is_archive_ref` 是否存在，结果缓存。"""
+        available = self._archive_ref_column_available
+        if available is not None:
+            return available
+        try:
+            # 必须用 table_xinfo：table_info 不返回 VIRTUAL 生成列（hidden=2）。
+            available = bool(
+                self._conn.execute(
+                    "SELECT 1 FROM pragma_table_xinfo('memories') "
+                    "WHERE name='is_archive_ref'"
+                ).fetchone()
+            )
+        except sqlite3.Error:
+            available = False
+        self._archive_ref_column_available = available
+        return available
+
+    RECALLABLE_MEMORY_VIEW = "recallable_memories"
+
+    def _ensure_memory_archive_ref_column_sync(self) -> None:
+        """S4：老库补生成列 + 索引；新库已在建表语句里带上了。
+
+        VIRTUAL 生成列不重写数据、不占存储，只影响读取时的表达式求值，
+        所以对 8000 行的老库也是瞬间完成。
+        """
+        # PRAGMA table_info 不返回 VIRTUAL 生成列（hidden=2），这里必须用 xinfo，
+        # 否则新库里建表语句已经带了列，还会再 ALTER 一次直接 duplicate column。
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_xinfo(memories)").fetchall()
+        }
+        if "is_archive_ref" not in columns:
+            try:
+                self._conn.execute(
+                    "ALTER TABLE memories ADD COLUMN is_archive_ref INTEGER "
+                    "GENERATED ALWAYS AS (CASE WHEN lower(content) LIKE "
+                    "'bot personal archive reference [%]' THEN 1 ELSE 0 END) VIRTUAL"
+                )
+            except sqlite3.OperationalError as exc:
+                # 并发/旧 schema 缓存导致的重复列不算失败，索引照样补。
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_archive_ref "
+            "ON memories(is_archive_ref, source_plugin)"
+        )
+        time_no_updated_sql = _memory_time_sql(include_updated=False)
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_archive_time_order_nullif "
+            f"ON memories(is_archive_ref, {time_no_updated_sql} DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_archive_importance_time_nullif "
+            f"ON memories(is_archive_ref, importance DESC, {time_no_updated_sql} DESC)"
+        )
+        self._archive_ref_column_available = True
+
+    def _memory_timeline_ref_available_sync(self) -> bool:
+        """探测一次 `memories.has_timeline_ref` 是否存在，结果缓存。"""
+        available = self._timeline_ref_column_available
+        if available is not None:
+            return available
+        try:
+            available = bool(
+                self._conn.execute(
+                    "SELECT 1 FROM pragma_table_xinfo('memories') "
+                    "WHERE name='has_timeline_ref'"
+                ).fetchone()
+            )
+        except sqlite3.Error:
+            available = False
+        self._timeline_ref_column_available = available
+        return available
+
+    def _ensure_memory_timeline_ref_column_sync(self) -> None:
+        """S5：老库补 has_timeline_ref 生成列 + 部分索引。
+
+        时间线引用（metadata 里的 tl_ 事件 id）以前要 SELECT 全表再逐行 json.loads，
+        8000 行就是 8000 次解析。生成列把「这行到底有没有时间线引用」变成整数，
+        查询侧先 WHERE has_timeline_ref=1 走部分索引，只解析真正可能是引用的行。
+        """
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_xinfo(memories)").fetchall()
+        }
+        if "has_timeline_ref" not in columns:
+            try:
+                self._conn.execute(
+                    "ALTER TABLE memories ADD COLUMN has_timeline_ref INTEGER "
+                    "GENERATED ALWAYS AS (CASE WHEN metadata LIKE '%\"tl_%' "
+                    "OR metadata LIKE '%timeline:tl_%' THEN 1 ELSE 0 END) VIRTUAL"
+                )
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_timeline_ref "
+            "ON memories(has_timeline_ref) WHERE has_timeline_ref = 1"
+        )
+        self._timeline_ref_column_available = True
+
+    def _initialize_recallable_memory_view(self) -> None:
+        """Expose the recall filter as a view so no query can omit it.
+
+        ``_recallable_memory_sql`` returns a bare predicate that every caller
+        has to remember to splice into its own ``WHERE`` clause, which is why
+        list-style queries silently drifted away from recall queries.  The
+        view carries the same rule at the data entry point instead, and is
+        recreated from the code predicate so the two can never disagree.
+        """
+        self._conn.execute(f"DROP VIEW IF EXISTS {self.RECALLABLE_MEMORY_VIEW}")
+        self._conn.execute(
+            f"CREATE VIEW {self.RECALLABLE_MEMORY_VIEW} AS "
+            f"SELECT * FROM memories WHERE {self._recallable_memory_sql()}"
+        )
 
     PROFILE_SINGLE_VALUE_DIMENSIONS = frozenset(
         {
@@ -81,25 +526,69 @@ class MemoryStore:
         # 不再排队等主连接写锁，对应 optimization_plan.md §6.1。
         self._read_conn: sqlite3.Connection | None = None
         self._read_lock = threading.RLock()
+        # 近期时间线单独使用连接，避免与候选读取共用同一把线程锁。
+        self._timeline_read_conn: sqlite3.Connection | None = None
+        self._timeline_read_lock = threading.RLock()
+        # 向量扫描同样单独使用连接：它和候选包在 retrieval._rank_candidates 里
+        # 由 asyncio.gather 同时发起，共用一个连接就只能排队（实测两段锁窗口
+        # 首尾相接、零重叠，每轮白付约 1 秒）。WAL 下第三条读连接看到的仍是
+        # 一致快照，语义不变。
+        self._vector_read_conn: sqlite3.Connection | None = None
+        self._vector_read_lock = threading.RLock()
+        # 向量快照缓存的字节预算。None = 用 core.vector_search.CACHE_BYTES 默认值；
+        # service 启动时按 retrieval_advanced.vector_snapshot_cache_mb 注入。
+        self.vector_snapshot_cache_bytes: int | None = None
+        # S4：is_archive_ref 生成列是否可用。None = 还没探测（只读库打不开迁移），
+        # False 时谓词退回旧的 lower(content) LIKE，老库/只读快照仍可查询。
+        self._archive_ref_column_available: bool | None = None
+        # S5：has_timeline_ref 生成列是否可用（口径同上）。
+        self._timeline_ref_column_available: bool | None = None
         self._operation_condition = threading.Condition()
         self._active_tracked_operations = 0
+        self._operation_waiters = 0
+        self._operation_owner_stack = ""
+        self._record_operation_stacks = False
         self._closing = False
         self._closed = False
         self._fts_enabled = False
         self._knowledge_trgm_enabled = False
+        self._source_fts_enabled = False
         self._savepoint_counter = 0
         self._embedding_candidate_cache_revision = ""
         self._embedding_candidate_cache: dict[
             tuple[str, bool, int],
             list[tuple[MemoryRecord, list[float], str]],
         ] = {}
+        self._vector_search_lock = threading.RLock()
+        self._vector_search_cache: dict[tuple, Any] = {}
+        self._vector_corpus_cache: dict[tuple, Any] = {}
+        self._vector_cache_sync_sig: Any = None
+        self._vector_warmup_lock = threading.Lock()
+        self._vector_warmup_tasks: dict[tuple, tuple[asyncio.Task[Any], threading.Event]] = {}
         self._acl_feature_override_cache: dict[
             tuple[str, str], tuple[bool | None, bool | None]
         ] = {}
+        # `memory_acl_policies` is administrator configuration: one row per
+        # window, no hot writes.  The in-process projection above is therefore
+        # authoritative for the synchronous hot path, refreshed by the write
+        # path after its transaction commits and reconciled in the background.
+        self._acl_projection_pending: dict[
+            tuple[str, str], tuple[bool | None, bool | None]
+        ] = {}
+        self._acl_projection_lock = threading.Lock()
+        self._acl_projection_revision = ""
+        self._cache_invalidation_lock = threading.Lock()
+        self._cache_invalidation_callbacks: dict[str, Callable[[], None]] = {}
+        self.haystack_cache = SharedTextCache(4096)
         self._last_wal_health: dict[str, Any] = {}
         self._last_database_error: dict[str, Any] = {}
+        self._last_recovery_failure: dict[str, Any] = {}
         self._database_recovery_attempts = 0
         self._database_recovery_successes = 0
+        # Set once ``initialize`` proved the file really is our schema.  A
+        # reconnect must never adopt a fresh/foreign file just because SQLite
+        # happily created an empty database at the same path.
+        self._schema_ready = False
         self.last_schema_backup_path = ""
 
     def _open_connection(self) -> sqlite3.Connection:
@@ -117,15 +606,37 @@ class MemoryStore:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=3000")
-        # 2026-11-02 修复：这台机器上 SQLite 的默认 temp_store=file 会让 FTS5 的
-        # 删除路径（DELETE FROM memory_fts / 自动维护重建）去开临时文件，然后
-        # 以 "unable to open database file" 失败（同一份库用 temp_store=MEMORY
-        # 就一切正常，见 scripts\_probe_fts3.py）。FTS5 的临时结构本来就能放内存，
-        # 所以统一改成 MEMORY，避免整条记忆写入链路被临时文件拖死。
-        connection.execute("PRAGMA temp_store=MEMORY")
         if not self._read_only:
             connection.execute("PRAGMA wal_autocheckpoint=500")
+            connection.execute("PRAGMA synchronous=NORMAL")
         return connection
+
+    def _open_dedicated_read_connection(self) -> sqlite3.Connection:
+        """Open one worker-thread-shared read-only connection.
+
+        Every dedicated reader (candidate bundle, timeline, vector scan) is a
+        plain ``mode=ro`` handle with the same settings; only the owning
+        attribute and its lock differ. Keeping the open code in one place makes
+        that invariant impossible to break by editing a single copy.
+        """
+        conn = sqlite3.connect(
+            f"{self.db_path.resolve().as_uri()}?mode=ro",
+            timeout=3.0,
+            check_same_thread=False,
+            uri=True,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=3000")
+        for pragma in (
+            "PRAGMA cache_size=-65536",
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA mmap_size=268435456",
+        ):
+            try:
+                conn.execute(pragma)
+            except sqlite3.OperationalError:
+                pass
+        return conn
 
     def _ensure_read_connection(self) -> sqlite3.Connection:
         """Lazily open a dedicated read-only connection.
@@ -136,54 +647,293 @@ class MemoryStore:
         connection, which is already opened with mode=ro.
         """
         if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             return self._conn
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
         conn = self._read_conn
         if conn is None:
             with self._read_lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
                 conn = self._read_conn
                 if conn is None:
-                    conn = sqlite3.connect(
-                        f"{self.db_path.resolve().as_uri()}?mode=ro",
-                        timeout=3.0,
-                        check_same_thread=False,
-                        uri=True,
-                    )
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("PRAGMA busy_timeout=3000")
-                    # 见 _open_connection() 的说明：FTS5 的临时结构要走内存。
-                    conn.execute("PRAGMA temp_store=MEMORY")
+                    conn = self._open_dedicated_read_connection()
                     self._read_conn = conn
         return conn
 
     def _read_connection_for_bundle(self) -> tuple[sqlite3.Connection, threading.RLock]:
         if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             return self._conn, self._lock
         return self._ensure_read_connection(), self._read_lock
+
+    def _ensure_timeline_read_connection(self) -> sqlite3.Connection:
+        if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            return self._conn
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        conn = self._timeline_read_conn
+        if conn is None:
+            with self._timeline_read_lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                conn = self._timeline_read_conn
+                if conn is None:
+                    conn = self._open_dedicated_read_connection()
+                    self._timeline_read_conn = conn
+        return conn
+
+    def _timeline_read_connection(self) -> tuple[sqlite3.Connection, threading.RLock]:
+        if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            return self._conn, self._lock
+        return self._ensure_timeline_read_connection(), self._timeline_read_lock
+
+    def _ensure_vector_read_connection(self) -> sqlite3.Connection:
+        if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            return self._conn
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        conn = self._vector_read_conn
+        if conn is None:
+            with self._vector_read_lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                conn = self._vector_read_conn
+                if conn is None:
+                    conn = self._open_dedicated_read_connection()
+                    self._vector_read_conn = conn
+        return conn
+
+    def _vector_read_connection(self) -> tuple[sqlite3.Connection, threading.RLock]:
+        """Reader pair for the exact embedding scan.
+
+        Must stay distinct from ``_read_connection_for_bundle``: the candidate
+        bundle and the vector scan are started together by ``asyncio.gather``
+        in ``retrieval._rank_candidates``, so sharing one connection/lock
+        serializes them (observed: lock windows [28..886ms] then
+        [904..2437ms] with zero overlap, ~1.2s wasted per turn). Read-only
+        stores keep reusing the main connection, which is already ``mode=ro``.
+        """
+        if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            return self._conn, self._lock
+        return self._ensure_vector_read_connection(), self._vector_read_lock
+
+    @contextmanager
+    def _read_conn_sync(self):
+        """Yield a non-blocking dedicated read connection off ``self._lock``.
+
+        Falls back to ``self._conn`` under ``self._lock`` when opened with
+        ``read_only=True`` or when ``self._conn`` holds an uncommitted
+        transaction accessible without blocking on another writer's ``self._lock``.
+        Falls back to ``_timeline_read_connection`` when ``_read_lock`` is busy.
+        """
+        if self._read_only:
+            with self._lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                yield self._conn
+            return
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if self._lock.acquire(blocking=False):
+            try:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                if self._conn.in_transaction:
+                    yield self._conn
+                    return
+            finally:
+                self._lock.release()
+        if self._read_lock.acquire(blocking=False):
+            try:
+                conn, _lock = self._read_connection_for_bundle()
+                yield conn
+            finally:
+                self._read_lock.release()
+            return
+        tl_conn, tl_lock = self._timeline_read_connection()
+        with tl_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            yield tl_conn
 
     @staticmethod
     def _is_database_path_error(error: BaseException) -> bool:
         if not isinstance(error, sqlite3.OperationalError):
             return False
+        if isinstance(error, MemoryStoreUnavailableError):
+            # Already diagnosed: the reconnect was attempted and reported.
+            # Retrying it again would just multiply the wait.
+            return False
         message = str(error).strip().lower()
         return "unable to open database file" in message or "cannot open database" in message
 
+    @staticmethod
+    def _directory_is_writable(path: Path) -> bool:
+        """Prove writability by creating a file, not by trusting ``os.access``.
+
+        ``os.access`` returns the advisory bits and lies on Windows for
+        inherited/deny ACEs, which is exactly the situation that makes SQLite
+        report "unable to open database file" in the first place.
+        """
+        try:
+            fd, probe = tempfile.mkstemp(prefix=".memory-write-probe-", dir=str(path))
+        except OSError:
+            return False
+        try:
+            os.close(fd)
+            os.unlink(probe)
+        except OSError:
+            return False
+        return True
+
+    def _database_open_diagnostics_sync(self, error: BaseException | None = None) -> dict[str, Any]:
+        """Collect everything needed to explain a failed database open."""
+        snapshot = self._database_file_snapshot()
+        directory = self.db_path.parent
+        directory_exists = directory.is_dir()
+        directory_writable = self._directory_is_writable(directory) if directory_exists else False
+        message = clean_text(error, 500) if error is not None else ""
+        lowered = message.lower()
+        if not directory_exists:
+            reason = "database_directory_missing"
+            hint = f"记忆库目录不存在：{directory}。请检查数据目录是否被移动或删除。"
+        elif not snapshot["db_exists"]:
+            reason = "database_file_missing"
+            hint = (
+                f"记忆库文件不存在：{self.db_path}。"
+                "请从备份恢复 memory_companion.db 后重启插件；插件不会用空库覆盖真实记忆。"
+            )
+        elif not directory_writable:
+            reason = "database_directory_not_writable"
+            hint = (
+                f"记忆库目录不可写：{directory}。"
+                "常见原因是目录权限被改、被设为只读，或被同步盘/杀毒软件的文件夹保护接管。"
+            )
+        elif "readonly" in lowered or "read-only" in lowered:
+            reason = "database_readonly"
+            hint = f"记忆库文件是只读的：{self.db_path}。请去掉只读属性或修正文件权限后重试。"
+        elif "locked" in lowered or "busy" in lowered:
+            reason = "database_locked"
+            hint = f"记忆库被其它进程占用：{self.db_path}。请关闭占用该文件的备份/同步/扫描工具后重试。"
+        elif "not a database" in lowered or "malformed" in lowered:
+            reason = "database_not_a_database"
+            hint = f"记忆库文件不是有效的 SQLite 数据库：{self.db_path}。请从备份恢复该文件。"
+        else:
+            reason = "database_open_failed"
+            hint = (
+                f"无法打开记忆库：{self.db_path}（{message or 'unknown error'}）。"
+                f"数据目录可写={directory_writable}，库文件={snapshot['db_bytes']} 字节。"
+            )
+        return {
+            "recorded_at": utc_now(),
+            "db_path": str(self.db_path),
+            "db_path_exists": snapshot["db_exists"],
+            "db_bytes": snapshot["db_bytes"],
+            "wal_bytes": snapshot["wal_bytes"],
+            "shm_bytes": snapshot["shm_bytes"],
+            "directory": str(directory),
+            "directory_exists": directory_exists,
+            "directory_writable": directory_writable,
+            "message": message,
+            "sqlite_errorcode": getattr(error, "sqlite_errorcode", None),
+            "sqlite_errorname": clean_text(getattr(error, "sqlite_errorname", ""), 80),
+            "reason": reason,
+            "hint": hint,
+        }
+
+    def _database_unavailable_error(
+        self,
+        error: BaseException | None,
+        *,
+        reason: str = "",
+        attempts: int = 0,
+    ) -> MemoryStoreUnavailableError:
+        diagnostics = self._database_open_diagnostics_sync(error)
+        diagnostics["recovery_attempts"] = max(0, int(attempts))
+        resolved_reason = reason or clean_text(diagnostics.get("reason"), 80) or "database_open_failed"
+        hint = clean_text(diagnostics.get("hint"), 600)
+        detail = clean_text(error, 300) if error is not None else ""
+        message = f"记忆库暂时无法写入（{detail or resolved_reason}）"
+        if hint:
+            message = f"{message}。{hint}"
+        return MemoryStoreUnavailableError(
+            message,
+            reason=resolved_reason,
+            diagnostics=diagnostics,
+            original=error,
+        )
+
+    def _open_verified_connection_sync(self) -> sqlite3.Connection:
+        """Open a replacement connection and verify it is still our database."""
+        replacement = self._open_connection()
+        try:
+            replacement.execute("PRAGMA journal_mode=WAL")
+            replacement.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            if self._schema_ready and not self._connection_has_table(replacement, "memories"):
+                raise MemoryStoreUnavailableError(
+                    f"记忆库文件里没有 memories 表，已放弃用它替换当前连接：{self.db_path}",
+                    reason="database_schema_missing",
+                    diagnostics=self._database_open_diagnostics_sync(),
+                )
+        except BaseException:
+            replacement.close()
+            raise
+        return replacement
+
+    @staticmethod
+    def _connection_has_table(connection: sqlite3.Connection, table: str) -> bool:
+        row = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table,),
+        ).fetchone()
+        return row is not None
+
     def _recover_connection_sync(self) -> None:
-        """Replace a broken connection without ever creating an empty database."""
+        """Replace a broken connection without ever creating an empty database.
+
+        A single reopen is not enough on Windows: antivirus/backup/sync tools
+        hold the database file for a few hundred milliseconds at a time, and a
+        reopen attempted inside that window fails with the very same
+        "unable to open database file".  That is why "retry once" looked like a
+        random failure to users.  Retry with a short backoff instead, and if it
+        still fails, raise a diagnosable error that names the real cause.
+        """
         with self._lock:
             if self._closed:
                 raise sqlite3.ProgrammingError("memory database is closed")
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             if not self.db_path.is_file():
-                raise sqlite3.OperationalError(
-                    f"memory database file is missing: {self.db_path}; restart or restore the data directory"
-                )
-            replacement = self._open_connection()
-            try:
-                replacement.execute("PRAGMA journal_mode=WAL")
-                replacement.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            except BaseException:
-                replacement.close()
-                raise
+                raise self._database_unavailable_error(None, reason="database_file_missing")
+            backoff = self.DATABASE_RECOVERY_OPEN_BACKOFF_SECONDS
+            last_error: BaseException | None = None
+            for attempt in range(1, self.DATABASE_RECOVERY_OPEN_ATTEMPTS + 1):
+                try:
+                    replacement = self._open_verified_connection_sync()
+                    break
+                except MemoryStoreUnavailableError:
+                    raise
+                except (sqlite3.Error, OSError) as error:
+                    last_error = error
+                    if attempt >= self.DATABASE_RECOVERY_OPEN_ATTEMPTS:
+                        raise self._database_unavailable_error(
+                            error,
+                            attempts=attempt,
+                        ) from error
+                    time.sleep(backoff[min(attempt - 1, len(backoff) - 1)])
+            else:  # pragma: no cover - the loop always breaks or raises
+                raise self._database_unavailable_error(last_error)
             previous = self._conn
             self._conn = replacement
             try:
@@ -191,9 +941,9 @@ class MemoryStore:
             except sqlite3.Error:
                 pass
 
-    def _run_with_database_recovery_sync(self, operation: Any, *args: Any) -> Any:
+    def _run_with_database_recovery_sync(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
         try:
-            return operation(*args)
+            return operation(*args, **kwargs)
         except sqlite3.OperationalError as error:
             if not self._is_database_path_error(error):
                 raise
@@ -222,12 +972,66 @@ class MemoryStore:
             with self._lock:
                 if self._conn.in_transaction:
                     self._conn.rollback()
-            self._recover_connection_sync()
+            try:
+                self._recover_connection_sync()
+            except BaseException as recovery_error:
+                failure = {
+                    "recorded_at": utc_now(),
+                    "operation": clean_text(getattr(operation, "__name__", ""), 120),
+                    "sqlite_error": clean_text(error, 500),
+                    "recovery_error": clean_text(recovery_error, 800),
+                    "reason": clean_text(getattr(recovery_error, "reason", ""), 80)
+                    or "database_unavailable",
+                    "diagnostics": dict(
+                        getattr(recovery_error, "diagnostics", {}) or self._database_file_snapshot()
+                    ),
+                    "database_recovery_attempts": self._database_recovery_attempts,
+                }
+                self._last_recovery_failure = failure
+                self._last_wal_health = {
+                    **self._last_wal_health,
+                    "last_recovery_failure": dict(failure),
+                }
+                logger.warning(
+                    "[MemoryCompanion] 记忆库连接重建失败 operation=%s reason=%s: %s",
+                    failure["operation"] or "unknown",
+                    failure["reason"],
+                    failure["recovery_error"],
+                )
+                raise
             self._database_recovery_successes += 1
-            return operation(*args)
+            # The standing failure is over; keep it only in the error history.
+            self._last_recovery_failure = {}
+            return operation(*args, **kwargs)
 
-    async def _run_recoverable_database_operation(self, operation: Any, *args: Any) -> Any:
-        return await asyncio.to_thread(self._run_with_database_recovery_sync, operation, *args)
+    async def _run_recoverable_database_operation(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(
+            self._guard_operation_sync,
+            self._run_with_database_recovery_sync,
+            operation,
+            *args,
+            **kwargs,
+        )
+
+    def _guard_operation_sync(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run a SQLite operation while participating in the close barrier."""
+        with self._operation_condition:
+            if self._closing or self._closed:
+                raise sqlite3.OperationalError("database is closing")
+            self._active_tracked_operations += 1
+            self._operation_owner_stack = (
+                "".join(traceback.format_stack(limit=8))
+                if self._record_operation_stacks
+                else ""
+            )
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            with self._operation_condition:
+                self._active_tracked_operations -= 1
+                self._operation_owner_stack = ""
+                if self._operation_waiters:
+                    self._operation_condition.notify_all()
 
     async def _run_tracked_operation(
         self,
@@ -278,7 +1082,7 @@ class MemoryStore:
         }
 
     async def wal_health(self, *, checkpoint: bool = False) -> dict[str, Any]:
-        return await asyncio.to_thread(self._wal_health_sync, checkpoint)
+        return await asyncio.to_thread(self._guard_operation_sync, self._wal_health_sync, checkpoint)
 
     def _wal_health_sync(self, checkpoint: bool = False) -> dict[str, Any]:
         result = self._database_file_snapshot()
@@ -322,7 +1126,11 @@ class MemoryStore:
         above ``min_wal_bytes`` and no write transaction is active; a busy
         result is not an error.
         """
-        return await asyncio.to_thread(self._wal_checkpoint_truncate_sync, min_wal_bytes)
+        return await asyncio.to_thread(
+            self._guard_operation_sync,
+            self._wal_checkpoint_truncate_sync,
+            min_wal_bytes,
+        )
 
     def _wal_checkpoint_truncate_sync(self, min_wal_bytes: int) -> dict[str, Any]:
         result = self._database_file_snapshot()
@@ -359,16 +1167,25 @@ class MemoryStore:
 
     @contextmanager
     def _transaction_sync(self):
-        """Run a write unit atomically; callers must hold ``self._lock``."""
+        """Run a write unit atomically; callers must hold ``self._lock``.
+
+        Projection updates staged by write paths are published only after the
+        outermost commit succeeds, so a rolled back unit (including a single
+        failed item isolated by a SAVEPOINT) can never leak an uncommitted
+        value into the in-process projections.
+        """
         if self._conn.in_transaction:
             self._savepoint_counter += 1
             savepoint = f"memory_companion_{self._savepoint_counter}"
+            with self._acl_projection_lock:
+                staged_before = dict(self._acl_projection_pending)
             self._conn.execute(f"SAVEPOINT {savepoint}")
             try:
                 yield
             except BaseException:
                 self._conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                self._restore_acl_projection_pending_sync(staged_before)
                 raise
             else:
                 self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -378,9 +1195,150 @@ class MemoryStore:
             yield
         except BaseException:
             self._conn.rollback()
+            self._discard_acl_projection_pending_sync()
             raise
         else:
             self._conn.commit()
+            self._flush_acl_projection_pending_sync()
+
+    def register_invalidation(self, name: str, callback: Callable[[], None]) -> None:
+        """Register a cache that must be dropped whenever stored data changes.
+
+        Caches register themselves instead of each one remembering to compare
+        a revision: anything registered here is cleared by the same broadcast
+        that refreshes the store-owned projections, so a new cache cannot be
+        forgotten by the invalidation path.
+        """
+        key = clean_text(name, 80)
+        if not key or not callable(callback):
+            return
+        with self._cache_invalidation_lock:
+            self._cache_invalidation_callbacks[key] = callback
+
+    def invalidate_registered_caches(self, *, reason: str = "") -> list[str]:
+        """Broadcast an invalidation to every registered cache."""
+        with self._cache_invalidation_lock:
+            callbacks = list(self._cache_invalidation_callbacks.items())
+        cleared: list[str] = []
+        for name, callback in callbacks:
+            try:
+                callback()
+            except Exception as exc:
+                logger.warning(
+                    "[MemoryCompanion] 缓存失效回调失败，已跳过: name=%s reason=%s error=%s",
+                    name,
+                    reason,
+                    exc,
+                    exc_info=True,
+                )
+                continue
+            cleared.append(name)
+        return cleared
+
+    def _load_acl_projection_rows_sync(
+        self,
+    ) -> dict[tuple[str, str], tuple[bool | None, bool | None]]:
+        """Read the whole window policy table; callers must hold ``self._lock``."""
+        try:
+            rows = self._conn.execute(
+                "SELECT window_scope, window_id, capture_enabled, recall_enabled "
+                "FROM memory_acl_policies"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "no such table" not in message and "no such column" not in message:
+                raise
+            return {}
+        projection: dict[tuple[str, str], tuple[bool | None, bool | None]] = {}
+        for row in rows:
+            scope = clean_text(row["window_scope"], 40)
+            window_id = clean_text(row["window_id"], 160)
+            if scope not in {"private", "group"} or not window_id:
+                continue
+            projection[(scope, window_id)] = (
+                None if row["capture_enabled"] is None else bool(row["capture_enabled"]),
+                None if row["recall_enabled"] is None else bool(row["recall_enabled"]),
+            )
+        return projection
+
+    def rebuild_acl_projection_sync(self) -> int:
+        """Reload the authoritative window ACL projection from the database."""
+        with self._lock:
+            projection = self._load_acl_projection_rows_sync()
+        with self._acl_projection_lock:
+            self._acl_feature_override_cache = projection
+        return len(projection)
+
+    def clear_acl_projection_sync(self) -> None:
+        """Drop the projection after the policy table itself was emptied."""
+        with self._acl_projection_lock:
+            self._acl_feature_override_cache = {}
+            self._acl_projection_pending = {}
+
+    def _publish_acl_projection_sync(
+        self,
+        key: tuple[str, str],
+        values: tuple[bool | None, bool | None],
+    ) -> None:
+        """Publish an override whose write transaction already committed."""
+        with self._acl_projection_lock:
+            self._acl_projection_pending.pop(key, None)
+        self._acl_feature_override_cache[key] = values
+
+    def _stage_acl_projection_sync(
+        self,
+        key: tuple[str, str],
+        values: tuple[bool | None, bool | None],
+    ) -> None:
+        """Hold an override until the transaction that wrote it commits."""
+        with self._acl_projection_lock:
+            self._acl_projection_pending[key] = values
+
+    def _flush_acl_projection_pending_sync(self) -> None:
+        with self._acl_projection_lock:
+            if not self._acl_projection_pending:
+                return
+            pending = self._acl_projection_pending
+            self._acl_projection_pending = {}
+        for key, values in pending.items():
+            self._acl_feature_override_cache[key] = values
+
+    def _discard_acl_projection_pending_sync(self) -> None:
+        with self._acl_projection_lock:
+            self._acl_projection_pending.clear()
+
+    def _restore_acl_projection_pending_sync(
+        self,
+        snapshot: dict[tuple[str, str], tuple[bool | None, bool | None]],
+    ) -> None:
+        with self._acl_projection_lock:
+            self._acl_projection_pending.clear()
+            self._acl_projection_pending.update(snapshot)
+
+    def reconcile_caches_sync(self, *, force: bool = False) -> dict[str, Any]:
+        """Rebuild projections and broadcast invalidation when data changed.
+
+        Runs in a worker thread: comparing the stored revision needs the store
+        lock, which must never be taken from the event loop thread.
+        """
+        revision = self._memory_revision_sync()
+        if not force and revision == self._acl_projection_revision:
+            return {
+                "revision": revision,
+                "changed": False,
+                "projection_entries": len(self._acl_feature_override_cache),
+                "caches": [],
+            }
+        projection_entries = self.rebuild_acl_projection_sync()
+        cleared = self.invalidate_registered_caches(reason="retrieval_revision")
+        self.haystack_cache.clear()
+        self._acl_projection_revision = revision
+        return {
+            "revision": revision,
+            "changed": True,
+            "projection_entries": projection_entries,
+            "caches": cleared,
+        }
 
     def initialize(self) -> None:
         if self._read_only:
@@ -397,9 +1355,15 @@ class MemoryStore:
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_fts'"
                     ).fetchone()
                 )
+                self._source_fts_enabled = bool(self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='timeline_source_fts'"
+                ).fetchone())
+                self._schema_ready = True
+                self._memory_archive_ref_available_sync()
             return
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self.last_schema_backup_path = self._backup_before_schema_upgrade_sync()
             self._conn.executescript(
@@ -423,6 +1387,8 @@ class MemoryStore:
                     object_role TEXT NOT NULL DEFAULT '',
                     scope TEXT NOT NULL DEFAULT '',
                     session_id TEXT NOT NULL DEFAULT '',
+                    subject_person_id TEXT NOT NULL DEFAULT '',
+                    identity_assurance TEXT NOT NULL DEFAULT '',
                     platform TEXT NOT NULL DEFAULT '',
                     message_id TEXT NOT NULL DEFAULT '',
                     group_id TEXT NOT NULL DEFAULT '',
@@ -461,13 +1427,26 @@ class MemoryStore:
                     import_batch_id TEXT NOT NULL DEFAULT '',
                     content_fingerprint TEXT NOT NULL DEFAULT '',
                     merged_count INTEGER NOT NULL DEFAULT 1,
-                    supersedes_id TEXT NOT NULL DEFAULT ''
+                    supersedes_id TEXT NOT NULL DEFAULT '',
+                    is_archive_ref INTEGER GENERATED ALWAYS AS (
+                        CASE WHEN lower(content) LIKE 'bot personal archive reference [%]'
+                             THEN 1 ELSE 0 END
+                    ) VIRTUAL,
+                    has_timeline_ref INTEGER GENERATED ALWAYS AS (
+                        CASE WHEN metadata LIKE '%"tl_%'
+                                   OR metadata LIKE '%timeline:tl_%'
+                             THEN 1 ELSE 0 END
+                    ) VIRTUAL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_memories_scope_session
                     ON memories(scope, session_id, group_id, subject_id, object_id);
                 CREATE INDEX IF NOT EXISTS idx_memories_visibility
                     ON memories(visibility, review_status, lifecycle);
+                -- is_archive_ref / has_timeline_ref 的索引不在这里建：老库的
+                -- memories 表还没有这两个生成列，executescript 里建索引会直接
+                -- "no such column"。它们由 _ensure_memory_archive_ref_column_sync /
+                -- _ensure_memory_timeline_ref_column_sync 在补列之后建（见 initialize）。
                 CREATE INDEX IF NOT EXISTS idx_memories_reality
                     ON memories(reality_level, memory_type, occurred_at);
                 CREATE INDEX IF NOT EXISTS idx_memories_content
@@ -488,6 +1467,23 @@ class MemoryStore:
                     UNIQUE(platform, entity_kind, entity_id)
                 );
 
+                -- 她心里给这个人留多大位置：一个人一行，自动算，也能被一句话改口。
+                CREATE TABLE IF NOT EXISTS person_weights (
+                    bot_id TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL,
+                    weight INTEGER NOT NULL DEFAULT 0,
+                    base REAL NOT NULL DEFAULT 0,
+                    correction INTEGER NOT NULL DEFAULT 0,
+                    band TEXT NOT NULL DEFAULT 'stranger',
+                    source TEXT NOT NULL DEFAULT 'auto',
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    components TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (bot_id, platform, user_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS timeline (
                     id TEXT PRIMARY KEY,
                     event_type TEXT NOT NULL DEFAULT '',
@@ -504,7 +1500,8 @@ class MemoryStore:
                     summarized_at TEXT NOT NULL DEFAULT '',
                     retention_class TEXT NOT NULL DEFAULT 'normal',
                     import_batch_id TEXT NOT NULL DEFAULT '',
-                    source_sequence INTEGER NOT NULL DEFAULT 0
+                    source_sequence INTEGER NOT NULL DEFAULT 0,
+                    bot_id TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS summary_failures (
@@ -662,10 +1659,13 @@ class MemoryStore:
                 CREATE TABLE IF NOT EXISTS injection_logs (
                     id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL DEFAULT '',
+                    bot_id TEXT NOT NULL DEFAULT '',
                     scope TEXT NOT NULL DEFAULT '',
                     query TEXT NOT NULL DEFAULT '',
                     selected_memory_ids TEXT NOT NULL DEFAULT '[]',
                     blocked_reasons TEXT NOT NULL DEFAULT '[]',
+                    retrieval_info TEXT NOT NULL DEFAULT '{}',
                     injection_chars INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL DEFAULT ''
                 );
@@ -891,13 +1891,52 @@ class MemoryStore:
                 """
             )
             self._repair_internal_control_tables_sync()
+            pre_memory_indexes = self._table_index_names_sync("memories")
+            pre_timeline_indexes = self._table_index_names_sync("timeline")
             self._ensure_memory_columns_sync()
+            try:
+                # 旧库第一次启动时补一次"轻重"；失败也只警告，不能挡住她开机。
+                self._backfill_memory_tier_sync()
+            except Exception as exc:
+                logger.warning(
+                    "[MemoryCompanion] 旧记忆轻重补档失败（下次启动再试）: %s", exc
+                )
+            try:
+                # 旧库升级后先按已有记忆把每个人的分量算出来，打开面板就能看到人，
+                # 不用等到下一次聊天。只在分量表为空时做一次。
+                seeded = self._seed_person_weights_if_empty_sync(500)
+                if seeded:
+                    logger.info(
+                        "[MemoryCompanion] 旧记忆里的 %s 个人已先算好分量（人物面板直接能看）",
+                        seeded,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "[MemoryCompanion] 旧记忆分量初始化失败（不影响记忆本身）: %s", exc
+                )
             self._ensure_timeline_columns_sync()
             self._ensure_acl_columns_sync()
             self._ensure_portrait_columns_sync()
+            self._ensure_injection_log_columns_sync()
             self._ensure_memory_fts_sync()
             self._ensure_knowledge_trgm_sync()
+            self._remove_legacy_redaction_tracking_triggers_sync()
             self._ensure_retrieval_revision_sync()
+            self._ensure_vector_corpus_delta_sync()
+            self._ensure_source_query_indexes_sync()
+            from .source_watches import initialize as initialize_life_source_watches
+            initialize_life_source_watches(self._conn)
+            from .source_capture import initialize as initialize_capture
+            initialize_capture(self._conn)
+            from .source_semantic import initialize as initialize_source_semantic
+            initialize_source_semantic(self._conn)
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS memory_correction_receipts (
+                    scope_ref TEXT NOT NULL, correction_id TEXT NOT NULL,
+                    request_hash TEXT NOT NULL, receipt TEXT NOT NULL,
+                    PRIMARY KEY(scope_ref, correction_id)
+                )
+            """)
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_fingerprint ON memories(content_fingerprint)"
             )
@@ -1000,13 +2039,242 @@ class MemoryStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_portrait_learning_queue_person ON portrait_learning_queue(person_id, state, updated_at)"
             )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_profile_domain "
+                "ON memories(platform, subject_kind, subject_id, object_kind, "
+                "object_id, scope, group_id, visibility, memory_type, lifecycle)"
+            )
+            # c1: 画像治理/修复按 fact_id 逐条查询，原无索引导致逐 fact 全表扫描
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_portrait_learning_queue_fact "
+                "ON portrait_learning_queue(fact_id, state)"
+            )
+            # c2: 回滚/删除按 source_memory_id 批量 IN 查询，原无索引导致全表扫描
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_relationship_edges_source_memory "
+                "ON relationship_edges(source_memory_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
+                "ON knowledge_edges(source_memory_id)"
+            )
+            # c3: 仅按 session_id 过滤 emotion 事件时现有索引（前缀 bot_id）无法命中
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_emotion_events_session "
+                "ON emotion_events(session_id, occurred_at DESC)"
+            )
+            # c4: timeline 仅按 session_id（无 scope）过滤时无索引命中；
+            #     memories 时间窗口查询的 created_at/updated_at 无索引
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_session_recent "
+                "ON timeline(session_id, occurred_at DESC, created_at DESC)"
+            )
+            event_time_sql = _timeline_time_sql()
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_session_event_time "
+                f"ON timeline(session_id, scope, {event_time_sql}, created_at, id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_scope_event_time "
+                f"ON timeline(scope, {event_time_sql}, created_at, id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_created_at ON memories(created_at)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at)"
+            )
+            # #47: 时间窗候选查询把列包进 julianday()，普通列索引对表达式无效，
+            #      只能全表扫描。给三列各建一个表达式索引，谓词才能走索引。
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_jd_occurred "
+                "ON memories(julianday(occurred_at))"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_jd_created "
+                "ON memories(julianday(created_at))"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_jd_updated "
+                "ON memories(julianday(updated_at))"
+            )
+            # ORDER BY 用的是 COALESCE(julianday(occurred_at), julianday(updated_at),
+            # julianday(created_at), 0)，保留原索引以兼容老查询；同时补充与
+            # _memory_time_sql(include_updated=False/True) 的 NULLIF 写法逐字一致的
+            # 表达式索引，以及 session_id / current-window 分支排序索引。
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_time_order "
+                "ON memories(COALESCE(julianday(occurred_at), julianday(updated_at), "
+                "julianday(created_at), 0))"
+            )
+            time_no_updated_sql = _memory_time_sql(include_updated=False)
+            time_with_updated_sql = _memory_time_sql(include_updated=True)
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_session_id "
+                "ON memories(session_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_time_order_nullif "
+                f"ON memories({time_no_updated_sql})"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_time_order_updated_nullif "
+                f"ON memories({time_with_updated_sql})"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_session_order "
+                f"ON memories(session_id, importance DESC, {time_with_updated_sql} DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_group_order "
+                f"ON memories(scope, group_id, importance DESC, {time_with_updated_sql} DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_subject_order "
+                f"ON memories(scope, subject_id, importance DESC, {time_with_updated_sql} DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_object_order "
+                f"ON memories(scope, object_id, importance DESC, {time_with_updated_sql} DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_person_order "
+                "ON memories(scope, visibility, subject_person_id, identity_assurance, "
+                f"importance DESC, {time_with_updated_sql} DESC)"
+            )
+            # c5: emotion 投递查询使用 LOWER(scope) 导致 scope 列索引失效，
+            #     用表达式索引精确匹配 LOWER(scope) 谓词
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_emotion_events_delivery_scope "
+                "ON emotion_events(bot_id, LOWER(scope), platform)"
+            )
+            self._ensure_memory_archive_ref_column_sync()
+            self._ensure_memory_timeline_ref_column_sync()
+            self._refresh_memories_stats_if_needed_sync(pre_memory_indexes)
+            self._refresh_timeline_stats_if_needed_sync(pre_timeline_indexes)
             self._redact_existing_sensitive_rows_sync()
+            self._cleanup_placeholder_memory_indexes_sync()
             self._conn.execute(
                 """INSERT INTO schema_metadata(key,value,updated_at) VALUES('schema_version',?,?)
                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
                 (self.SCHEMA_VERSION, utc_now()),
             )
+            self._initialize_summary_batches()
+            self._initialize_recallable_memory_view()
             self._conn.commit()
+            self._migrate_summary_batch_retry_state_sync()
+            self.rebuild_acl_projection_sync()
+            self._acl_projection_revision = self._memory_revision_sync()
+            # From here on a reconnect must find this schema, never a fresh file.
+            self._schema_ready = True
+
+    def _table_index_names_sync(self, table_name: str) -> set[str]:
+        return {
+            row["name"]
+            for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?",
+                (table_name,),
+            ).fetchall()
+        }
+
+    def _refresh_table_stats_if_needed_sync(
+        self,
+        table_name: str,
+        pre_indexes: set[str],
+        required_stats: set[str],
+    ) -> None:
+        """Run ANALYZE on a table only when indexes were newly added or stats are missing."""
+        if table_name not in {"memories", "timeline"}:
+            raise ValueError(f"Unsupported stats refresh table: {table_name}")
+        post_indexes = self._table_index_names_sync(table_name)
+        needs_analyze = bool(post_indexes - pre_indexes)
+        if not needs_analyze:
+            try:
+                has_rows = (
+                    self._conn.execute(f"SELECT 1 FROM {table_name} LIMIT 1").fetchone()
+                    is not None
+                )
+                if has_rows:
+                    stat_table = self._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+                    ).fetchone()
+                    if stat_table is None:
+                        needs_analyze = True
+                    else:
+                        analyzed_indexes = {
+                            row["idx"]
+                            for row in self._conn.execute(
+                                "SELECT idx FROM sqlite_stat1 WHERE tbl=?",
+                                (table_name,),
+                            ).fetchall()
+                        }
+                        needs_analyze = not required_stats.issubset(analyzed_indexes)
+            except sqlite3.OperationalError:
+                needs_analyze = True
+        if not needs_analyze:
+            return
+        try:
+            self._conn.execute(f"ANALYZE {table_name}")
+        except sqlite3.OperationalError:
+            # 只读快照/离线工具打开老库时 sqlite_stat1 不可写，忽略即可。
+            pass
+
+    def _refresh_memories_stats_if_needed_sync(self, pre_memory_indexes: set[str]) -> None:
+        """Run ANALYZE memories only when indexes were newly added or stats are missing."""
+        self._refresh_table_stats_if_needed_sync(
+            "memories",
+            pre_memory_indexes,
+            {
+                "idx_memories_session_id",
+                "idx_memories_time_order_nullif",
+                "idx_memories_time_order_updated_nullif",
+                "idx_memories_archive_time_order_nullif",
+                "idx_memories_archive_importance_time_nullif",
+            },
+        )
+
+    def _refresh_timeline_stats_if_needed_sync(self, pre_timeline_indexes: set[str]) -> None:
+        """Run ANALYZE timeline only when indexes were newly added or stats are missing."""
+        self._refresh_table_stats_if_needed_sync(
+            "timeline",
+            pre_timeline_indexes,
+            {
+                "idx_timeline_session_event_time",
+                "idx_timeline_scope_event_time",
+            },
+        )
+
+    def _cleanup_placeholder_memory_indexes_sync(self) -> int:
+        """Remove historical placeholder entries from recall-only indexes.
+
+        The memory rows themselves are intentionally retained because the
+        Bot Personal bridge reads their structured metadata.  Deleting stale
+        FTS/vector entries is sufficient to keep ordinary recall clean and is
+        safe to repeat during startup.
+        """
+        rows = self._conn.execute(
+            f"SELECT id FROM memories WHERE NOT ({self._recallable_memory_sql()})"
+        ).fetchall()
+        memory_ids = [clean_text(row["id"], 120) for row in rows if clean_text(row["id"], 120)]
+        if not memory_ids:
+            return 0
+        deleted = 0
+        for index in range(0, len(memory_ids), 500):
+            chunk = memory_ids[index : index + 500]
+            marks = ",".join("?" for _ in chunk)
+            deleted += int(
+                self._conn.execute(
+                    f"DELETE FROM memory_embeddings WHERE memory_id IN ({marks})",
+                    chunk,
+                ).rowcount
+                or 0
+            )
+            if self._fts_enabled:
+                self._conn.execute(
+                    f"DELETE FROM memory_fts WHERE memory_id IN ({marks})",
+                    chunk,
+                )
+        return deleted
 
     def _backup_before_schema_upgrade_sync(self) -> str:
         """Create a consistent, private rollback copy before mutating an existing schema."""
@@ -1043,61 +2311,234 @@ class MemoryStore:
         }
 
     def _repair_internal_control_tables_sync(self) -> None:
-        """Canonicalize disposable control tables left by interrupted/foreign upgrades."""
+        """Canonicalize disposable control tables left by interrupted/foreign upgrades.
+
+        schema_metadata 里存着 schema_version 和一整排 backfill marker，丢了下次
+        启动就要重做全库备份 + 全表回填。所以这里不走裸 DROP：先在旧表旁边建好
+        新表、把旧表所有行复制过去、再原子替换掉旧表；两处重建整段包在一个事务
+        里，异常整体回滚。DROP 之前还会把旧行读进内存，万一回滚也救不回来，就
+        照着内存快照把 marker 原样补回去——任何时刻已有的 key 都不能少一条。
+        """
 
         schema_columns = self._table_column_names_sync("schema_metadata")
-        if schema_columns != {"key", "value", "updated_at"}:
-            remembered_version = ""
-            if {"key", "value"}.issubset(schema_columns):
-                row = self._conn.execute(
-                    "SELECT value FROM schema_metadata WHERE key='schema_version'"
-                ).fetchone()
-                if row is not None:
-                    remembered_version = clean_text(row["value"], 80)
-            self._conn.execute("DROP TABLE schema_metadata")
-            self._conn.execute(
-                """
-                CREATE TABLE schema_metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL DEFAULT ''
-                )
-                """
+        revision_columns = self._table_column_names_sync("retrieval_revision")
+        schema_needs_repair = bool(schema_columns) and schema_columns != {
+            "key",
+            "value",
+            "updated_at",
+        }
+        revision_needs_repair = bool(revision_columns) and revision_columns != {
+            "singleton",
+            "revision",
+        }
+        if not schema_needs_repair and not revision_needs_repair:
+            return
+
+        # DROP 之前先把旧内容完整读进内存：事务/回滚万一失效，还能照着写回。
+        schema_snapshot = (
+            [
+                dict(row)
+                for row in self._conn.execute("SELECT * FROM schema_metadata").fetchall()
+            ]
+            if schema_needs_repair
+            else []
+        )
+        revision_snapshot = (
+            [
+                dict(row)
+                for row in self._conn.execute("SELECT * FROM retrieval_revision").fetchall()
+            ]
+            if revision_needs_repair
+            else []
+        )
+        try:
+            with self._transaction_sync():
+                if schema_needs_repair:
+                    self._rebuild_schema_metadata_sync(schema_snapshot)
+                if revision_needs_repair:
+                    self._rebuild_retrieval_revision_sync(revision_snapshot)
+        except BaseException:
+            # 事务已回滚；若连回滚都没能留下旧表（例如 DDL 被隐式提交），
+            # 就用上面的内存快照把 marker 补回原表，宁可多写也不丢一条。
+            self._restore_schema_metadata_snapshot_sync(schema_snapshot, schema_columns)
+            self._restore_retrieval_revision_snapshot_sync(
+                revision_snapshot, revision_columns
             )
-            if remembered_version:
+            raise
+
+    @staticmethod
+    def _control_cell_text(value: Any, limit: int = 0) -> str:
+        """Coerce a legacy control-table cell to text without losing content."""
+
+        if value is None:
+            return ""
+        if isinstance(value, bytes):
+            text = value.decode("utf-8", "replace")
+        elif isinstance(value, str):
+            text = value
+        else:
+            text = str(value)
+        return clean_text(text, limit) if limit else text
+
+    def _rebuild_schema_metadata_sync(self, snapshot: list[dict[str, Any]]) -> None:
+        """Copy every legacy key into a freshly created canonical table, then swap."""
+
+        seen: set[str] = set()
+        canonical: list[tuple[str, str, str]] = []
+        for row in snapshot:
+            key = self._control_cell_text(
+                row.get("key") if "key" in row else row.get("name"), 160
+            )
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            canonical.append(
+                (
+                    key,
+                    self._control_cell_text(row.get("value")),
+                    self._control_cell_text(row.get("updated_at")),
+                )
+            )
+        self._conn.execute("DROP TABLE IF EXISTS schema_metadata_repaired")
+        self._conn.execute(
+            """
+            CREATE TABLE schema_metadata_repaired (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        self._conn.executemany(
+            "INSERT INTO schema_metadata_repaired(key,value,updated_at) VALUES(?,?,?)",
+            canonical,
+        )
+        self._conn.execute("DROP TABLE schema_metadata")
+        self._conn.execute(
+            "ALTER TABLE schema_metadata_repaired RENAME TO schema_metadata"
+        )
+
+    def _rebuild_retrieval_revision_sync(self, snapshot: list[dict[str, Any]]) -> None:
+        """Keep the revision counter across the table swap (it only has one row)."""
+
+        remembered_revision = 0
+        for row in snapshot:
+            if str(row.get("singleton", 1)).strip() not in {"", "1"}:
+                continue
+            try:
+                remembered_revision = max(0, int(row.get("revision") or 0))
+            except (TypeError, ValueError):
+                remembered_revision = 0
+            break
+        self._conn.execute("DROP TABLE IF EXISTS retrieval_revision_repaired")
+        self._conn.execute(
+            """
+            CREATE TABLE retrieval_revision_repaired (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                revision INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        self._conn.execute(
+            "INSERT INTO retrieval_revision_repaired(singleton,revision) VALUES(1,?)",
+            (remembered_revision,),
+        )
+        self._conn.execute("DROP TABLE retrieval_revision")
+        self._conn.execute(
+            "ALTER TABLE retrieval_revision_repaired RENAME TO retrieval_revision"
+        )
+
+    def _restore_schema_metadata_snapshot_sync(
+        self, snapshot: list[dict[str, Any]], old_columns: set[str]
+    ) -> None:
+        """Best-effort write-back of the in-memory marker snapshot after a failure."""
+
+        if not snapshot:
+            return
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        current = self._table_column_names_sync("schema_metadata")
+        if not {"key", "value"}.issubset(current):
+            return
+        has_updated_at = "updated_at" in current
+        existing = {
+            self._control_cell_text(row[0], 160)
+            for row in self._conn.execute("SELECT key FROM schema_metadata").fetchall()
+        }
+        for row in snapshot:
+            key = self._control_cell_text(
+                row.get("key") if "key" in row else row.get("name"), 160
+            )
+            if not key or key in existing:
+                continue
+            existing.add(key)
+            if has_updated_at:
                 self._conn.execute(
-                    "INSERT INTO schema_metadata(key,value,updated_at) VALUES('schema_version',?,?)",
-                    (remembered_version, utc_now()),
+                    "INSERT OR IGNORE INTO schema_metadata(key,value,updated_at) "
+                    "VALUES(?,?,?)",
+                    (
+                        key,
+                        self._control_cell_text(row.get("value")),
+                        self._control_cell_text(row.get("updated_at")),
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO schema_metadata(key,value) VALUES(?,?)",
+                    (key, self._control_cell_text(row.get("value"))),
                 )
 
-        revision_columns = self._table_column_names_sync("retrieval_revision")
-        if revision_columns and revision_columns != {"singleton", "revision"}:
-            remembered_revision = 0
-            if {"singleton", "revision"}.issubset(revision_columns):
-                row = self._conn.execute(
-                    "SELECT revision FROM retrieval_revision WHERE singleton=1"
-                ).fetchone()
-                if row is not None:
-                    try:
-                        remembered_revision = max(0, int(row["revision"] or 0))
-                    except (TypeError, ValueError):
-                        remembered_revision = 0
-            self._conn.execute("DROP TABLE retrieval_revision")
-            self._conn.execute(
-                """
-                CREATE TABLE retrieval_revision (
-                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-                    revision INTEGER NOT NULL DEFAULT 0
-                )
-                """
+    def _restore_retrieval_revision_snapshot_sync(
+        self, snapshot: list[dict[str, Any]], old_columns: set[str]
+    ) -> None:
+        """Best-effort write-back of the revision counter after a failed swap."""
+
+        if not snapshot:
+            return
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS retrieval_revision (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                revision INTEGER NOT NULL DEFAULT 0
             )
+            """
+        )
+        current = self._table_column_names_sync("retrieval_revision")
+        if not {"singleton", "revision"}.issubset(current):
+            return
+        try:
+            row = self._conn.execute(
+                "SELECT revision FROM retrieval_revision WHERE singleton=1"
+            ).fetchone()
+            if row is not None and int(row[0] or 0) > 0:
+                return
+        except (TypeError, ValueError):
+            pass
+        for item in snapshot:
+            try:
+                remembered_revision = max(0, int(item.get("revision") or 0))
+            except (TypeError, ValueError):
+                remembered_revision = 0
             self._conn.execute(
-                "INSERT INTO retrieval_revision(singleton,revision) VALUES(1,?)",
+                "INSERT OR IGNORE INTO retrieval_revision(singleton,revision) VALUES(1,?)",
                 (remembered_revision,),
             )
+            break
 
     def _redact_existing_sensitive_rows_sync(self) -> None:
         """Idempotently scrub legacy rows before recall, embedding, or export."""
+        marker = self._conn.execute(
+            "SELECT value FROM schema_metadata WHERE key='sensitive_redaction_version'"
+        ).fetchone()
+        if marker is not None and clean_text(marker["value"], 80) == self.SENSITIVE_REDACTION_VERSION:
+            return
         rekeyed = False
         for row in self._conn.execute("SELECT id, content, evidence, metadata FROM memories").fetchall():
             content = redact_sensitive_text(row["content"])
@@ -1137,6 +2578,28 @@ class MemoryStore:
         self._redact_legacy_auxiliary_tables_sync()
         if rekeyed:
             self._backfill_memory_atom_v2_sync()
+        self._conn.execute(
+            """INSERT INTO schema_metadata(key,value,updated_at) VALUES('sensitive_redaction_version',?,?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+            (self.SENSITIVE_REDACTION_VERSION, utc_now()),
+        )
+
+    def _remove_legacy_redaction_tracking_triggers_sync(self) -> None:
+        """Remove legacy triggers that made every safe write rescan the full store.
+
+        Store write APIs redact text and metadata before persistence. The old
+        triggers could not distinguish those safe writes from legacy data, so
+        one new chat message invalidated the marker and forced an O(N) scan on
+        the next startup.
+        """
+        self._conn.executescript(
+            """
+            DROP TRIGGER IF EXISTS trg_redaction_memories_insert;
+            DROP TRIGGER IF EXISTS trg_redaction_memories_update;
+            DROP TRIGGER IF EXISTS trg_redaction_timeline_insert;
+            DROP TRIGGER IF EXISTS trg_redaction_timeline_update;
+            """
+        )
 
     def _redact_legacy_auxiliary_tables_sync(self) -> None:
         """Scrub older secondary projections that can surface memory text."""
@@ -1239,6 +2702,7 @@ class MemoryStore:
             AFTER UPDATE OF
                 memory_type, subject_kind, subject_id, subject_name, subject_role,
                 object_kind, object_id, object_name, object_role, scope, session_id,
+                subject_person_id, identity_assurance,
                 platform, message_id, group_id, visibility, sayability, reality_level,
                 lifecycle, content, evidence, confidence, importance, review_status,
                 tags, metadata, created_at, updated_at, occurred_at, source_plugin,
@@ -1332,6 +2796,178 @@ class MemoryStore:
             """
         )
 
+    def _ensure_vector_corpus_delta_sync(self) -> None:
+        """Create trigger-backed delta log for incremental VectorCorpus synchronization.
+
+        Only ``memories`` semantic columns (matching ``retrieval_revision``) and
+        ``memory_embeddings`` record into ``vector_corpus_changes`` and bump
+        ``vector_corpus_revision``. Knowledge-graph and counter-only updates leave
+        the corpus revision untouched, while ACL tables bump ``acl_revision`` so
+        per-window selection caches invalidate without rescanning vectors.
+        """
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS vector_corpus_revision (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                revision INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO vector_corpus_revision(singleton, revision) VALUES(1, 0);
+
+            CREATE TABLE IF NOT EXISTS vector_corpus_changes (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_id TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS acl_revision (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                revision INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO acl_revision(singleton, revision) VALUES(1, 0);
+
+            CREATE TRIGGER IF NOT EXISTS trg_memories_vector_corpus_insert
+            AFTER INSERT ON memories
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(NEW.id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_memories_vector_corpus_delete
+            AFTER DELETE ON memories
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(OLD.id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            DROP TRIGGER IF EXISTS trg_memories_vector_corpus_update;
+            CREATE TRIGGER IF NOT EXISTS trg_memories_vector_corpus_update
+            AFTER UPDATE OF
+                memory_type, subject_kind, subject_id, subject_name, subject_role,
+                object_kind, object_id, object_name, object_role, scope, session_id,
+                subject_person_id, identity_assurance,
+                platform, message_id, group_id, visibility, sayability, reality_level,
+                lifecycle, content, evidence, confidence, importance, review_status,
+                tags, metadata, created_at, updated_at, occurred_at, source_plugin,
+                import_batch_id, content_fingerprint, merged_count, supersedes_id,
+                owner_bot_id, validity_status, valid_from, valid_to, salience,
+                durability, sensitivity, canonical_key
+            ON memories
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id)
+                SELECT OLD.id WHERE OLD.id != NEW.id;
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(NEW.id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_embeddings_vector_corpus_insert
+            AFTER INSERT ON memory_embeddings
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(NEW.memory_id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_embeddings_vector_corpus_update
+            AFTER UPDATE ON memory_embeddings
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id)
+                SELECT OLD.memory_id WHERE OLD.memory_id != NEW.memory_id;
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(NEW.memory_id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_embeddings_vector_corpus_delete
+            AFTER DELETE ON memory_embeddings
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(OLD.memory_id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_acl_rules_acl_revision_insert
+            AFTER INSERT ON memory_acl_rules
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_acl_rules_acl_revision_update
+            AFTER UPDATE ON memory_acl_rules
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_acl_rules_acl_revision_delete
+            AFTER DELETE ON memory_acl_rules
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_acl_policies_acl_revision_insert
+            AFTER INSERT ON memory_acl_policies
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_acl_policies_acl_revision_update
+            AFTER UPDATE ON memory_acl_policies
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_acl_policies_acl_revision_delete
+            AFTER DELETE ON memory_acl_policies
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            """
+        )
+
+    def _ensure_source_query_indexes_sync(self) -> None:
+        """Incremental, rebuildable raw-message index and cursor revision."""
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS source_query_revision (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO source_query_revision VALUES(1,0);
+            CREATE TRIGGER IF NOT EXISTS trg_source_query_revision_ai AFTER INSERT ON timeline
+            BEGIN UPDATE source_query_revision SET revision=revision+1 WHERE singleton=1; END;
+            CREATE TRIGGER IF NOT EXISTS trg_source_query_revision_ad AFTER DELETE ON timeline
+            BEGIN UPDATE source_query_revision SET revision=revision+1 WHERE singleton=1; END;
+            CREATE TRIGGER IF NOT EXISTS trg_source_query_revision_au
+            AFTER UPDATE OF id,scope,session_id,subject_id,object_id,event_type,content,metadata,occurred_at,created_at ON timeline
+            BEGIN UPDATE source_query_revision SET revision=revision+1 WHERE singleton=1; END;
+            CREATE INDEX IF NOT EXISTS idx_timeline_source_page
+            ON timeline(scope,session_id,julianday(occurred_at) DESC,created_at DESC,id DESC);
+        """)
+        initialized = self._conn.execute(
+            "SELECT value FROM schema_metadata WHERE key='timeline_source_fts_version'"
+        ).fetchone()
+        index_exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='timeline_source_fts'"
+        ).fetchone() is not None
+        try:
+            self._conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS timeline_source_fts
+                USING fts5(content, content='timeline', content_rowid='rowid', tokenize='trigram')
+            """)
+            self._conn.executescript("""
+                CREATE TRIGGER IF NOT EXISTS trg_timeline_source_fts_ai AFTER INSERT ON timeline
+                BEGIN INSERT INTO timeline_source_fts(rowid,content) VALUES(new.rowid,new.content); END;
+                CREATE TRIGGER IF NOT EXISTS trg_timeline_source_fts_ad AFTER DELETE ON timeline
+                BEGIN INSERT INTO timeline_source_fts(timeline_source_fts,rowid,content)
+                    VALUES('delete',old.rowid,old.content); END;
+                CREATE TRIGGER IF NOT EXISTS trg_timeline_source_fts_au AFTER UPDATE OF content ON timeline
+                BEGIN
+                    INSERT INTO timeline_source_fts(timeline_source_fts,rowid,content)
+                        VALUES('delete',old.rowid,old.content);
+                    INSERT INTO timeline_source_fts(rowid,content) VALUES(new.rowid,new.content);
+                END;
+            """)
+            if not index_exists or initialized is None or initialized[0] != "trigram-v1":
+                self._conn.execute("INSERT INTO timeline_source_fts(timeline_source_fts) VALUES('rebuild')")
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO schema_metadata(key,value,updated_at) VALUES('timeline_source_fts_version','trigram-v1',?)",
+                    (utc_now(),),
+                )
+            self._source_fts_enabled = True
+        except sqlite3.OperationalError as exc:
+            if "no such tokenizer" not in str(exc) and "no such module" not in str(exc):
+                raise
+            self._source_fts_enabled = False
+
     def _ensure_memory_fts_sync(self) -> None:
         try:
             self._conn.execute(
@@ -1341,7 +2977,14 @@ class MemoryStore:
                 """
             )
             self._fts_enabled = True
-            memory_count = int(self._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] or 0)
+            # Placeholder rows remain available to the dedicated Bot Personal
+            # bridge, but are intentionally absent from the recall index.
+            memory_count = int(
+                self._conn.execute(
+                    f"SELECT COUNT(*) FROM memories WHERE {self._recallable_memory_sql()}"
+                ).fetchone()[0]
+                or 0
+            )
             fts_count = int(self._conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()[0] or 0)
             if memory_count != fts_count:
                 self._rebuild_memory_fts_sync()
@@ -1403,7 +3046,9 @@ class MemoryStore:
         if not self._fts_enabled:
             return 0
         self._conn.execute("DELETE FROM memory_fts")
-        rows = self._conn.execute("SELECT * FROM memories").fetchall()
+        rows = self._conn.execute(
+            f"SELECT * FROM memories WHERE {self._recallable_memory_sql()}"
+        ).fetchall()
         count = 0
         for row in rows:
             self._upsert_memory_fts_row(row)
@@ -1427,6 +3072,11 @@ class MemoryStore:
         memory_id = clean_text(row["id"], 120)
         if not memory_id:
             return
+        # Do not index storage-only Bot Personal archive references.  This
+        # also removes stale entries when an existing row changes source.
+        if is_memory_placeholder(MemoryRecord.from_row_light(row)):
+            self._conn.execute("DELETE FROM memory_fts WHERE memory_id=?", (memory_id,))
+            return
         search_text = self._memory_fts_text(row)
         self._conn.execute("DELETE FROM memory_fts WHERE memory_id=?", (memory_id,))
         if search_text:
@@ -1443,6 +3093,8 @@ class MemoryStore:
             self._conn.execute("DELETE FROM memory_fts WHERE memory_id=?", (memory_id,))
 
     def _memory_fts_text(self, row: sqlite3.Row) -> str:
+        if is_memory_placeholder(MemoryRecord.from_row_light(row)):
+            return ""
         metadata = json_loads(row["metadata"], {})
         if not isinstance(metadata, dict):
             metadata = {}
@@ -1506,6 +3158,7 @@ class MemoryStore:
             for row in self._conn.execute("PRAGMA table_info(memories)").fetchall()
         }
         salience_added = "salience" not in existing
+        atom_columns_added = False
         additions = {
             "content_fingerprint": "TEXT NOT NULL DEFAULT ''",
             "merged_count": "INTEGER NOT NULL DEFAULT 1",
@@ -1536,11 +3189,40 @@ class MemoryStore:
             "injection_count": "INTEGER NOT NULL DEFAULT 0 CHECK(injection_count >= 0)",
             "last_injected_at": "TEXT NOT NULL DEFAULT ''",
             "canonical_key": "TEXT NOT NULL DEFAULT ''",
+            "subject_person_id": "TEXT NOT NULL DEFAULT ''",
+            "identity_assurance": "TEXT NOT NULL DEFAULT ''",
         }
         for name, ddl in additions.items():
             if name not in existing:
                 self._conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {ddl}")
+                if name not in {"subject_person_id", "identity_assurance"}:
+                    atom_columns_added = True
+
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_subject_person "
+            "ON memories(subject_person_id, identity_assurance, visibility, lifecycle)"
+        )
+
+        marker = self._conn.execute(
+            "SELECT value FROM schema_metadata WHERE key='memory_atom_v2_backfill_version'"
+        ).fetchone()
+        needs_backfill = (
+            atom_columns_added
+            or marker is None
+            or clean_text(marker["value"], 40) != self.MEMORY_ATOM_BACKFILL_VERSION
+        )
+        if not needs_backfill:
+            return
+
         self._backfill_memory_atom_v2_sync(restore_legacy_salience=salience_added)
+        self._conn.execute(
+            """
+            INSERT INTO schema_metadata(key,value,updated_at)
+            VALUES('memory_atom_v2_backfill_version',?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+            """,
+            (self.MEMORY_ATOM_BACKFILL_VERSION, utc_now()),
+        )
 
     def _backfill_memory_atom_v2_sync(self, *, restore_legacy_salience: bool = False) -> int:
         """Populate v2 atom columns without rewriting legacy content or timestamps."""
@@ -1589,6 +3271,87 @@ class MemoryStore:
             updated += 1
         return updated
 
+    def _backfill_memory_tier_sync(self) -> int:
+        """给旧记忆补一次"她该记多久"的判断（2.3.7）。
+
+        只碰 durability 还是 normal/short/ephemeral 的行：够刻骨的钉住、够要紧的
+        留久一点，其余原样不动；正文一个字都不改，也不删任何一行。分块提交，
+        几十万行也不会卡住启动；跑完写 schema_metadata 标记，之后启动不再扫。
+        """
+        key = "memory_tier_backfill_version"
+        marker_row = self._conn.execute(
+            "SELECT value FROM schema_metadata WHERE key=?", (key,)
+        ).fetchone()
+        marker = clean_text(marker_row["value"], 240) if marker_row else ""
+        version, _, cursor = marker.partition("|")
+        if version == self.MEMORY_TIER_BACKFILL_VERSION and not cursor:
+            return 0
+
+        retiered = 0
+        while True:
+            rows = self._conn.execute(
+                """
+                SELECT id, memory_type, content, durability, importance, tags, metadata
+                FROM memories
+                WHERE id > ?
+                  AND lifecycle != 'archived'
+                  AND COALESCE(validity_status, 'active') NOT IN
+                      ('archived', 'deleted', 'superseded', 'quarantined')
+                  AND COALESCE(durability, 'normal') IN ('normal', 'short', 'ephemeral')
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (cursor, self.MEMORY_TIER_BACKFILL_CHUNK),
+            ).fetchall()
+            if not rows:
+                break
+            for memory_row in rows:
+                cursor = clean_text(memory_row["id"], 120)
+                tags = json_loads(memory_row["tags"], [])
+                metadata = json_loads(memory_row["metadata"], {})
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                tier = classify_tier(
+                    memory_row["content"],
+                    memory_type=clean_text(memory_row["memory_type"], 60),
+                    durability=clean_text(memory_row["durability"], 20) or "normal",
+                    importance=float(memory_row["importance"] or 0.0),
+                    tags=tags if isinstance(tags, list) else [],
+                    metadata=metadata,
+                )
+                if tier not in {"imprint", "important"}:
+                    continue
+                wanted = durability_for_tier(tier)
+                if (
+                    metadata.get("memory_tier") == tier
+                    and clean_text(memory_row["durability"], 20) == wanted
+                ):
+                    continue
+                metadata["memory_tier"] = tier
+                self._conn.execute(
+                    "UPDATE memories SET durability=?, metadata=? WHERE id=?",
+                    (wanted, json_dumps(metadata), memory_row["id"]),
+                )
+                retiered += 1
+            exhausted = len(rows) < self.MEMORY_TIER_BACKFILL_CHUNK
+            next_marker = (
+                self.MEMORY_TIER_BACKFILL_VERSION
+                if exhausted
+                else f"{self.MEMORY_TIER_BACKFILL_VERSION}|{cursor}"
+            )
+            self._conn.execute(
+                """
+                INSERT INTO schema_metadata(key,value,updated_at)
+                VALUES(?,?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (key, next_marker, utc_now()),
+            )
+            self._conn.commit()
+            if exhausted:
+                break
+        return retiered
+
     def _ensure_timeline_columns_sync(self) -> None:
         existing = {
             row["name"]
@@ -1601,10 +3364,25 @@ class MemoryStore:
             "retention_class": "TEXT NOT NULL DEFAULT 'normal'",
             "import_batch_id": "TEXT NOT NULL DEFAULT ''",
             "source_sequence": "INTEGER NOT NULL DEFAULT 0",
+            # 多 bot 隔离：timeline 原先没有归属列，多个 bot 共用同一 session_id
+            # 时会互相读到对方的事件。旧库用幂等 ALTER 补列，历史行默认 ''
+            # （按「公共」处理，保持旧数据可读）。
+            "bot_id": "TEXT NOT NULL DEFAULT ''",
         }
         for name, ddl in additions.items():
             if name not in existing:
                 self._conn.execute(f"ALTER TABLE timeline ADD COLUMN {name} {ddl}")
+        if "bot_id" not in existing:
+            # 历史行 metadata 里本来就有 owner_bot_id（service 写入时带的），
+            # 补列后回填一次，让老数据按真实归属过滤而不是全成了公共数据。
+            try:
+                self._conn.execute(
+                    """UPDATE timeline SET bot_id=COALESCE(json_extract(metadata,'$.owner_bot_id'),'')
+                       WHERE bot_id='' AND metadata LIKE '%"owner_bot_id"%'"""
+                )
+            except sqlite3.OperationalError:
+                # 极老的 SQLite 没有 JSON1：保留 ''（公共）语义，绝不阻断启动。
+                pass
 
     def _ensure_acl_columns_sync(self) -> None:
         existing = {
@@ -1624,6 +3402,25 @@ class MemoryStore:
         if "recall_enabled" not in policy_columns:
             self._conn.execute(
                 "ALTER TABLE memory_acl_policies ADD COLUMN recall_enabled INTEGER"
+            )
+
+    def _ensure_injection_log_columns_sync(self) -> None:
+        existing = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(injection_logs)").fetchall()
+        }
+        if "user_id" not in existing:
+            self._conn.execute(
+                "ALTER TABLE injection_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT ''"
+            )
+        if "bot_id" not in existing:
+            self._conn.execute(
+                "ALTER TABLE injection_logs ADD COLUMN bot_id TEXT NOT NULL DEFAULT ''"
+            )
+
+        if "retrieval_info" not in existing:
+            self._conn.execute(
+                "ALTER TABLE injection_logs ADD COLUMN retrieval_info TEXT NOT NULL DEFAULT '{}'"
             )
 
     def _ensure_portrait_columns_sync(self) -> None:
@@ -2650,19 +4447,95 @@ class MemoryStore:
             )
         return len(rows)
 
+    def shutdown_state(self) -> dict[str, Any]:
+        """Return a lightweight snapshot for plugin shutdown diagnostics."""
+        with self._operation_condition:
+            tracked_ops = int(self._active_tracked_operations)
+            owner_stack = self._operation_owner_stack
+        return {
+            "main_conn_closed": bool(self._closed),
+            "read_conn_closed": self._read_conn is None,
+            "timeline_read_conn_closed": self._timeline_read_conn is None,
+            "vector_read_conn_closed": self._vector_read_conn is None,
+            "tracked_ops": tracked_ops,
+            "operation_owner_stack": owner_stack,
+        }
+
+    def reset_connection_after_failed_initialize(self) -> None:
+        # A failed initialize() must not leave a half-open handle behind, but
+        # the store still has to stay retryable: the next initialize() call
+        # re-runs the whole schema upgrade.  Closing and immediately reopening
+        # gives both - no leaked connection and no "closed store" state.
+        if self._read_only or self._closed:
+            return
+        with self._lock:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+            self._conn = self._open_connection()
+
+    def _cancel_vector_warmup_tasks(self) -> list[asyncio.Task[Any]]:
+        """Signal and cancel all active background vector snapshot warmup tasks."""
+        with self._vector_warmup_lock:
+            entries = list(self._vector_warmup_tasks.values())
+            self._vector_warmup_tasks.clear()
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        cancelled_tasks: list[asyncio.Task[Any]] = []
+        for task, cancel_event in entries:
+            cancel_event.set()
+            if task is current_task or task.done():
+                continue
+            cancelled_tasks.append(task)
+            task_loop = task.get_loop()
+            if running_loop is task_loop:
+                task.cancel()
+            elif task_loop.is_running():
+                try:
+                    task_loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    pass
+            elif not task_loop.is_closed():
+                task.cancel()
+        return cancelled_tasks
+
     def close(self) -> None:
         with self._operation_condition:
             if self._closed:
                 return
             self._closing = True
-            while self._active_tracked_operations:
-                self._operation_condition.wait()
+        self._cancel_vector_warmup_tasks()
+        with self._operation_condition:
+            if self._closed:
+                return
+            if self._active_tracked_operations:
+                self._operation_waiters += 1
+                try:
+                    while self._active_tracked_operations:
+                        self._operation_condition.wait()
+                finally:
+                    self._operation_waiters -= 1
         with self._lock:
             if self._closed:
                 return
             self._conn.commit()
             self._conn.close()
             self._closed = True
+            self._vector_search_cache.clear()
+            self._vector_corpus_cache.clear()
+            self._vector_cache_sync_sig = None
+        light_lock = getattr(self, "_record_light_cache_lock", None)
+        light_cache = self.__dict__.get("_record_light_cache")
+        if light_lock is not None and light_cache is not None:
+            with light_lock:
+                light_cache.clear()
         with self._read_lock:
             if self._read_conn is not None:
                 try:
@@ -2670,6 +4543,31 @@ class MemoryStore:
                 except sqlite3.Error:
                     pass
                 self._read_conn = None
+        with self._timeline_read_lock:
+            if self._timeline_read_conn is not None:
+                try:
+                    self._timeline_read_conn.close()
+                except sqlite3.Error:
+                    pass
+                self._timeline_read_conn = None
+        with self._vector_read_lock:
+            if self._vector_read_conn is not None:
+                try:
+                    self._vector_read_conn.close()
+                except sqlite3.Error:
+                    pass
+                self._vector_read_conn = None
+
+    async def aclose(self) -> None:
+        """Cancel active vector warmup tasks, drain tracked operations, and close handles."""
+        with self._operation_condition:
+            if self._closed:
+                return
+            self._closing = True
+        tasks = self._cancel_vector_warmup_tasks()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.to_thread(self.close)
 
     def backup(self, suffix: str = "") -> Path:
         stamp = utc_now().replace(":", "").replace("-", "").replace("+", "_")
@@ -2679,6 +4577,17 @@ class MemoryStore:
             with closing(sqlite3.connect(str(target))) as target_conn:
                 self._conn.backup(target_conn)
         return target
+
+    async def backup_async(self, suffix: str = "") -> Path:
+        """Copy the whole database without blocking the event loop.
+
+        ``sqlite3.Connection.backup`` rewrites every page while holding the
+        store write lock.  On a production-sized database that stalls the
+        event loop for the entire copy, so asynchronous callers must use this
+        wrapper; the synchronous variant stays for callers that already run
+        inside a worker thread.
+        """
+        return await asyncio.to_thread(self.backup, suffix)
 
     async def clear_all_memory_data(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._clear_all_memory_data_sync)
@@ -2699,6 +4608,7 @@ class MemoryStore:
             "review_queue",
             "injection_logs",
             "summary_failures",
+            "summary_batches",
             "chat_import_segments",
             "chat_import_batches",
             "relationship_edges",
@@ -2724,6 +4634,9 @@ class MemoryStore:
                             continue
                         raise
                     deleted[table] = int(cur.rowcount or 0)
+            # The policy table was just emptied; the projection has to follow,
+            # otherwise window switches would keep answering with deleted rows.
+            self.clear_acl_projection_sync()
         return {"backup": str(backup), "deleted": deleted}
 
     async def preview_scoped_memory_clear(
@@ -2791,18 +4704,34 @@ class MemoryStore:
                     memory_params,
                 ).fetchall()
             ]
+            timeline_ids = [
+                row["id"]
+                for row in self._conn.execute(
+                    f"SELECT id FROM timeline WHERE {timeline_where}", timeline_params
+                ).fetchall()
+            ]
+            linked_memory_ids = [
+                memory_id
+                for memory_id, _metadata in self._timeline_reference_memories_sync(set(timeline_ids))
+            ]
+            all_memory_ids = list(dict.fromkeys([*memory_ids, *linked_memory_ids]))
             counts = {
-                "memories": len(memory_ids),
-                "timeline": self._count_where("timeline", timeline_where, timeline_params),
-                "relationship_edges": self._count_where("relationship_edges", relation_where, relation_params),
+                "memories": len(all_memory_ids),
+                "timeline": len(timeline_ids),
+                "relationship_edges": self._count_relationship_edges_for_scope_or_memory_ids(
+                    relation_where,
+                    relation_params,
+                    all_memory_ids,
+                ),
                 "knowledge_nodes": self._count_where("knowledge_nodes", knowledge_node_where, knowledge_node_params),
                 "knowledge_edges": self._count_knowledge_edges_for_scope_or_memory_ids(
                     knowledge_edge_where,
                     knowledge_edge_params,
-                    memory_ids,
+                    all_memory_ids,
                 ),
                 "injection_logs": self._count_where("injection_logs", injection_where, injection_params),
                 "summary_failures": self._count_where("summary_failures", injection_where, injection_params),
+                "summary_batches": self._count_where("summary_batches", injection_where, injection_params),
                 "cross_window_threads": self._count_where("cross_window_threads", thread_where, thread_params),
             }
             if not execute:
@@ -2817,14 +4746,15 @@ class MemoryStore:
             backup = self.backup(f".before_clear_{target_type}")
             deleted: dict[str, int] = {}
             with self._transaction_sync():
-                if memory_ids:
-                    self._delete_many_by_ids("review_queue", "memory_id", memory_ids, deleted)
-                    self._delete_many_by_ids("memory_embeddings", "memory_id", memory_ids, deleted)
-                    self._delete_many_by_ids("knowledge_edges", "source_memory_id", memory_ids, deleted)
-                    self._delete_many_by_ids("relationship_edges", "source_memory_id", memory_ids, deleted)
-                    for memory_id in memory_ids:
+                if all_memory_ids:
+                    self._delete_many_by_ids("review_queue", "memory_id", all_memory_ids, deleted)
+                    self._delete_many_by_ids("memory_embeddings", "memory_id", all_memory_ids, deleted)
+                    self._delete_many_by_ids("knowledge_edges", "source_memory_id", all_memory_ids, deleted)
+                    self._delete_many_by_ids("relationship_edges", "source_memory_id", all_memory_ids, deleted)
+                    for memory_id in all_memory_ids:
                         self._delete_memory_fts_row(memory_id)
                 deleted["memories"] = self._delete_where("memories", memory_where, memory_params)
+                deleted["memories"] += self._delete_memories_referencing_timeline_ids_sync(timeline_ids)
                 deleted["timeline"] = self._delete_where("timeline", timeline_where, timeline_params)
                 deleted["relationship_edges"] = deleted.get("relationship_edges", 0) + self._delete_where(
                     "relationship_edges", relation_where, relation_params
@@ -2837,6 +4767,7 @@ class MemoryStore:
                 deleted["knowledge_nodes"] = self._delete_where("knowledge_nodes", knowledge_node_where, knowledge_node_params)
                 deleted["injection_logs"] = self._delete_where("injection_logs", injection_where, injection_params)
                 deleted["summary_failures"] = self._delete_where("summary_failures", injection_where, injection_params)
+                deleted["summary_batches"] = self._delete_where("summary_batches", injection_where, injection_params)
                 deleted["cross_window_threads"] = self._delete_where("cross_window_threads", thread_where, thread_params)
         return {
             "target_type": target_type,
@@ -2899,6 +4830,28 @@ class MemoryStore:
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT id FROM knowledge_edges WHERE source_memory_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            edge_ids.update(row["id"] for row in rows)
+        return len(edge_ids)
+
+    def _count_relationship_edges_for_scope_or_memory_ids(
+        self,
+        where: str,
+        params: list[Any],
+        memory_ids: list[str],
+    ) -> int:
+        edge_ids = {
+            row["id"]
+            for row in self._conn.execute(
+                f"SELECT id FROM relationship_edges WHERE {where}", params
+            ).fetchall()
+        }
+        for index in range(0, len(memory_ids), 500):
+            chunk = memory_ids[index:index + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT id FROM relationship_edges WHERE source_memory_id IN ({placeholders})",
                 chunk,
             ).fetchall()
             edge_ids.update(row["id"] for row in rows)
@@ -3225,14 +5178,34 @@ class MemoryStore:
 
     @staticmethod
     def _profile_evidence_passes_quality_gate(record: MemoryRecord) -> bool:
+        """Ask whether this evidence may count toward promotion, honestly.
+
+        The previous version wrote profile_state="active" and
+        independent_evidence_count=2 into a throwaway copy before asking, so any
+        record with a high enough score counted as qualified evidence -- even
+        one already marked rejected.  This method exists to ask a promotion
+        question, so it reads the stored state: records that say
+        rejected/archived/superseded/pending never qualify, and an unlabelled
+        record is judged as a candidate without rewriting it as active.
+        """
         metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
-        metadata["profile_state"] = "active"
-        metadata["profile_status"] = "active"
-        metadata["independent_evidence_count"] = 2
-        allowed, _reason = profile_quality_decision(
-            {"memory_type": record.memory_type, "metadata": metadata},
-            require_active=True,
-        )
+        state = clean_text(
+            metadata.get("profile_state") or metadata.get("profile_status"), 40
+        ).lower()
+        if state in {"rejected", "archived", "superseded", "pending"}:
+            return False
+        probe = {
+            "memory_type": record.memory_type,
+            "metadata": {
+                **metadata,
+                "profile_state": "candidate",
+                "profile_status": "candidate",
+            },
+        }
+        # Judge a single statement on its own merits: require_active=False keeps
+        # the "how many independent statements" question out of this check,
+        # because that count is what this method's callers are computing.
+        allowed, _reason = profile_quality_decision(probe, require_active=False)
         return allowed
 
     @staticmethod
@@ -3350,6 +5323,198 @@ class MemoryStore:
         if record.review_status == "pending":
             return "candidate"
         return "active"
+
+    async def upsert_assertion(self, record: MemoryRecord) -> dict[str, Any]:
+        return await self._run_recoverable_database_operation(
+            self._upsert_assertion_sync, deepcopy(record),
+        )
+
+    def _upsert_assertion_sync(self, record: MemoryRecord) -> dict[str, Any]:
+        """Merge one assertion into the canonical record for its claim slot.
+
+        Assertions are ordinary ``memories`` rows so recall, injection, ACL,
+        decay and the panel all apply to them without a second runtime.  What
+        this adds is the merge: the same claim extracted from ten conversations
+        must become one row with ten sources, not ten rows that compete for the
+        same injection slot.
+
+        Merging keys on (domain, dimension, polarity, normalized value).  A
+        single-value dimension also supersedes the previous value, because
+        "now lives in Beijing" really does replace "lived in Shanghai"; a
+        multi-value dimension never does, because two different habits are not
+        two versions of one habit.  A polarity flip on the same wording is
+        treated as a correction rather than a contradiction, and the older row
+        is kept with a pointer to its successor so past-tense questions can
+        still be answered.
+        """
+        record.ensure_defaults()
+        metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
+        dimension = clean_text(metadata.get("profile_dimension"), 80).lower()
+        polarity = clean_text(metadata.get("profile_polarity"), 40).lower() or "positive"
+        normalized = normalize_profile_value(metadata.get("normalized_value"))
+        profile_value = clean_text(metadata.get("profile_value"), 240)
+        if (
+            clean_text(record.memory_type, 80).lower() != ASSERTION_MEMORY_TYPE
+            or not dimension
+            or not profile_value
+            or not normalized
+            or normalize_profile_value(profile_value) != normalized
+        ):
+            return {"ok": False, "code": "assertion_invalid", "memory_id": ""}
+
+        now = utc_now()
+        incoming_refs = [
+            clean_text(item, 160)
+            for item in (metadata.get("assertion_evidence_refs") or [])
+            if clean_text(item, 160)
+        ][:16]
+        cardinality = clean_text(metadata.get("profile_cardinality"), 20).lower() or "multi"
+        with self._lock:
+            with self._transaction_sync():
+                domain_rows = self._assertion_domain_rows_sync(record)
+                exact: list[MemoryRecord] = []
+                same_dimension: list[MemoryRecord] = []
+                corrected: list[MemoryRecord] = []
+                for row in domain_rows:
+                    candidate = MemoryRecord.from_row(row)
+                    if candidate.lifecycle == "archived" or candidate.validity_status != "active":
+                        continue
+                    candidate_metadata = (
+                        candidate.metadata if isinstance(candidate.metadata, dict) else {}
+                    )
+                    candidate_dimension = clean_text(
+                        candidate_metadata.get("profile_dimension"), 80
+                    ).lower()
+                    if candidate_dimension != dimension:
+                        continue
+                    if clean_text(candidate_metadata.get("profile_polarity"), 40).lower() != polarity:
+                        # Same dimension, same value, opposite polarity: the
+                        # claim was corrected rather than duplicated.
+                        if normalize_profile_value(
+                            candidate_metadata.get("normalized_value")
+                        ) == normalized:
+                            corrected.append(candidate)
+                        continue
+                    same_dimension.append(candidate)
+                    if normalize_profile_value(
+                        candidate_metadata.get("normalized_value")
+                    ) == normalized:
+                        exact.append(candidate)
+
+                canonical = exact[0] if exact else record
+                incoming_stable = record.lifecycle == "stable_memory" and record.review_status != "pending"
+                if exact and incoming_stable:
+                    canonical.lifecycle = record.lifecycle
+                    canonical.review_status = record.review_status
+                    canonical.content = record.content
+                    canonical.sayability = record.sayability
+                merged_metadata = dict(
+                    canonical.metadata if isinstance(canonical.metadata, dict) else {}
+                )
+                merged_refs = [
+                    clean_text(item, 160)
+                    for item in (
+                        merged_metadata.get("assertion_evidence_refs")
+                        if isinstance(merged_metadata.get("assertion_evidence_refs"), list)
+                        else []
+                    )
+                    if clean_text(item, 160)
+                ]
+                merged_refs = list(dict.fromkeys([*merged_refs, *incoming_refs]))[:32]
+                if exact and not incoming_stable and canonical.review_status != "pending":
+                    # An uncertain repeat may add provenance without demoting a
+                    # previously supported fact or replacing its active state.
+                    metadata = {key: value for key, value in metadata.items() if key not in {
+                        "profile_state", "assertion_durability", "extraction_quality_score",
+                    }}
+                merged_metadata.update(metadata)
+                merged_metadata["assertion_evidence_refs"] = merged_refs
+                merged_metadata["assertion_evidence_count"] = len(merged_refs)
+                merged_metadata["profile_dimension"] = dimension
+                merged_metadata["profile_polarity"] = polarity
+                merged_metadata["normalized_value"] = normalized
+                merged_metadata["profile_cardinality"] = cardinality
+                merged_metadata["extraction_quality_score"] = round(
+                    max(
+                        float(merged_metadata.get("extraction_quality_score") or 0.0),
+                        float(metadata.get("extraction_quality_score") or 0.0),
+                    ),
+                    4,
+                )
+                if incoming_refs:
+                    merged_metadata["assertion_first_seen_at"] = clean_text(
+                        merged_metadata.get("assertion_first_seen_at") or record.created_at, 80
+                    ) or now
+                    merged_metadata["assertion_last_seen_at"] = now
+                canonical.metadata = merged_metadata
+                canonical.confidence = max(
+                    float(canonical.confidence or 0.0), float(record.confidence or 0.0)
+                )
+                canonical.importance = max(
+                    float(canonical.importance or 0.0), float(record.importance or 0.0)
+                )
+                canonical.merged_count = max(1, int(canonical.merged_count or 1) + (1 if exact else 0))
+                canonical.updated_at = now
+                canonical.content_fingerprint = ""
+                canonical.ensure_defaults()
+                self._write_memory_record_sync(canonical)
+
+                superseded: list[str] = []
+                if incoming_stable:
+                    replaced = same_dimension if cardinality == "single" else []
+                    for other in [*replaced, *corrected]:
+                        if other.id == canonical.id:
+                            continue
+                        other_metadata = (
+                            dict(other.metadata) if isinstance(other.metadata, dict) else {}
+                        )
+                        other_metadata["profile_state"] = "superseded"
+                        other_metadata["assertion_superseded_by"] = canonical.id
+                        other_metadata["assertion_superseded_at"] = now
+                        other.metadata = other_metadata
+                        other.lifecycle = "archived"
+                        other.validity_status = "superseded"
+                        other.supersedes_id = canonical.id
+                        other.updated_at = now
+                        self._write_memory_record_sync(other)
+                        self._conn.execute(
+                            "DELETE FROM memory_embeddings WHERE memory_id=?", (other.id,)
+                        )
+                        self._conn.execute(
+                            "UPDATE review_queue SET status='superseded', updated_at=? "
+                            "WHERE memory_id=? AND status='pending'",
+                            (now, other.id),
+                        )
+                        superseded.append(other.id)
+        self._embedding_candidate_cache.clear()
+        self._embedding_candidate_cache_revision = ""
+        return {
+            "ok": True,
+            "memory_id": canonical.id,
+            "created": not exact,
+            "merged_sources": len(merged_refs),
+            "superseded": superseded,
+        }
+
+    def _assertion_domain_rows_sync(self, record: MemoryRecord) -> list[sqlite3.Row]:
+        """Rows sharing the assertion's owner/scope domain.
+
+        ``_profile_domain`` reads the owner from metadata, which nothing keeps in
+        sync with the column: reusing it made every lookup miss and turned each
+        re-extraction into a duplicate row.
+        """
+        domain = list(self._profile_domain(record))
+        domain[-1] = clean_text(record.owner_bot_id, 120)
+        return self._conn.execute(
+            """
+            SELECT * FROM memories
+            WHERE memory_type=?
+              AND platform=? AND subject_kind=? AND subject_id=?
+              AND object_kind=? AND object_id=? AND scope=? AND group_id=? AND visibility=?
+              AND owner_bot_id=?
+            """,
+            (ASSERTION_MEMORY_TYPE, *domain),
+        ).fetchall()
 
     async def upsert_profile_candidate(self, record: MemoryRecord) -> dict[str, Any]:
         return await self._run_recoverable_database_operation(
@@ -3793,7 +5958,7 @@ class MemoryStore:
                 f"""
                 SELECT * FROM memories
                 WHERE {" AND ".join(where)}
-                ORDER BY subject_id, scope, occurred_at, created_at, id
+                ORDER BY subject_id, scope, {_memory_time_sql()}, created_at, id
                 LIMIT ? OFFSET ?
                 """,
                 [*params, safe_limit, safe_offset],
@@ -3890,6 +6055,14 @@ class MemoryStore:
             "SELECT * FROM memory_embeddings WHERE memory_id=? ORDER BY provider_id",
             (record.id,),
         ).fetchall()
+        embedding_snapshots: list[dict[str, Any]] = []
+        for row in embedding_rows:
+            snapshot = dict(row)
+            raw_vector = snapshot.get("vector")
+            # 二进制向量转回 JSON 文本，保证快照可 json 序列化且恢复路径兼容
+            if isinstance(raw_vector, (bytes, bytearray, memoryview)):
+                snapshot["vector"] = json_dumps(_unpack_embedding_vector(raw_vector))
+            embedding_snapshots.append(snapshot)
         return {
             "record_kind": "memory",
             "record_id": record.id,
@@ -3898,7 +6071,7 @@ class MemoryStore:
             "guard_only": bool(guard_only),
             "before": self._memory_db_snapshot(record),
             "review_queue": [dict(row) for row in review_rows],
-            "embeddings": [dict(row) for row in embedding_rows],
+            "embeddings": embedding_snapshots,
             "after_fingerprint": "",
         }
 
@@ -5173,8 +7346,45 @@ class MemoryStore:
             review_reason,
         )
 
-    def _insert_memory_sync(self, record: MemoryRecord, review_reason: str = "") -> str:
+    async def upsert_bot_personal_archive(self, record: MemoryRecord) -> dict[str, Any]:
+        """Commit the archive version check and row update in one transaction."""
+        return await self._run_recoverable_database_operation(self._upsert_bot_personal_archive_sync, record)
+
+    def _upsert_bot_personal_archive_sync(self, record: MemoryRecord) -> dict[str, Any]:
+        metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        version = metadata.get("version")
+        fingerprint = metadata.get("payload_fingerprint")
+        if metadata.get("bot_personal") is not True or type(version) is not int or version < 1 or not fingerprint:
+            raise ValueError("invalid_bot_personal_archive_record")
+        receipt = {"ok": False, "record_id": record.id, "version": version,
+                   "deduplicated": False, "error_code": None, "state": "sent"}
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute("SELECT metadata FROM memories WHERE id=?", (record.id,)).fetchone()
+            if row is not None:
+                previous = json_loads(row["metadata"], {})
+                old_version = int(previous.get("version") or 0)
+                if old_version > version:
+                    return {**receipt, "version": old_version, "state": "stale_version", "error_code": "stale_version"}
+                if old_version == version:
+                    if previous.get("payload_fingerprint") == fingerprint:
+                        return {**receipt, "ok": True, "state": "deduplicated", "deduplicated": True}
+                    return {**receipt, "state": "version_conflict", "error_code": "version_conflict"}
+            stored_id = self._insert_memory_sync(record, _commit=False)
+            if stored_id != record.id:
+                raise RuntimeError("archive_identity_conflict")
+        return {**receipt, "ok": True}
+
+    def _insert_memory_sync(
+        self,
+        record: MemoryRecord,
+        review_reason: str = "",
+        _commit: bool = True,
+    ) -> str:
+        # _commit=False 用于批量写链：由外层事务统一提交，避免逐次 fsync。
         record.ensure_defaults()
+        # 写进来的那一刻就分好轻重：刻骨的留住原文，日常的照常衰减。
+        apply_tier_to_record(record)
         data = record.to_db()
         columns = ", ".join(data.keys())
         placeholders = ", ".join(f":{key}" for key in data.keys())
@@ -5184,15 +7394,25 @@ class MemoryStore:
             if record.content_fingerprint:
                 duplicate = self._conn.execute(
                     """
-                    SELECT id, importance, confidence, merged_count, evidence, metadata
+                    SELECT id, importance, confidence, merged_count, evidence, metadata,
+                           subject_person_id, identity_assurance
                     FROM memories
                     WHERE content_fingerprint=? AND id<>? AND lifecycle!='archived'
+                      AND subject_person_id IN ('', ?)
                     ORDER BY merged_count DESC, updated_at DESC
                     LIMIT 1
                     """,
-                    (record.content_fingerprint, record.id),
+                    (record.content_fingerprint, record.id, record.subject_person_id),
                 ).fetchone()
+            if duplicate is None and record.subject and record.memory_type:
+                duplicate = self._person_duplicate_sync(record)
             if duplicate:
+                duplicate_person_id, duplicate_assurance = normalize_explicit_person_binding(
+                    duplicate["subject_person_id"],
+                    duplicate["identity_assurance"],
+                )
+                merged_person_id = duplicate_person_id or record.subject_person_id
+                merged_assurance = duplicate_assurance or record.identity_assurance
                 merged_metadata = json_loads(duplicate["metadata"], {})
                 incoming_metadata = record.metadata if isinstance(record.metadata, dict) else {}
                 merged_metadata.setdefault("merged_from", [])
@@ -5253,13 +7473,23 @@ class MemoryStore:
                         if not isinstance(old_dimensions, list):
                             old_dimensions = []
                         merged_metadata[key] = list(dict.fromkeys([*old_dimensions, *value]))
+                merged_metadata["last_merged_at"] = utc_now()
+                if record.session_id:
+                    merged_sessions = merged_metadata.get("merged_sessions")
+                    if not isinstance(merged_sessions, list):
+                        merged_sessions = []
+                    session_key = clean_text(record.session_id, 120)
+                    if session_key and session_key not in merged_sessions:
+                        merged_sessions.append(session_key)
+                    merged_metadata["merged_sessions"] = merged_sessions[-8:]
                 evidence = duplicate["evidence"] or record.evidence
                 if record.evidence and record.evidence not in evidence:
                     evidence = clean_text(f"{evidence}\n---\n{record.evidence}", 4000)
                 self._conn.execute(
                     """
                     UPDATE memories
-                    SET importance=max(importance, ?),
+                    SET subject_person_id=?, identity_assurance=?,
+                        importance=max(importance, ?),
                         confidence=max(confidence, ?),
                         evidence=?,
                         metadata=?,
@@ -5268,6 +7498,8 @@ class MemoryStore:
                     WHERE id=?
                     """,
                     (
+                        merged_person_id,
+                        merged_assurance,
                         record.importance,
                         record.confidence,
                         evidence,
@@ -5278,7 +7510,8 @@ class MemoryStore:
                 )
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (duplicate["id"],)).fetchone()
                 self._upsert_memory_fts_row(row)
-                self._conn.commit()
+                if _commit:
+                    self._conn.commit()
                 return str(duplicate["id"])
             self._conn.execute(
                 f"INSERT INTO memories ({columns}) VALUES ({placeholders}) "
@@ -5289,8 +7522,70 @@ class MemoryStore:
                 self._upsert_review_sync(record.id, review_reason or "待人工确认")
             row = self._conn.execute("SELECT * FROM memories WHERE id=?", (record.id,)).fetchone()
             self._upsert_memory_fts_row(row)
-            self._conn.commit()
+            if _commit:
+                self._conn.commit()
         return record.id
+
+    def _person_duplicate_sync(self, record: MemoryRecord) -> Any:
+        """跨会话去重（P0-4）。
+
+        旧的 content_fingerprint 把 session_id / group_id 也算进摘要，同一个人的同一句话
+        换一个会话就是新指纹，于是 merged_count 永远停在 1（真实库 7696/7724 从没合并过）。
+        这里补一条「按人 + 按内容」的去重：同一个人、同一类记忆、同一句话，就算重复，
+        并入最早那条并把合并次数记进 metadata，换会话也认。
+        """
+        subject = getattr(record, "subject", None)
+        subject_id = clean_text(getattr(subject, "id", ""), 120)
+        content = clean_text(record.content, 8000)
+        if not subject_id or not content or len(content) < 8:
+            return None
+        # 带幂等键的记录是「别人点名要写进去的第 N 件事」，键不同就代表本来就该是两行
+        # （bot 自我记忆 / 外部插件写入都靠这个键区分），不能被内容相同合并掉。
+        metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        if clean_text(metadata.get("idempotency_key"), 200):
+            return None
+        # 规则抽取的档案记忆（用户档案/偏好/习惯）一条一个证据来源：同样一句「喜欢宝宝」
+        # 从两个会话抽出来是两条独立证据，合并会丢掉来源，也会把档案修复计划打残。
+        if record.memory_type in self.PROFILE_MEMORY_TYPES:
+            return None
+        if clean_text(metadata.get("extractor"), 40) or clean_text(
+            metadata.get("source_memory_id"), 120
+        ):
+            return None
+        subject_kind = clean_text(getattr(subject, "kind", ""), 40) or "user"
+        return self._conn.execute(
+            """
+            SELECT id, importance, confidence, merged_count, evidence, metadata,
+                   subject_person_id, identity_assurance
+            FROM memories
+            WHERE subject_kind=?
+              AND subject_id=?
+              AND memory_type=?
+              AND COALESCE(owner_bot_id, '')=?
+              AND lifecycle!='archived'
+              AND COALESCE(validity_status, 'active') NOT IN
+                  ('archived', 'deleted', 'superseded', 'quarantined')
+              AND content=?
+              AND id<>?
+              AND subject_person_id IN ('', ?)
+              AND COALESCE(
+                  CASE WHEN json_valid(metadata)
+                       THEN json_extract(metadata, '$.idempotency_key')
+                       ELSE '' END, ''
+              ) = ''
+            ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) ASC
+            LIMIT 1
+            """,
+            (
+                subject_kind,
+                subject_id,
+                record.memory_type,
+                clean_text(record.owner_bot_id, 120),
+                content,
+                record.id,
+                record.subject_person_id,
+            ),
+        ).fetchone()
 
     def _upsert_review_sync(self, memory_id: str, reason: str) -> None:
         now = utc_now()
@@ -5327,7 +7622,18 @@ class MemoryStore:
             confidence,
         )
 
-    def _upsert_identity_sync(
+    async def upsert_identities(
+        self, identities: list[dict[str, Any]]
+    ) -> list[str]:
+        """批量写入多条身份记录，合并为单事务提交（减少独立 commit）。"""
+        return await asyncio.to_thread(
+            self._run_with_database_recovery_sync,
+            self._guard_operation_sync,
+            self._upsert_identities_sync,
+            identities,
+        )
+
+    def _upsert_identity_row_locked(
         self,
         platform: str,
         entity: EntityRef,
@@ -5335,6 +7641,7 @@ class MemoryStore:
         profile: dict[str, Any],
         confidence: float,
     ) -> str:
+        """写入单行身份记录；调用方须已持有 ``self._lock`` 且处于事务中。"""
         now = utc_now()
         entity_id = clean_text(entity.id, 120)
         if not entity_id:
@@ -5343,51 +7650,83 @@ class MemoryStore:
         aliases = [clean_text(alias, 80) for alias in aliases if clean_text(alias, 80)]
         if entity.name and entity.name not in aliases:
             aliases.append(entity.name)
+        old = self._conn.execute(
+            "SELECT aliases, profile, created_at FROM identities WHERE id=?",
+            (row_id,),
+        ).fetchone()
+        created_at = now
+        if old:
+            created_at = old["created_at"] or now
+            merged_aliases = list(dict.fromkeys(json_loads(old["aliases"], []) + aliases))
+            merged_profile = json_loads(old["profile"], {})
+            merged_profile.update(profile)
+        else:
+            merged_aliases = aliases
+            merged_profile = profile
+        self._conn.execute(
+            """
+            INSERT INTO identities(
+                id, platform, entity_kind, entity_id, display_name, role, aliases,
+                profile, confidence, created_at, updated_at
+            )
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(platform, entity_kind, entity_id) DO UPDATE SET
+                display_name=excluded.display_name,
+                role=excluded.role,
+                aliases=excluded.aliases,
+                profile=excluded.profile,
+                confidence=max(identities.confidence, excluded.confidence),
+                updated_at=excluded.updated_at
+            """,
+            (
+                row_id,
+                platform,
+                entity.kind,
+                entity_id,
+                clean_text(entity.name, 80),
+                clean_text(entity.role, 80),
+                json_dumps(merged_aliases),
+                json_dumps(merged_profile),
+                confidence,
+                created_at,
+                now,
+            ),
+        )
+        return row_id
+
+    def _upsert_identity_sync(
+        self,
+        platform: str,
+        entity: EntityRef,
+        aliases: list[str],
+        profile: dict[str, Any],
+        confidence: float,
+    ) -> str:
         with self._lock:
-            old = self._conn.execute(
-                "SELECT aliases, profile, created_at FROM identities WHERE id=?",
-                (row_id,),
-            ).fetchone()
-            created_at = now
-            if old:
-                created_at = old["created_at"] or now
-                merged_aliases = list(dict.fromkeys(json_loads(old["aliases"], []) + aliases))
-                merged_profile = json_loads(old["profile"], {})
-                merged_profile.update(profile)
-            else:
-                merged_aliases = aliases
-                merged_profile = profile
-            self._conn.execute(
-                """
-                INSERT INTO identities(
-                    id, platform, entity_kind, entity_id, display_name, role, aliases,
-                    profile, confidence, created_at, updated_at
-                )
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(platform, entity_kind, entity_id) DO UPDATE SET
-                    display_name=excluded.display_name,
-                    role=excluded.role,
-                    aliases=excluded.aliases,
-                    profile=excluded.profile,
-                    confidence=max(identities.confidence, excluded.confidence),
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    row_id,
-                    platform,
-                    entity.kind,
-                    entity_id,
-                    clean_text(entity.name, 80),
-                    clean_text(entity.role, 80),
-                    json_dumps(merged_aliases),
-                    json_dumps(merged_profile),
-                    confidence,
-                    created_at,
-                    now,
-                ),
+            row_id = self._upsert_identity_row_locked(
+                platform, entity, aliases, profile, confidence
             )
             self._conn.commit()
         return row_id
+
+    def _upsert_identities_sync(
+        self, identities: list[dict[str, Any]]
+    ) -> list[str]:
+        """批量身份写入：单事务（BEGIN IMMEDIATE + 一次 commit）。"""
+        if not identities:
+            return []
+        with self._lock:
+            with self._transaction_sync():
+                return [
+                    self._upsert_identity_row_locked(
+                        platform=identity.get("platform") or "",
+                        entity=identity.get("entity") or EntityRef(kind="user", id="unknown"),
+                        aliases=identity.get("aliases") or [],
+                        profile=identity.get("profile") or {},
+                        confidence=float(identity.get("confidence") or 0.0),
+                    )
+                    for identity in identities
+                ]
 
     async def list_identities(self, limit: int = 1000, *, offset: int = 0) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._list_identities_sync, limit, offset)
@@ -5453,6 +7792,7 @@ class MemoryStore:
         review_status: str,
         source_memory_id: str,
         metadata: dict[str, Any],
+        _commit: bool = True,
     ) -> str:
         now = utc_now()
         row_id = new_id("rel")
@@ -5524,13 +7864,116 @@ class MemoryStore:
                     now,
                 ),
             )
-            self._conn.commit()
+            if _commit:
+                self._conn.commit()
         return row_id
+
+    async def capture_write_batch(
+        self, ops: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """批量执行采集写链，合并为单事务一次 commit。
+
+        ops 为有序写操作描述列表，元素形如：
+          - {"kind": "relationship", "source_memory_id": str,
+             "params": {详见 _upsert_relationship_sync 关键字参数}}
+          - {"kind": "profile", "record": MemoryRecord}
+          - {"kind": "memory", "record": MemoryRecord}
+        可附加字段：
+          - "requires_ok": list[int] 仅当这些索引对应的 op 均成功才执行
+          - "source_memory_id_from": int 从该索引 op 的结果中取 memory_id
+        profile 项内部已含 SAVEPOINT（_transaction_sync），在外层事务中自动降级嵌套；
+        memory 项通过 _commit=False 复用内部无 commit 变体。
+        返回与 ops 等长的结果列表；单项失败被 SAVEPOINT 隔离，不拖累整批。
+        """
+        return await asyncio.to_thread(
+            self._run_with_database_recovery_sync,
+            self._guard_operation_sync,
+            self._capture_write_batch_sync,
+            ops,
+        )
+
+    def _capture_write_batch_sync(
+        self, ops: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        if not ops:
+            return results
+        with self._lock:
+            with self._transaction_sync():
+                for index, op in enumerate(ops):
+                    kind = "unknown"
+                    try:
+                        if not isinstance(op, dict):
+                            raise TypeError("batch operation must be a mapping")
+                        kind = clean_text(op.get("kind"), 40) or "unknown"
+                        required_indexes = op.get("requires_ok") or []
+                        if any(
+                            not isinstance(i, int)
+                            or i < 0
+                            or i >= len(results)
+                            or not results[i].get("ok")
+                            for i in required_indexes
+                        ):
+                            results.append(
+                                {"ok": False, "code": "skip_required_op_failed"}
+                            )
+                            continue
+                        with self._transaction_sync():  # 单项 SAVEPOINT 隔离失败
+                            if kind == "relationship":
+                                params = dict(op["params"])
+                                if op.get("source_memory_id_from") is not None:
+                                    src_index = op["source_memory_id_from"]
+                                    src = (
+                                        results[src_index].get("memory_id") or ""
+                                        if src_index < len(results)
+                                        else ""
+                                    )
+                                    params["source_memory_id"] = src
+                                elif op.get("source_memory_id"):
+                                    params["source_memory_id"] = op["source_memory_id"]
+                                elif "source_memory_id" not in params:
+                                    params["source_memory_id"] = ""
+                                row_id = self._upsert_relationship_sync(
+                                    _commit=False, **params
+                                )
+                                results.append({"ok": True, "row_id": row_id})
+                            elif kind == "profile":
+                                results.append(
+                                    self._upsert_profile_candidate_sync(op["record"])
+                                )
+                            elif kind == "memory":
+                                memory_id = self._insert_memory_sync(
+                                    op["record"],
+                                    op.get("review_reason") or "",
+                                    _commit=False,
+                                )
+                                results.append({"ok": True, "memory_id": memory_id})
+                            else:
+                                results.append(
+                                    {"ok": False, "code": f"unknown_batch_op:{kind}"}
+                                )
+                    except Exception as exc:
+                        logger.warning(
+                            "[MemoryCompanion] 批量写入单项失败 index=%s kind=%s error=%s",
+                            index,
+                            kind,
+                            exc,
+                            exc_info=True,
+                        )
+                        results.append(
+                            {
+                                "ok": False,
+                                "code": "batch_op_error",
+                                "error": clean_text(str(exc), 300),
+                            }
+                        )
+        return results
 
     async def list_relationships(
         self,
         limit: int = 20,
         entity_id: str = "",
+        memory_types: list[str] | tuple[str, ...] | None = None,
         scope: str = "",
         session_id: str = "",
         group_id: str = "",
@@ -5541,6 +7984,7 @@ class MemoryStore:
             self._list_relationships_sync,
             limit,
             entity_id,
+            memory_types,
             scope,
             session_id,
             group_id,
@@ -5551,6 +7995,7 @@ class MemoryStore:
         self,
         limit: int,
         entity_id: str,
+        memory_types: list[str] | tuple[str, ...] | None,
         scope: str,
         session_id: str,
         group_id: str,
@@ -5581,6 +8026,1232 @@ class MemoryStore:
                 params + [max(1, int(limit)), max(0, int(offset))],
             ).fetchall()
         return [dict(row) for row in rows]
+
+    async def identity_profile(
+        self, *, platform: str, entity: EntityRef
+    ) -> dict[str, Any]:
+        """读这个人已有的身份档案（profile 字典）；没录过就返回空字典。
+
+        只读，不建行：这里被每轮请求调用，读不到不该顺手写一条空档案。
+        """
+        return await asyncio.to_thread(self._identity_profile_sync, platform, entity)
+
+    def _identity_profile_sync(self, platform: str, entity: EntityRef) -> dict[str, Any]:
+        entity_id = clean_text(getattr(entity, "id", ""), 120) or "unknown"
+        kind = clean_text(getattr(entity, "kind", "user"), 40) or "user"
+        platform = clean_text(platform, 40)
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
+                "SELECT profile FROM identities "
+                "WHERE platform=? AND entity_kind=? AND entity_id=? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (platform, kind, entity_id),
+            ).fetchone()
+        if not row:
+            return {}
+        profile = json_loads(row["profile"], {})
+        return dict(profile) if isinstance(profile, dict) else {}
+
+    @staticmethod
+    def _bot_scope_clause(column: str, value: str) -> tuple[str, list[Any]]:
+        """S13：bot 归属的统一口径 —— 有 bot_id 的行只归该 bot，'' 是旧数据。
+
+        2.5.0 之前写下的行没有 bot_id（落成空串），那时也还没有多 bot 概念。
+        把这些历史行当「公共可读」而不是「谁都读不到」，老库升级后才不会平白丢记忆；
+        隔离本身不变：别的 bot 的行（bot_id 非空且不等于自己）一律读不到。
+
+        返回 (SQL 片段, 参数)；value 为空时返回 ("", [])，调用方原样拼接即可。
+        新增需要按 bot 过滤的查询一律走这里，不要再手写 OR bot_id='' 的字符串。
+        """
+        column_name = clean_text(column, 40)
+        bot = clean_text(value, 120)
+        # 列名只接受合法标识符：这里所有调用点传的都是字面量，但 helper 将来被
+        # 别处复用时也不该变成拼 SQL 的口子。
+        if not column_name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", column_name):
+            return "", []
+        if not bot:
+            return "", []
+        return f" AND ({column_name}=? OR {column_name}='')", [bot]
+
+    async def person_snapshot(
+        self,
+        *,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+        limit: int = 12,
+        scope: str = "",
+        group_id: str = "",
+        hide_pending: bool = True,
+        include_raw_events: bool = False,
+        allow_group_public_in_private: bool = False,
+    ) -> dict[str, Any]:
+        """一个人在她这里留下了什么：身份卡 + 关于这个人的记忆（刻骨的排前面）。"""
+        return await asyncio.to_thread(
+            self._person_snapshot_sync,
+            user_id,
+            platform,
+            bot_id,
+            limit,
+            scope,
+            group_id,
+            hide_pending,
+            include_raw_events,
+            allow_group_public_in_private,
+        )
+
+    @staticmethod
+    def _person_snapshot_visibility_sql(
+        scope: str,
+        group_id: str,
+        allow_group_public_in_private: bool = False,
+        person_id: str = "",
+    ) -> tuple[str, list[Any]]:
+        # The rule lives in core/visibility.py now (visibility_prefilter_sql),
+        # so the person card and VisibilityPolicy.is_visible cannot disagree.
+        # L14 was exactly that disagreement: the private card ignored
+        # allow_group_public_in_private and leaked other groups public rows.
+        from .visibility import visibility_prefilter_sql
+
+        return visibility_prefilter_sql(
+            scope,
+            group_id,
+            allow_group_public_in_private=allow_group_public_in_private,
+            person_id=person_id,
+        )
+
+    def _person_snapshot_sync(
+        self,
+        user_id: str,
+        platform: str,
+        bot_id: str,
+        limit: int,
+        scope: str = "",
+        group_id: str = "",
+        hide_pending: bool = True,
+        include_raw_events: bool = False,
+        allow_group_public_in_private: bool = False,
+    ) -> dict[str, Any]:
+        user_id = clean_text(user_id, 120)
+        empty = {"identity": None, "memories": [], "total": 0, "imprint_count": 0}
+        if not user_id:
+            return empty
+        platform = clean_text(platform, 40)
+        bot_id = clean_text(bot_id, 120)
+        with self._lock:
+            identity_sql = (
+                "SELECT * FROM identities WHERE entity_kind='user' AND entity_id=?"
+            )
+            identity_params: list[Any] = [user_id]
+            if platform:
+                identity_sql += " AND platform=?"
+                identity_params.append(platform)
+            identity_sql += " ORDER BY confidence DESC, updated_at DESC LIMIT 1"
+            identity_row = self._conn.execute(identity_sql, identity_params).fetchone()
+
+            visibility_sql, visibility_params = self._person_snapshot_visibility_sql(
+                scope, group_id, allow_group_public_in_private, user_id
+            )
+            # 和 VisibilityPolicy 同口径：归档的永远不进来；待复核的看 hide_pending_review；
+            # 原始流水看 include_raw_events。否则「每轮无条件注入」的人卡会绕过这两个开关。
+            where = (
+                "subject_id=? AND lifecycle!='archived' "
+                "AND COALESCE(validity_status, 'active') NOT IN "
+                "('archived', 'deleted', 'superseded', 'quarantined') "
+                f"AND ({visibility_sql})"
+            )
+            if hide_pending:
+                where += " AND COALESCE(review_status, '') != 'pending'"
+            if not include_raw_events:
+                where += " AND COALESCE(lifecycle, '') != 'raw_event'"
+            params: list[Any] = [user_id, *visibility_params]
+            bot_clause, bot_params = self._bot_scope_clause("owner_bot_id", bot_id)
+            if bot_clause:
+                # 两个 bot 是两个人：谁的记忆归谁，绝不串；'' 是旧数据按公共可读。
+                where += bot_clause
+                params.extend(bot_params)
+            rows = self._conn.execute(
+                f"""
+                SELECT id, content, memory_type, importance, durability, metadata, tags,
+                       scope, occurred_at, created_at, subject_kind, subject_id
+                FROM memories
+                WHERE {where}
+                ORDER BY CASE COALESCE(durability, 'normal')
+                            WHEN 'pinned' THEN 3
+                            WHEN 'durable' THEN 2
+                            ELSE 1
+                         END DESC,
+                         importance DESC,
+                         COALESCE(NULLIF(occurred_at, ''), created_at) DESC
+                LIMIT ?
+                """,
+                params + [max(1, int(limit or 1))],
+            ).fetchall()
+            total_row = self._conn.execute(
+                f"SELECT COUNT(*) AS total FROM memories WHERE {where}", params
+            ).fetchone()
+        memories = [dict(row) for row in rows]
+        imprint_count = sum(
+            1
+            for row in memories
+            if tier_of(row) == "imprint"
+            or str(row.get("durability") or "") == "pinned"
+        )
+        return {
+            "identity": dict(identity_row) if identity_row else None,
+            "memories": memories,
+            "total": int(total_row["total"] or 0) if total_row else 0,
+            "imprint_count": imprint_count,
+        }
+
+    PERSON_WEIGHT_CACHE_SECONDS = 6 * 3600
+
+    async def person_weight(
+        self,
+        *,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+        max_age_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """这个人现在在她心里有多重（缓存过旧就重算）。"""
+        return await asyncio.to_thread(
+            self._person_weight_sync, user_id, platform, bot_id, max_age_seconds
+        )
+
+    def _person_weight_sync(
+        self,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+        max_age_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        user_id = clean_text(user_id, 120)
+        platform = clean_text(platform, 40)
+        bot_id = clean_text(bot_id, 120)
+        if not user_id:
+            return self._empty_person_weight("")
+        max_age = (
+            self.PERSON_WEIGHT_CACHE_SECONDS
+            if max_age_seconds is None
+            else max(0, int(max_age_seconds))
+        )
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM person_weights WHERE bot_id=? AND platform=? AND user_id=?",
+                (bot_id, platform, user_id),
+            ).fetchone()
+        if row is not None:
+            current = dict(row)
+            if self._person_weight_is_fresh(current, max_age):
+                return self._person_weight_to_dict(current)
+        return self._refresh_person_weight_sync(user_id, platform, bot_id)
+
+    async def person_weight_map(
+        self, *, user_ids: list[str], platform: str = "", bot_id: str = ""
+    ) -> dict[str, float]:
+        """批量取分量（召回打分用；只读已有行，缺的按 0 算，不触发重算）。"""
+        return await asyncio.to_thread(
+            self._person_weight_map_sync, list(user_ids or []), platform, bot_id
+        )
+
+    def _person_weight_map_sync(
+        self, user_ids: list[str], platform: str = "", bot_id: str = ""
+    ) -> dict[str, float]:
+        ids = [
+            key
+            for key in dict.fromkeys(
+                clean_text(value, 120) for value in user_ids if clean_text(value, 120)
+            )
+        ][:400]
+        if not ids:
+            return {}
+        platform = clean_text(platform, 40)
+        bot_id = clean_text(bot_id, 120)
+        placeholders = ",".join("?" for _ in ids)
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT user_id, bot_id, platform, weight
+                FROM person_weights
+                WHERE user_id IN ({placeholders})
+                """,
+                ids,
+            ).fetchall()
+        result: dict[str, float] = {}
+        for row in rows:
+            if platform and clean_text(row["platform"], 40) not in {"", platform}:
+                continue
+            user_id = str(row["user_id"])
+            row_bot = clean_text(row["bot_id"], 120)
+            if row_bot not in {"", bot_id}:
+                continue
+            weight = float(row["weight"] or 0.0)
+            # 同一个人的行可能分属不同 bot：优先当前 bot 的那一行。
+            if user_id in result and row_bot != bot_id:
+                continue
+            result[user_id] = weight
+        return result
+
+    @staticmethod
+    def _empty_person_weight(user_id: str) -> dict[str, Any]:
+        return {
+            "user_id": user_id,
+            "weight": 0,
+            "base": 0.0,
+            "correction": 0,
+            "band": "stranger",
+            "band_label": BAND_LABELS["stranger"],
+            "source": "auto",
+            "confidence": 1.0,
+            "components": {},
+            "updated_at": "",
+        }
+
+    @staticmethod
+    def _person_weight_is_fresh(row: dict[str, Any], max_age_seconds: int) -> bool:
+        text = clean_text(row.get("updated_at"), 80)
+        if not text:
+            return False
+        try:
+            moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        age = (datetime.now(timezone.utc) - moment.astimezone(timezone.utc)).total_seconds()
+        return age <= max(0, int(max_age_seconds))
+
+    @staticmethod
+    def _person_weight_to_dict(row: dict[str, Any]) -> dict[str, Any]:
+        components = json_loads(row.get("components"), {})
+        if not isinstance(components, dict):
+            components = {}
+        band = clean_text(row.get("band"), 40) or band_of(row.get("weight"))
+        return {
+            "user_id": clean_text(row.get("user_id"), 120),
+            "weight": clamp_weight(row.get("weight")),
+            "base": round(float(row.get("base") or 0.0), 2),
+            "correction": int(row.get("correction") or 0),
+            "band": band,
+            "band_label": BAND_LABELS.get(band, BAND_LABELS["stranger"]),
+            "source": clean_text(row.get("source"), 40) or "auto",
+            "confidence": float(row.get("confidence") or 1.0),
+            "components": components,
+            "updated_at": clean_text(row.get("updated_at"), 80),
+        }
+
+    def _refresh_person_weight_sync(
+        self,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+    ) -> dict[str, Any]:
+        """照记忆证据重算一遍。只写这一行，不碰记忆本身。"""
+        user_id = clean_text(user_id, 120)
+        platform = clean_text(platform, 40)
+        bot_id = clean_text(bot_id, 120)
+        if not user_id:
+            return self._empty_person_weight("")
+        stats = self._person_weight_stats_sync(user_id, platform, bot_id)
+        computed = compute_person_weight(**stats)
+        now = utc_now()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT correction, created_at FROM person_weights"
+                " WHERE bot_id=? AND platform=? AND user_id=?",
+                (bot_id, platform, user_id),
+            ).fetchone()
+            correction = int(existing["correction"] or 0) if existing else 0
+            created_at = clean_text(existing["created_at"], 80) if existing else ""
+            weight = self._person_weight_total(
+                computed["weight"], correction, stats["memory_count"]
+            )
+            band = band_of(weight)
+            self._conn.execute(
+                """
+                INSERT INTO person_weights (bot_id, platform, user_id, weight, base, correction,
+                                            band, source, confidence, components, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id, platform, user_id) DO UPDATE SET
+                    weight=excluded.weight,
+                    base=excluded.base,
+                    correction=excluded.correction,
+                    band=excluded.band,
+                    source=excluded.source,
+                    confidence=excluded.confidence,
+                    components=excluded.components,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    bot_id,
+                    platform,
+                    user_id,
+                    weight,
+                    float(computed["weight"]),
+                    correction,
+                    band,
+                    "user" if correction else "auto",
+                    float(computed.get("confidence", 1.0) or 1.0),
+                    json_dumps(computed.get("components", {})),
+                    created_at or now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        return {
+            "user_id": user_id,
+            "weight": weight,
+            "base": float(computed["weight"]),
+            "correction": correction,
+            "band": band,
+            "band_label": BAND_LABELS.get(band, BAND_LABELS["stranger"]),
+            "source": "user" if correction else "auto",
+            "confidence": float(computed.get("confidence", 1.0) or 1.0),
+            "components": computed.get("components", {}),
+            "updated_at": now,
+        }
+
+    @staticmethod
+    def _person_weight_total(base: Any, correction: Any, memory_count: Any) -> int:
+        total = clamp_weight(float(base or 0) + float(correction or 0))
+        try:
+            has_memory = int(memory_count or 0) > 0
+        except (TypeError, ValueError):
+            has_memory = False
+        return max(1, total) if has_memory else total
+
+    def _person_weight_evidence_sync(
+        self,
+        where: str,
+        params: list[Any],
+        user_id: str,
+    ) -> dict[str, Any]:
+        """H2：把「这个人对她要紧吗」换成真实证据，而不是关键词计数。
+
+        证据有两路：
+          1) 这个人的记忆本身 —— 越新、越耐久（pinned/durable）、越重要或越带情绪，
+             分量越重；取样上限 PERSON_WEIGHT_EVIDENCE_LIMIT 条，按时间倒序。
+          2) 真实情绪事件 —— 从 emotion_events 里按 actor_ref/target_ref 的 id 精确匹配
+             这个人，窗口 PERSON_WEIGHT_EVIDENCE_WINDOW_DAYS 天。负面事件（hurt/
+             boundary/external_negative/scar_touched 或 valence<0）会压低净证据，
+             修复类事件（apology/comfort/praise/warm_memory/intimacy/play 等）会补回来。
+
+        返回 score（0-1 净证据强度）与各路原始权重，供 compute_person_weight 用；
+        拿不到任何证据时 score=0，行为退化成「只有承诺计数」的老口径。
+        """
+        positive = 0.0
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT content, importance, confidence, durability, memory_type,
+                       occurred_at, created_at, metadata
+                FROM memories
+                WHERE {where}
+                ORDER BY COALESCE(NULLIF(occurred_at, ''),
+                                  NULLIF(created_at, ''), updated_at) DESC
+                LIMIT ?
+                """,
+                [*params, PERSON_WEIGHT_EVIDENCE_LIMIT],
+            ).fetchall()
+            events: list[Any] = []
+            if self._table_exists_sync("emotion_events"):
+                events = self._conn.execute(
+                    """
+                    SELECT event_type, intensity, confidence, valence_hint,
+                           occurred_at, created_at
+                    FROM emotion_events
+                    WHERE (json_valid(actor_ref) AND json_extract(actor_ref, '$.id') = ?)
+                       OR (json_valid(target_ref) AND json_extract(target_ref, '$.id') = ?)
+                    ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) DESC
+                    LIMIT ?
+                    """,
+                    (user_id, user_id, PERSON_WEIGHT_EVIDENCE_LIMIT),
+                ).fetchall()
+        for raw_row in rows:
+            row = dict(raw_row)
+            days = self._days_since(row.get("occurred_at") or row.get("created_at"))
+            # 90 天减半，但留 0.05 的底：旧记忆会变淡，不会凭空消失。
+            recency = 0.05 if days is None else max(0.05, min(1.0, 0.5 ** (days / 90.0)))
+            durability = clean_text(row.get("durability"), 20) or "normal"
+            if durability == "pinned":
+                durable = 1.0
+            elif durability == "durable":
+                durable = 0.8
+            else:
+                durable = 0.45
+            metadata = json_loads(row.get("metadata"), {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            try:
+                emotional = float(metadata.get("emotional_weight") or 0.0)
+            except (TypeError, ValueError):
+                emotional = 0.0
+            emotional = max(0.0, min(1.0, emotional))
+            try:
+                importance = float(row.get("importance") or 0.0)
+            except (TypeError, ValueError):
+                importance = 0.0
+            importance = max(0.0, min(1.0, importance))
+            strength = max(importance, emotional * 0.8)
+            positive += recency * durable * (0.4 + 0.6 * strength)
+        positive_events = 0.0
+        negative_events = 0.0
+        positive_count = 0
+        negative_count = 0
+        for raw_event in events:
+            event = dict(raw_event)
+            days = self._days_since(event.get("occurred_at") or event.get("created_at"))
+            if days is not None and days > PERSON_WEIGHT_EVIDENCE_WINDOW_DAYS:
+                continue
+            recency = 0.05 if days is None else max(0.05, min(1.0, 0.5 ** (days / 120.0)))
+            try:
+                intensity = abs(float(event.get("intensity") or 0.0))
+            except (TypeError, ValueError):
+                intensity = 0.0
+            try:
+                valence = float(event.get("valence_hint") or 0.0)
+            except (TypeError, ValueError):
+                valence = 0.0
+            weight = recency * (0.4 + 0.6 * min(1.0, intensity))
+            event_type = clean_text(event.get("event_type"), 48).lower()
+            if event_type in PERSON_WEIGHT_NEGATIVE_EVENTS or valence <= -0.2:
+                negative_events += weight
+                negative_count += 1
+            elif event_type in PERSON_WEIGHT_POSITIVE_EVENTS or valence >= 0.2:
+                positive_events += weight
+                positive_count += 1
+        total_positive = positive + positive_events
+        # 饱和归一：证据再多也不会超过 1，避免刷记忆条数就能刷满分量。
+        positive_ratio = total_positive / (total_positive + 3.0) if total_positive > 0 else 0.0
+        negative_ratio = negative_events / (negative_events + 2.0) if negative_events > 0 else 0.0
+        # 负面最多压掉 85%：吵过会轻很多，但不会归零（留下过记忆就不会消失）。
+        score = max(0.0, min(1.0, positive_ratio * (1.0 - 0.85 * negative_ratio)))
+        return {
+            "score": round(score, 4),
+            "positive_weight": round(total_positive, 4),
+            "negative_weight": round(negative_events, 4),
+            "positive_events": positive_count,
+            "negative_events": negative_count,
+            "sampled_memories": len(rows),
+        }
+
+    def _person_weight_stats_sync(
+        self,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+    ) -> dict[str, Any]:
+        where = (
+            "subject_kind='user' AND subject_id=? AND lifecycle!='archived' "
+            "AND COALESCE(validity_status, 'active') NOT IN "
+            "('archived', 'deleted', 'superseded', 'quarantined')"
+        )
+        params: list[Any] = [user_id]
+        if platform:
+            where += " AND platform=?"
+            params.append(platform)
+        bot_clause, bot_params = self._bot_scope_clause("owner_bot_id", bot_id)
+        if bot_clause:
+            where += bot_clause
+            params.extend(bot_params)
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN durability='pinned' THEN 1 ELSE 0 END) AS imprint,
+                       SUM(CASE WHEN durability='durable' THEN 1 ELSE 0 END) AS important,
+                       COUNT(DISTINCT substr(COALESCE(NULLIF(occurred_at, ''),
+                                                      NULLIF(created_at, ''), updated_at), 1, 10)) AS active_days,
+                       MIN(COALESCE(NULLIF(occurred_at, ''),
+                                    NULLIF(created_at, ''), updated_at)) AS first_at,
+                       MAX(COALESCE(NULLIF(occurred_at, ''),
+                                    NULLIF(created_at, ''), updated_at)) AS last_at,
+                       SUM(CASE WHEN memory_type='relationship_claim' THEN 1 ELSE 0 END) AS commitments
+                FROM memories
+                WHERE {where}
+                """,
+                params,
+            ).fetchone()
+        data = dict(row) if row else {}
+        # H2：冲突与亲密都来自真实证据（记忆 + 情绪事件），不再用 content LIKE 猜。
+        evidence = self._person_weight_evidence_sync(where, params, user_id)
+        return {
+            "memory_count": int(data.get("total") or 0),
+            "imprint_count": int(data.get("imprint") or 0),
+            "important_count": int(data.get("important") or 0),
+            "active_days": int(data.get("active_days") or 0),
+            "days_since_first": self._days_since(data.get("first_at")),
+            "days_since_last": self._days_since(data.get("last_at")),
+            "conflict_count": int(evidence.get("negative_events") or 0),
+            "commitment_count": int(data.get("commitments") or 0),
+            "evidence": evidence,
+        }
+
+    @staticmethod
+    def _days_since(value: Any) -> float | None:
+        text = clean_text(value, 80)
+        if not text:
+            return None
+        try:
+            moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        seconds = (datetime.now(timezone.utc) - moment.astimezone(timezone.utc)).total_seconds()
+        return max(0.0, seconds / 86400.0)
+
+    async def set_person_weight(
+        self,
+        *,
+        user_id: str,
+        weight: int | None = None,
+        correction: int | None = None,
+        platform: str = "",
+        bot_id: str = "",
+    ) -> dict[str, Any]:
+        """她自己改口：用户说「我们没那么熟」时，把分量往下挪。"""
+        return await asyncio.to_thread(
+            self._set_person_weight_sync, user_id, weight, correction, platform, bot_id
+        )
+
+    def _set_person_weight_sync(
+        self,
+        user_id: str,
+        weight: int | None,
+        correction: int | None,
+        platform: str,
+        bot_id: str,
+    ) -> dict[str, Any]:
+        user_id = clean_text(user_id, 120)
+        platform = clean_text(platform, 40)
+        bot_id = clean_text(bot_id, 120)
+        if not user_id:
+            return self._empty_person_weight("")
+        with self._lock:
+            known_keys = {
+                (clean_text(row["bot_id"], 120), clean_text(row["platform"], 40))
+                for row in self._conn.execute(
+                    "SELECT bot_id, platform FROM person_weights WHERE user_id=?",
+                    (user_id,),
+                ).fetchall()
+            }
+        clicked_key = (bot_id, platform)
+        if clicked_key in known_keys or not known_keys:
+            current = self._refresh_person_weight_sync(user_id, platform, bot_id)
+        else:
+            # 什么都没指定就点开了这个人（合并卡打开的详情不带 bot/平台）：
+            # 不为空 key 凭空加一行，按现有各行直接改。
+            current = {"correction": 0, "components": {}}
+        base = float(current.get("base") or 0.0)
+        value = int(current.get("correction") or 0)
+        target: int | None = None
+        if weight is not None:
+            target = clamp_weight(weight)
+            value = target - int(round(base))
+        elif correction is not None:
+            value = int(correction)
+        value = max(-100, min(100, int(round(value))))
+        now = utc_now()
+        # 分量是对「这个人」说的，不是对某一行说的：同一个人因为 bot / 平台不同
+        # 会在 person_weights 里占好几行，而合并后的卡取各行里最大的那个分量。
+        # 只写一行的话，用户把卡调低会被另一行顶回去，看起来像没生效，
+        # 所以这里把同一个人的所有行写成同一个目标。
+        with self._lock:
+            rows = [
+                dict(row)
+                for row in self._conn.execute(
+                    "SELECT bot_id, platform, base FROM person_weights WHERE user_id=?",
+                    (user_id,),
+                ).fetchall()
+            ]
+            applied: list[tuple[str, str, int, str]] = []
+            for row in rows:
+                row_bot = clean_text(row.get("bot_id"), 120)
+                row_platform = clean_text(row.get("platform"), 40)
+                row_base = float(row.get("base") or 0.0)
+                row_correction = (
+                    target - int(round(row_base)) if target is not None else value
+                )
+                row_correction = max(-100, min(100, int(round(row_correction))))
+                row_weight = self._person_weight_total(
+                    row_base, row_correction, 1 if row_base > 0 else 0
+                )
+                row_band = band_of(row_weight)
+                applied.append((row_bot, row_platform, row_weight, row_band))
+                self._conn.execute(
+                    """
+                    INSERT INTO person_weights (bot_id, platform, user_id, weight, base, correction,
+                                                band, source, confidence, components, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?, ?, ?)
+                    ON CONFLICT(bot_id, platform, user_id) DO UPDATE SET
+                        weight=excluded.weight,
+                        correction=excluded.correction,
+                        band=excluded.band,
+                        source=excluded.source,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        row_bot,
+                        row_platform,
+                        user_id,
+                        row_weight,
+                        row_base,
+                        row_correction,
+                        row_band,
+                        "user" if row_correction else "auto",
+                        json_dumps(current.get("components", {})),
+                        now,
+                        now,
+                    ),
+                )
+            self._conn.commit()
+        # 点开的那一行可能不存在（合并卡的详情不带 bot/平台），这时按这个人
+        # 最高的那一行回报，和面板上看到的分量一致。
+        matched = [
+            item for item in applied if item[0] == bot_id and item[1] == platform
+        ]
+        if matched:
+            chosen = matched[0]
+        elif applied:
+            chosen = max(applied, key=lambda item: item[2])
+        else:
+            chosen = (bot_id, platform, 0, band_of(0))
+        result = dict(current)
+        result.update(
+            {
+                "weight": chosen[2],
+                "correction": value,
+                "band": chosen[3],
+                "band_label": BAND_LABELS.get(chosen[3], BAND_LABELS["stranger"]),
+                "source": "user" if value else "auto",
+                "updated_at": now,
+            }
+        )
+        return result
+
+    async def refresh_person_weights(
+        self,
+        *,
+        limit: int = 200,
+        max_age_seconds: int | None = None,
+    ) -> int:
+        """把最近说过话的人的分量都刷一遍（维护任务用）。"""
+        return await asyncio.to_thread(
+            self._refresh_person_weights_sync, limit, max_age_seconds
+        )
+
+    def _refresh_person_weights_sync(self, limit: int, max_age_seconds: int | None) -> int:
+        rows = self._person_weight_subject_rows_sync(limit)
+        refreshed = 0
+        for row in rows:
+            user_id = clean_text(row.get("user_id"), 120)
+            if not user_id:
+                continue
+            platform = clean_text(row.get("platform"), 40)
+            bot_id = clean_text(row.get("bot_id"), 120)
+            with self._lock:
+                existing = self._conn.execute(
+                    "SELECT * FROM person_weights WHERE bot_id=? AND platform=? AND user_id=?",
+                    (bot_id, platform, user_id),
+                ).fetchone()
+            if existing is not None:
+                fresh = self._person_weight_is_fresh(
+                    dict(existing),
+                    self.PERSON_WEIGHT_CACHE_SECONDS
+                    if max_age_seconds is None
+                    else max_age_seconds,
+                )
+                if fresh:
+                    continue
+            self._refresh_person_weight_sync(user_id, platform, bot_id)
+            refreshed += 1
+        return refreshed
+
+    def _seed_person_weights_if_empty_sync(self, limit: int = 500) -> int:
+        """分量表还是空的旧库：按已有记忆先把人算一遍（只做一次）。"""
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT COUNT(*) AS total FROM person_weights"
+            ).fetchone()
+            if int((dict(existing) if existing else {}).get("total") or 0) > 0:
+                return 0
+            rows = self._conn.execute(
+                "SELECT COUNT(*) AS total FROM memories WHERE subject_kind='user'"
+            ).fetchone()
+            if int((dict(rows) if rows else {}).get("total") or 0) <= 0:
+                return 0
+        return self._refresh_person_weights_sync(max(1, int(limit)), 0)
+
+    def _person_weight_subject_rows_sync(self, limit: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT subject_id AS user_id, platform, owner_bot_id AS bot_id,
+                       MAX(COALESCE(NULLIF(occurred_at, ''),
+                                    NULLIF(created_at, ''), updated_at)) AS last_at
+                FROM memories
+                WHERE subject_kind='user' AND subject_id!='' AND lifecycle!='archived'
+                  AND COALESCE(validity_status, 'active') NOT IN
+                      ('archived', 'deleted', 'superseded', 'quarantined')
+                GROUP BY subject_id, platform, owner_bot_id
+                ORDER BY last_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # 人物面板（page API 用）：她记得的人
+    # ------------------------------------------------------------------
+    async def list_person_cards(
+        self,
+        *,
+        bot_id: str = "",
+        query: str = "",
+        limit: int = 24,
+        offset: int = 0,
+        sort: str = "weight",
+    ) -> dict[str, Any]:
+        """人物面板目录：一个人一张卡，带分量、称呼和最近记得的事。"""
+        return await asyncio.to_thread(
+            self._list_person_cards_sync, bot_id, query, limit, offset, sort
+        )
+
+    @staticmethod
+    def _chunk_ids(values: list[str], size: int = 400) -> list[list[str]]:
+        return [values[index : index + size] for index in range(0, len(values), size)]
+
+    def _person_identity_cards_sync(
+        self, user_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        cards: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for chunk in self._chunk_ids(user_ids):
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    "SELECT entity_id, display_name, aliases, profile FROM identities "
+                    f"WHERE entity_kind='user' AND entity_id IN ({placeholders}) "
+                    "ORDER BY updated_at DESC",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    item = dict(row)
+                    user_id = clean_text(item.get("entity_id"), 120)
+                    if not user_id:
+                        continue
+                    name = clean_text(item.get("display_name"), 80)
+                    aliases = json_loads(item.get("aliases"), [])
+                    if not isinstance(aliases, list):
+                        aliases = []
+                    profile = json_loads(item.get("profile"), {})
+                    if not isinstance(profile, dict):
+                        profile = {}
+                    existing = cards.get(user_id)
+                    if existing is None or (name and not existing.get("display_name")):
+                        cards[user_id] = {
+                            "display_name": name,
+                            "aliases": [
+                                clean_text(alias, 40)
+                                for alias in aliases
+                                if clean_text(alias, 40)
+                            ],
+                            "profile": profile,
+                        }
+        return cards
+
+    def _person_memory_stats_sync(
+        self, user_ids: list[str]
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        stats: dict[tuple[str, str], dict[str, Any]] = {}
+        with self._lock:
+            for chunk in self._chunk_ids(user_ids):
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT subject_id AS user_id,
+                           COALESCE(owner_bot_id, '') AS bot_id,
+                           COUNT(*) AS memory_count,
+                           SUM(CASE WHEN COALESCE(durability, 'normal') = 'pinned'
+                                    THEN 1 ELSE 0 END) AS imprint_count,
+                           MAX(COALESCE(NULLIF(occurred_at, ''),
+                                        NULLIF(created_at, ''), updated_at)) AS last_at
+                    FROM memories
+                    WHERE subject_kind='user' AND lifecycle!='archived'
+                      AND COALESCE(validity_status, 'active') NOT IN
+                          ('archived', 'deleted', 'superseded', 'quarantined')
+                      AND subject_id IN ({placeholders})
+                    GROUP BY subject_id, COALESCE(owner_bot_id, '')
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    item = dict(row)
+                    stats[
+                        (
+                            clean_text(item.get("bot_id"), 120),
+                            clean_text(item.get("user_id"), 120),
+                        )
+                    ] = item
+        return stats
+
+    def _person_top_memories_sync(
+        self, user_id: str, bot_id: str, limit: int = 3
+    ) -> list[dict[str, Any]]:
+        where = (
+            "subject_kind='user' AND subject_id=? AND lifecycle!='archived' "
+            "AND COALESCE(validity_status, 'active') NOT IN "
+            "('archived', 'deleted', 'superseded', 'quarantined')"
+        )
+        params: list[Any] = [user_id]
+        if bot_id:
+            where += (
+                " AND (COALESCE(owner_bot_id, '')=? OR COALESCE(owner_bot_id, '')='')"
+            )
+            params.append(bot_id)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT id, content, memory_type, importance, durability, metadata,
+                       tags, scope, occurred_at, created_at
+                FROM memories
+                WHERE {where}
+                ORDER BY CASE COALESCE(durability, 'normal')
+                             WHEN 'pinned' THEN 3
+                             WHEN 'durable' THEN 2
+                             ELSE 1
+                         END DESC,
+                         importance DESC,
+                         COALESCE(NULLIF(occurred_at, ''), created_at) DESC
+                LIMIT ?
+                """,
+                params + [max(1, int(limit))],
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _list_person_cards_sync(
+        self, bot_id: str, query: str, limit: int, offset: int, sort: str
+    ) -> dict[str, Any]:
+        bot_id = clean_text(bot_id, 120)
+        needle = clean_text(query, 120).casefold()
+        try:
+            limit = max(1, min(120, int(limit)))
+        except (TypeError, ValueError):
+            limit = 24
+        try:
+            offset = max(0, int(offset))
+        except (TypeError, ValueError):
+            offset = 0
+        sort = clean_text(sort, 20) or "weight"
+        with self._lock:
+            sql = (
+                "SELECT bot_id, platform, user_id, weight, correction, band, source, "
+                "updated_at FROM person_weights"
+            )
+            params: list[Any] = []
+            if bot_id:
+                sql += " WHERE bot_id=?"
+                params.append(bot_id)
+            sql += " ORDER BY weight DESC, updated_at DESC LIMIT 4000"
+            rows = [dict(row) for row in self._conn.execute(sql, params).fetchall()]
+        if not rows:
+            return {"items": [], "total": 0, "bots": [], "state": "empty"}
+        user_ids = sorted(
+            {
+                clean_text(row.get("user_id"), 120)
+                for row in rows
+                if clean_text(row.get("user_id"), 120)
+            }
+        )
+        identities = self._person_identity_cards_sync(user_ids)
+        stats = self._person_memory_stats_sync(user_ids)
+        # 卡片是按人给的，所以「记得多少件事」也要按人合计：同一份记忆按
+        # (bot_id, platform) 各占一个桶，只取其中一个会少算，和卡片下面列出的
+        # 最近记忆对不上。按 bot 筛选时仍只看这个 bot 的桶，和筛选语义一致。
+        person_stats: dict[str, dict[str, Any]] = {}
+        if not bot_id:
+            for (_, stat_user), item in stats.items():
+                acc = person_stats.setdefault(
+                    stat_user,
+                    {"memory_count": 0, "imprint_count": 0, "last_at": ""},
+                )
+                acc["memory_count"] += int(item.get("memory_count") or 0)
+                acc["imprint_count"] += int(item.get("imprint_count") or 0)
+                stat_last = clean_text(item.get("last_at"), 40)
+                if stat_last > acc["last_at"]:
+                    acc["last_at"] = stat_last
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            user_id = clean_text(row.get("user_id"), 120)
+            if not user_id:
+                continue
+            groups.setdefault(user_id, []).append(row)
+        bots: dict[str, int] = {}
+        cards: list[dict[str, Any]] = []
+        for user_id, group in groups.items():
+            # 同一个人可能因为 bot / 平台不同被记成多行（空 bot_id、QQ、飞书、导入来源），
+            # 面板按人只给一张卡：取分量最高的那行当主卡，其余只用来合并平台。
+            row = max(group, key=lambda item: clamp_weight(item.get("weight")))
+            row_bot = clean_text(row.get("bot_id"), 120)
+            platforms: list[str] = []
+            bot_ids: list[str] = []
+            group_bot_ids: list[str] = []
+            for item in group:
+                platform = clean_text(item.get("platform"), 40)
+                if platform and platform not in platforms:
+                    platforms.append(platform)
+                item_bot = clean_text(item.get("bot_id"), 120)
+                if item_bot not in group_bot_ids:
+                    group_bot_ids.append(item_bot)
+                if item_bot and item_bot not in bot_ids:
+                    bot_ids.append(item_bot)
+            for item_bot in group_bot_ids:
+                bots[item_bot] = bots.get(item_bot, 0) + 1
+            identity = identities.get(user_id, {})
+            profile = identity.get("profile")
+            if not isinstance(profile, dict):
+                profile = {}
+            stat = (
+                (stats.get((row_bot, user_id)) or stats.get(("", user_id)) or {})
+                if bot_id
+                else (person_stats.get(user_id) or {})
+            )
+            display_name = clean_text(identity.get("display_name"), 80)
+            address = clean_text(profile.get("relation_address"), 40)
+            relation = clean_text(profile.get("relation_label"), 40)
+            note = clean_text(profile.get("relation_note"), 80)
+            weight = clamp_weight(row.get("weight"))
+            band = clean_text(row.get("band"), 20) or band_of(weight)
+            aliases = identity.get("aliases") or []
+            haystack = " ".join(
+                value.casefold()
+                for value in (
+                    display_name,
+                    address,
+                    relation,
+                    note,
+                    user_id,
+                    " ".join(aliases),
+                )
+                if value
+            )
+            if needle and needle not in haystack:
+                continue
+            memory_count = int(stat.get("memory_count") or 0)
+            imprint_count = int(stat.get("imprint_count") or 0)
+            last_at = clean_text(stat.get("last_at"), 40)
+            days_since = self._days_since(last_at)
+            cards.append(
+                {
+                    "user_id": user_id,
+                    "platform": platforms[0] if platforms else "",
+                    "platforms": platforms,
+                    "bot_id": row_bot,
+                    "bot_ids": bot_ids,
+                    "display_name": display_name or address or user_id,
+                    "address": address,
+                    "relation_label": relation,
+                    "relation_note": note,
+                    "aliases": aliases,
+                    "weight": weight,
+                    "band": band,
+                    "band_label": BAND_LABELS.get(band, BAND_LABELS["stranger"]),
+                    "source": clean_text(row.get("source"), 20) or "auto",
+                    "correction": int(row.get("correction") or 0),
+                    "memory_count": memory_count,
+                    "imprint_count": imprint_count,
+                    "last_seen": last_at,
+                    "days_since_last": round(days_since, 1) if days_since is not None else None,
+                }
+            )
+        if sort == "recent":
+            cards.sort(key=lambda card: card.get("last_seen") or "", reverse=True)
+        elif sort == "name":
+            cards.sort(key=lambda card: (card.get("display_name") or "").casefold())
+        elif sort == "memory":
+            cards.sort(key=lambda card: card.get("memory_count") or 0, reverse=True)
+        else:
+            cards.sort(key=lambda card: card.get("weight") or 0, reverse=True)
+        total = len(cards)
+        page_items = cards[max(0, offset) :][:limit]
+        for card in page_items:
+            # 没按 bot 筛选时卡片代表「这个人」，最近记忆也不该只翻主卡所在的 bot。
+            top_rows = self._person_top_memories_sync(
+                card["user_id"], card["bot_id"] if bot_id else "", 3
+            )
+            card["top"] = [
+                {
+                    "id": clean_text(item.get("id"), 120),
+                    "content": clean_text(item.get("content"), 400),
+                    "memory_type": clean_text(item.get("memory_type"), 40),
+                    "occurred_at": clean_text(
+                        item.get("occurred_at") or item.get("created_at"), 40
+                    ),
+                    "tier": tier_of(item),
+                }
+                for item in top_rows
+            ]
+        return {
+            "items": page_items,
+            "total": total,
+            "bots": [
+                {"bot_id": key, "people": value}
+                for key, value in sorted(bots.items(), key=lambda kv: -kv[1])
+            ],
+            "state": "ok",
+        }
+
+    async def person_panel_detail(
+        self,
+        *,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+        limit: int = 80,
+    ) -> dict[str, Any]:
+        """面板里点开一个人：身份档案 + 分量 + 记得的事。"""
+        return await asyncio.to_thread(
+            self._person_panel_detail_sync, user_id, platform, bot_id, limit
+        )
+
+    def _person_identity_row_sync(self, user_id: str, platform: str) -> Any:
+        """人物详情用的身份行：先按平台找，找不到就退回这个人的任意平台身份。
+
+        合并成一张卡之后，卡上只带主行的一个 platform；如果那是导入来源
+        （livingmemory 之类）的伪平台，按平台过滤查不到 identities，
+        详情页的名字、称呼、关系就会一起退化成 user_id。
+        """
+        columns = (
+            "SELECT platform, entity_id, display_name, aliases, profile, updated_at "
+            "FROM identities WHERE entity_kind='user' AND entity_id=?"
+        )
+        with self._lock:
+            if platform:
+                row = self._conn.execute(
+                    columns + " AND platform=? ORDER BY updated_at DESC LIMIT 1",
+                    (user_id, platform),
+                ).fetchone()
+                if row is not None:
+                    return row
+            return self._conn.execute(
+                columns + " ORDER BY updated_at DESC LIMIT 1", (user_id,)
+            ).fetchone()
+
+    def _person_panel_detail_sync(
+        self, user_id: str, platform: str, bot_id: str, limit: int
+    ) -> dict[str, Any]:
+        user_id = clean_text(user_id, 120)
+        platform = clean_text(platform, 40)
+        bot_id = clean_text(bot_id, 120)
+        try:
+            limit = max(1, min(400, int(limit)))
+        except (TypeError, ValueError):
+            limit = 80
+        if not user_id:
+            return {"user_id": "", "state": "empty", "memories": []}
+        with self._lock:
+            identity_row = self._person_identity_row_sync(user_id, platform)
+            weight_sql = "SELECT * FROM person_weights WHERE user_id=?"
+            weight_params: list[Any] = [user_id]
+            if bot_id:
+                weight_sql += " AND bot_id=?"
+                weight_params.append(bot_id)
+            elif platform:
+                weight_sql += " AND platform=?"
+                weight_params.append(platform)
+            weight_sql += " ORDER BY weight DESC LIMIT 1"
+            weight_row = self._conn.execute(weight_sql, weight_params).fetchone()
+            if weight_row is None and (bot_id or platform):
+                # 这个人是在别的 bot / 平台下被记过的：详情仍然要给出分量，
+                # 否则合并卡点开会显示成 0。
+                weight_row = self._conn.execute(
+                    "SELECT * FROM person_weights WHERE user_id=?"
+                    " ORDER BY weight DESC LIMIT 1",
+                    (user_id,),
+                ).fetchone()
+        identity = dict(identity_row) if identity_row is not None else {}
+        profile = json_loads(identity.get("profile"), {}) if identity else {}
+        if not isinstance(profile, dict):
+            profile = {}
+        aliases = json_loads(identity.get("aliases"), []) if identity else []
+        if not isinstance(aliases, list):
+            aliases = []
+        weight_item = (
+            self._person_weight_to_dict(dict(weight_row))
+            if weight_row is not None
+            else {}
+        )
+        where = (
+            "subject_kind='user' AND subject_id=? AND lifecycle!='archived' "
+            "AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted')"
+        )
+        params: list[Any] = [user_id]
+        if bot_id:
+            where += " AND COALESCE(owner_bot_id, '')=?"
+            params.append(bot_id)
+        elif platform:
+            where += " AND platform=?"
+            params.append(platform)
+        with self._lock:
+            total = self._conn.execute(
+                f"SELECT COUNT(*) FROM memories WHERE {where}", params
+            ).fetchone()[0]
+            rows = self._conn.execute(
+                f"""
+                SELECT id, content, memory_type, subject_name, scope, visibility,
+                       durability, validity_status, importance, metadata, tags,
+                       occurred_at, created_at, owner_bot_id, source_plugin
+                FROM memories WHERE {where}
+                ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) DESC
+                LIMIT ?
+                """,
+                params + [limit],
+            ).fetchall()
+            type_rows = self._conn.execute(
+                f"SELECT memory_type, COUNT(*) AS n FROM memories WHERE {where} "
+                "GROUP BY memory_type",
+                params,
+            ).fetchall()
+        memories: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            memories.append(
+                {
+                    "id": clean_text(item.get("id"), 120),
+                    "content": clean_text(item.get("content"), 2000),
+                    "memory_type": clean_text(item.get("memory_type"), 40),
+                    "tier": tier_of(item),
+                    "durability": clean_text(item.get("durability"), 20),
+                    "validity_status": clean_text(item.get("validity_status"), 20),
+                    "visibility": clean_text(item.get("visibility"), 20),
+                    "scope": clean_text(item.get("scope"), 20),
+                    "importance": item.get("importance") or 0,
+                    "occurred_at": clean_text(
+                        item.get("occurred_at") or item.get("created_at"), 40
+                    ),
+                    "source_plugin": clean_text(item.get("source_plugin"), 60),
+                }
+            )
+        return {
+            "user_id": user_id,
+            "platform": clean_text(identity.get("platform"), 40) or platform,
+            "bot_id": bot_id,
+            "display_name": clean_text(identity.get("display_name"), 80) or user_id,
+            "aliases": [
+                clean_text(alias, 40) for alias in aliases if clean_text(alias, 40)
+            ],
+            "profile": profile,
+            "weight": weight_item,
+            "total": int(total or 0),
+            "state": "ok" if (total or weight_item) else "empty",
+            "type_counts": {
+                clean_text(item["memory_type"], 40) or "unknown": int(item["n"])
+                for item in (dict(row) for row in type_rows)
+            },
+            "memories": memories,
+        }
 
     async def upsert_knowledge_node(
         self,
@@ -6066,8 +9737,8 @@ class MemoryStore:
             match_clauses.append(f"({like_sql})")
             match_params.extend(self._like_pattern(term) for term in like_terms)
         match_where = " OR ".join(match_clauses) or "1=0"
-        with self._lock:
-            matched = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            matched = conn.execute(
                 f"""
                 SELECT n.id, n.label
                 FROM knowledge_nodes n
@@ -6082,7 +9753,7 @@ class MemoryStore:
             if not matched_ids:
                 return labels[:limit]
             placeholders = ",".join("?" for _ in matched_ids)
-            related = self._conn.execute(
+            related = conn.execute(
                 f"""
                 SELECT DISTINCT n.label
                 FROM knowledge_edges e
@@ -6119,6 +9790,8 @@ class MemoryStore:
         occurred_at: str = "",
     ) -> str:
         return await asyncio.to_thread(
+            self._run_with_database_recovery_sync,
+            self._guard_operation_sync,
             self._add_timeline_event_sync,
             event_type,
             session_id,
@@ -6144,6 +9817,9 @@ class MemoryStore:
         now = utc_now()
         content = redact_sensitive_text(clean_text(content, 4000))
         metadata = redact_sensitive_value(metadata)
+        # 归属从 metadata 推导：service 写事件时统一塞了 owner_bot_id，
+        # 这里落成独立列，供查询按 bot 过滤（缺省 '' 表示旧数据/公共）。
+        owner_bot_id = clean_text(metadata.get("owner_bot_id"), 120)
         row_id = new_id("tl")
         event_type = clean_text(event_type, 80)
         session_id = clean_text(session_id, 200)
@@ -6156,15 +9832,20 @@ class MemoryStore:
         )
         with self._lock:
             with self._transaction_sync():
+                from .message_sources import suppressed
+                if suppressed(self._conn, source_id=row_id, event_type=event_type, scope=clean_text(scope, 40),
+                              session_id=session_id, subject_id=subject_id, object_id=clean_text(object_id, 120),
+                              message_id=message_id, metadata=metadata):
+                    return ""
                 cur = self._conn.execute(
                     """
                     INSERT OR IGNORE INTO timeline(
                         id, event_type, session_id, scope, subject_id, object_id,
                         content, metadata, message_id, dedupe_key,
                         occurred_at, created_at, summarized_at,
-                        retention_class, import_batch_id, source_sequence
+                        retention_class, import_batch_id, source_sequence, bot_id
                     )
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?, '',?,?,?)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?, '',?,?,?,?)
                     """,
                     (
                         row_id,
@@ -6182,6 +9863,7 @@ class MemoryStore:
                         clean_text(metadata.get("retention_class"), 40) or "normal",
                         clean_text(metadata.get("import_batch_id"), 120),
                         max(0, int(metadata.get("source_sequence") or 0)),
+                        owner_bot_id,
                     ),
                 )
                 if cur.rowcount == 0 and dedupe_key:
@@ -6191,6 +9873,10 @@ class MemoryStore:
                     ).fetchone()
                     if existing:
                         return clean_text(existing["id"], 120)
+                # A governance tombstone can suppress an insert. Never return
+                # the uncommitted random ID as a successful capture receipt.
+                if cur.rowcount == 0:
+                    return ""
         return row_id
 
     async def add_historical_timeline_events(self, rows: list[dict[str, Any]]) -> dict[str, str]:
@@ -6224,15 +9910,22 @@ class MemoryStore:
                     dedupe_key = stable_fingerprint("timeline", event_type, session_id, subject_id, message_id)
                     row_id = clean_text(raw.get("id"), 120) or new_id("tl")
                     metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+                    owner_bot_id = clean_text(metadata.get("owner_bot_id"), 120)
+                    from .message_sources import suppressed
+                    if suppressed(self._conn, source_id=row_id, event_type=event_type,
+                                  scope=clean_text(raw.get("scope"), 40), session_id=session_id, subject_id=subject_id,
+                                  object_id=clean_text(raw.get("object_id"), 120), message_id=message_id,
+                                  metadata=redact_sensitive_value(metadata)):
+                        continue
                     cursor = self._conn.execute(
                         """
                         INSERT OR IGNORE INTO timeline(
                             id, event_type, session_id, scope, subject_id, object_id,
                             content, metadata, message_id, dedupe_key,
                             occurred_at, created_at, summarized_at,
-                            retention_class, import_batch_id, source_sequence
+                            retention_class, import_batch_id, source_sequence, bot_id
                         )
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?, '',?,?,?)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?, '',?,?,?,?)
                         """,
                         (
                             row_id,
@@ -6250,6 +9943,7 @@ class MemoryStore:
                             clean_text(raw.get("retention_class"), 40) or "historical_archive",
                             clean_text(raw.get("import_batch_id"), 120),
                             max(0, int(raw.get("source_sequence") or 0)),
+                            owner_bot_id,
                         ),
                     )
                     if cursor.rowcount > 0:
@@ -6549,7 +10243,7 @@ class MemoryStore:
                   )
                 ORDER BY
                   CASE WHEN COALESCE(import_batch_id, '')='' THEN 0 ELSE 1 END,
-                  COALESCE(NULLIF(occurred_at, ''), created_at) DESC
+                  {_memory_time_sql()} DESC
                 LIMIT 1
                 """,
                 params,
@@ -7382,10 +11076,10 @@ class MemoryStore:
     def _list_chat_import_memories_sync(self, batch_id: str) -> list[MemoryRecord]:
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT * FROM memories
                 WHERE import_batch_id=? AND lifecycle!='archived'
-                ORDER BY importance DESC, COALESCE(NULLIF(occurred_at, ''), created_at) ASC
+                ORDER BY importance DESC, {_memory_time_sql()} ASC
                 """,
                 (clean_text(batch_id, 120),),
             ).fetchall()
@@ -7421,7 +11115,7 @@ class MemoryStore:
                 LEFT JOIN memory_embeddings e
                   ON e.memory_id=m.id AND e.provider_id=?
                 WHERE {where} AND (e.memory_id IS NULL OR e.text_hash='')
-                ORDER BY m.importance DESC, COALESCE(NULLIF(m.occurred_at, ''), m.created_at) ASC
+                ORDER BY m.importance DESC, {_memory_time_sql('m')} ASC
                 """,
                 (clean_text(provider_id, 160), clean_text(batch_id, 120)),
             ).fetchall()
@@ -7446,6 +11140,12 @@ class MemoryStore:
                     deleted["memories"] += int(
                         self._conn.execute("DELETE FROM memories WHERE id=?", (memory_id,)).rowcount or 0
                     )
+                timeline_rows = self._conn.execute(
+                    "SELECT id FROM timeline WHERE import_batch_id=?", (batch_id,)
+                ).fetchall()
+                deleted["memories"] += self._delete_memories_referencing_timeline_ids_sync(
+                    [row["id"] for row in timeline_rows]
+                )
                 deleted["timeline"] = int(
                     self._conn.execute("DELETE FROM timeline WHERE import_batch_id=?", (batch_id,)).rowcount or 0
                 )
@@ -7472,14 +11172,17 @@ class MemoryStore:
         entity_id: str = "",
         *,
         offset: int = 0,
+        bot_id: str = "",
     ) -> list[dict[str, Any]]:
         return await asyncio.to_thread(
+            self._guard_operation_sync,
             self._recent_timeline_sync,
             limit,
             scope,
             session_id,
             entity_id,
             offset,
+            bot_id,
         )
 
     def _recent_timeline_sync(
@@ -7489,12 +11192,15 @@ class MemoryStore:
         session_id: str,
         entity_id: str,
         offset: int,
+        bot_id: str = "",
     ) -> list[dict[str, Any]]:
         safe_limit = max(1, int(limit))
         safe_offset = max(0, int(offset))
+        owner_bot = clean_text(bot_id, 120)
+        conn, lock = self._timeline_read_connection()
         if scope and session_id and entity_id:
             return self._recent_timeline_entity_split_sync(
-                safe_limit, scope, session_id, entity_id, safe_offset
+                safe_limit, scope, session_id, entity_id, safe_offset, conn, lock, owner_bot
             )
         params: list[Any] = []
         where = "1=1"
@@ -7507,12 +11213,18 @@ class MemoryStore:
         if entity_id:
             where += " AND (subject_id=? OR object_id=?)"
             params.extend([entity_id, entity_id])
-        with self._lock:
-            rows = self._conn.execute(
+        bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
+        if bot_clause:
+            # 有 bot_id 的行只归该 bot；'' 的历史行按公共数据继续可读。
+            where += bot_clause
+            params.extend(bot_params)
+        event_time_sql = _timeline_time_sql()
+        with lock:
+            rows = conn.execute(
                 f"""
                 SELECT * FROM timeline
                 WHERE {where}
-                ORDER BY occurred_at DESC, created_at DESC
+                ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
                 params + [safe_limit, safe_offset],
@@ -7526,6 +11238,9 @@ class MemoryStore:
         session_id: str,
         entity_id: str,
         offset: int,
+        conn: sqlite3.Connection,
+        lock: threading.RLock,
+        bot_id: str = "",
     ) -> list[dict[str, Any]]:
         """Read the subject/object branches through dedicated indexes and merge.
 
@@ -7536,22 +11251,24 @@ class MemoryStore:
         """
         branch_size = limit + offset
         merged: dict[str, dict[str, Any]] = {}
-        with self._lock:
+        event_time_sql = _timeline_time_sql()
+        bot_clause, bot_params = self._bot_scope_clause("bot_id", bot_id)
+        with lock:
             for column in ("subject_id", "object_id"):
-                rows = self._conn.execute(
+                rows = conn.execute(
                     f"""
                     SELECT * FROM timeline
-                    WHERE scope=? AND session_id=? AND {column}=?
-                    ORDER BY occurred_at DESC, created_at DESC
+                    WHERE scope=? AND session_id=? AND {column}=?{bot_clause}
+                    ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
                     LIMIT ?
                     """,
-                    (scope, session_id, entity_id, branch_size),
+                    (scope, session_id, entity_id, *bot_params, branch_size),
                 ).fetchall()
                 for row in rows:
                     merged.setdefault(str(row["id"]), dict(row))
         ordered = sorted(
             merged.values(),
-            key=lambda row: (str(row.get("occurred_at") or ""), str(row.get("created_at") or "")),
+            key=_timeline_order_key,
             reverse=True,
         )
         return ordered[offset : offset + limit]
@@ -7563,6 +11280,7 @@ class MemoryStore:
         current_session_id: str,
         since_at: str,
         limit: int = 48,
+        bot_id: str = "",
     ) -> list[dict[str, Any]]:
         return await asyncio.to_thread(
             self._recent_cross_window_timeline_sync,
@@ -7570,6 +11288,7 @@ class MemoryStore:
             current_session_id,
             since_at,
             limit,
+            bot_id,
         )
 
     def _recent_cross_window_timeline_sync(
@@ -7578,24 +11297,29 @@ class MemoryStore:
         current_session_id: str,
         since_at: str,
         limit: int,
+        bot_id: str = "",
     ) -> list[dict[str, Any]]:
         scope = clean_text(source_scope, 40)
         session_id = clean_text(current_session_id, 200)
         cutoff = clean_text(since_at, 80)
+        owner_bot = clean_text(bot_id, 120)
         if scope not in {"private", "group"} or not session_id or not cutoff:
             return []
-        with self._lock:
-            rows = self._conn.execute(
-                """
+        event_time_sql = _timeline_time_sql()
+        bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
+        conn, lock = self._timeline_read_connection()
+        with lock:
+            rows = conn.execute(
+                f"""
                 SELECT * FROM timeline
                 WHERE scope=?
                   AND session_id!=?
-                  AND occurred_at>=?
-                  AND event_type IN ('user_message', 'bot_response')
-                ORDER BY occurred_at DESC, created_at DESC
+                  AND {event_time_sql} >= julianday(?)
+                  AND event_type IN ('user_message', 'bot_response'){bot_clause}
+                ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
                 LIMIT ?
                 """,
-                (scope, session_id, cutoff, max(1, min(240, int(limit or 48)))),
+                (scope, session_id, cutoff, *bot_params, max(1, min(240, int(limit or 48)))),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -7608,6 +11332,7 @@ class MemoryStore:
         scope: str = "",
         session_id: str = "",
         entity_id: str = "",
+        bot_id: str = "",
     ) -> list[dict[str, Any]]:
         return await asyncio.to_thread(
             self._timeline_window_sync,
@@ -7617,6 +11342,7 @@ class MemoryStore:
             scope,
             session_id,
             entity_id,
+            bot_id,
         )
 
     def _timeline_window_sync(
@@ -7627,9 +11353,11 @@ class MemoryStore:
         scope: str,
         session_id: str,
         entity_id: str,
+        bot_id: str = "",
     ) -> list[dict[str, Any]]:
         params: list[Any] = [clean_text(start_at, 80), clean_text(end_at, 80)]
-        where = "occurred_at >= ? AND occurred_at < ?"
+        event_time_sql = _timeline_time_sql()
+        where = f"{event_time_sql} >= julianday(?) AND {event_time_sql} < julianday(?)"
         if scope:
             where += " AND scope=?"
             params.append(clean_text(scope, 40))
@@ -7639,18 +11367,220 @@ class MemoryStore:
         if entity_id:
             where += " AND (subject_id=? OR object_id=?)"
             params.extend([clean_text(entity_id, 120), clean_text(entity_id, 120)])
-        with self._lock:
-            rows = self._conn.execute(
+        owner_bot = clean_text(bot_id, 120)
+        bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
+        if bot_clause:
+            where += bot_clause
+            params.extend(bot_params)
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT *
                 FROM timeline
                 WHERE {where}
-                ORDER BY occurred_at DESC, created_at DESC
+                ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
                 LIMIT ?
                 """,
                 params + [max(1, int(limit or 1))],
             ).fetchall()
         return [dict(row) for row in rows]
+
+    async def source_revision(self) -> str:
+        return await self._run_recoverable_database_operation(self._source_revision_sync)
+
+    async def query_progress_revisions(self) -> tuple[str, str]:
+        """One bounded metadata read for progress authorization/version checks."""
+        return await self._run_recoverable_database_operation(self._query_progress_revisions_sync)
+
+    def _query_progress_revisions_sync(self) -> tuple[str, str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT s.revision, m.revision FROM source_query_revision s "
+                "CROSS JOIN retrieval_revision m WHERE s.singleton=1 AND m.singleton=1"
+            ).fetchone()
+        if row is None:
+            raise SourceQueryError("source_index_unavailable")
+        return str(row[0]), str(row[1])
+
+    def _source_revision_sync(self) -> str:
+        with self._lock:
+            row = self._conn.execute("SELECT revision FROM source_query_revision WHERE singleton=1").fetchone()
+            if row is None:
+                raise SourceQueryError("source_index_unavailable")
+            return str(row[0])
+
+    async def query_source_page(
+        self, ctx: Any, query: SourceQuery, *, limit: int,
+        boundary: list[Any] | None = None, expected_revision: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._run_recoverable_database_operation(
+            self._query_source_page_sync, ctx, query, limit, boundary, expected_revision,
+        )
+
+    def _query_source_page_sync(
+        self, ctx: Any, query: SourceQuery, limit: int,
+        boundary: list[Any] | None, expected_revision: str | None,
+    ) -> dict[str, Any]:
+        partition, owner_params = source_partition(ctx)
+        limit = max(1, min(int(limit), 12))
+        conn, lock = self._read_connection_for_bundle()
+        with lock:
+            cutoff = time.monotonic() + 2.0
+            conn.set_progress_handler(lambda: int(time.monotonic() > cutoff), 2000)
+            try:
+                conn.execute("BEGIN")
+                revision_row = conn.execute("SELECT revision FROM source_query_revision WHERE singleton=1").fetchone()
+                revision = str(revision_row[0]) if revision_row else ""
+                if not revision or (expected_revision is not None and expected_revision != revision):
+                    raise SourceQueryError("cursor_invalid")
+                clauses = [partition]
+                if query.action != "read":
+                    clauses.append("julianday(t.occurred_at) IS NOT NULL")
+                params: list[Any] = list(owner_params)
+                if query.start_at:
+                    clauses.append("julianday(t.occurred_at)>=julianday(?)")
+                    params.append(query.start_at)
+                if query.end_at:
+                    clauses.append("julianday(t.occurred_at)<julianday(?)")
+                    params.append(query.end_at)
+                path = "time_range"
+                if query.terms:
+                    path = "partition_substring"
+                    if self._source_fts_enabled and all(len(term) >= 3 for term in query.terms):
+                        clauses.append("t.rowid IN (SELECT rowid FROM timeline_source_fts WHERE timeline_source_fts MATCH ?)")
+                        params.append(" OR ".join('"' + term.replace('"', '""') + '"' for term in query.terms))
+                        path = "fts5_trigram"
+                    clauses.append("(" + " OR ".join("instr(lower(t.content),lower(?))>0" for _ in query.terms) + ")")
+                    params.extend(query.terms)
+                where = " AND ".join(clauses)
+                order_columns = "julianday(t.occurred_at),t.created_at,t.id"
+                projection = "t.*,julianday(t.occurred_at) AS source_sort_time"
+                read_count = 0
+
+                def key(row: dict[str, Any]) -> list[Any]:
+                    return [row["source_sort_time"], row["created_at"], row["id"]]
+
+                def select(edge: list[Any] | None, *, ascending: bool, count: int) -> tuple[list[dict[str, Any]], bool]:
+                    nonlocal read_count
+                    edge_clause = ""
+                    edge_params: list[Any] = []
+                    if edge:
+                        edge_clause = f" AND ({order_columns}) {'>' if ascending else '<'} (?,?,?)"
+                        if query.action == "context":
+                            # The inclusive scalar bound enables the time index; the tuple remains exact.
+                            edge_clause = (
+                                f" AND julianday(t.occurred_at) {'>=' if ascending else '<='} ?"
+                                + edge_clause
+                            )
+                            edge_params.append(edge[0])
+                    sort = "ASC" if ascending else "DESC"
+                    order = ",".join(column + " " + sort for column in order_columns.split(","))
+                    found = [dict(row) for row in conn.execute(
+                        f"SELECT {projection} FROM timeline t WHERE {where}{edge_clause} ORDER BY {order} LIMIT ?",
+                        params + edge_params + (list(edge) if edge else []) + [count + 1],
+                    ).fetchall()]
+                    read_count += len(found)
+                    return found[:count], len(found) > count
+
+                continuations: dict[str, list[Any]] = {}
+                if query.action in {"context", "read"}:
+                    path = "source_" + query.action
+                    anchor = conn.execute(
+                        f"SELECT {projection} FROM timeline t WHERE {where} AND t.id=?",
+                        params + [query.source_ref[len("timeline:"):]],
+                    ).fetchone()
+                    if anchor is None:
+                        raise SourceQueryError("source_unavailable")
+                    read_count += 1
+                    anchor_key = key(dict(anchor))
+                    if query.action == "read":
+                        rows = [dict(anchor)]
+                    elif query.direction == "around":
+                        before_count = (limit - 1) // 2
+                        after_count = limit - 1 - before_count
+                        before, more_before = select(anchor_key, ascending=False, count=before_count)
+                        after, more_after = select(anchor_key, ascending=True, count=after_count)
+                        rows = [*reversed(before), dict(anchor), *after]
+                        if more_before:
+                            continuations["before"] = key(before[-1]) if before else anchor_key
+                        if more_after:
+                            continuations["after"] = key(after[-1]) if after else anchor_key
+                    else:
+                        ascending = query.direction == "after"
+                        rows, more = select(boundary or anchor_key, ascending=ascending, count=limit)
+                        if more and rows:
+                            continuations[query.direction] = key(rows[-1])
+                        if not ascending:
+                            rows.reverse()
+                else:
+                    rows, more = select(boundary, ascending=False, count=limit)
+                    if more and rows:
+                        continuations["next"] = key(rows[-1])
+                return {"rows": rows, "revision": revision, "continuations": continuations, "path": path, "read_count": read_count}
+            except sqlite3.OperationalError as exc:
+                if "interrupted" in str(exc):
+                    raise SourceQueryError("source_query_timeout") from exc
+                raise
+            finally:
+                conn.set_progress_handler(None, 0)
+                if conn.in_transaction:
+                    conn.rollback()
+
+    async def query_source_range_batch(
+        self, ctx: Any, *, start_at: str, end_at: str, limit: int,
+        boundary: list[Any] | None = None, expected_revision: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._run_recoverable_database_operation(
+            self._query_source_range_batch_sync, ctx, start_at, end_at, limit, boundary, expected_revision,
+        )
+
+    def _query_source_range_batch_sync(
+        self, ctx: Any, start_at: str, end_at: str, limit: int,
+        boundary: list[Any] | None, expected_revision: str | None,
+    ) -> dict[str, Any]:
+        partition, params = source_partition(ctx)
+        limit = max(1, min(256, int(limit)))
+        conn, lock = self._read_connection_for_bundle()
+        with lock:
+            cutoff = time.monotonic() + 2.0
+            conn.set_progress_handler(lambda: int(time.monotonic() > cutoff), 2000)
+            try:
+                conn.execute("BEGIN")
+                revision_row = conn.execute("SELECT revision FROM source_query_revision WHERE singleton=1").fetchone()
+                revision = str(revision_row[0]) if revision_row else ""
+                if not revision or (expected_revision is not None and expected_revision != revision):
+                    raise SourceQueryError("cursor_invalid")
+                where = partition + " AND julianday(t.occurred_at)>=julianday(?) AND julianday(t.occurred_at)<julianday(?)"
+                params.extend([start_at, end_at])
+                if boundary is not None:
+                    # The cursor identifies the next unread row, including a partially delivered body.
+                    where += " AND julianday(t.occurred_at)>=? AND (julianday(t.occurred_at),t.created_at,t.id)>=(?,?,?)"
+                    params.extend([boundary[0], *boundary])
+                projection = (
+                    "t.id,t.event_type,t.scope,t.session_id,t.subject_id,t.object_id,t.occurred_at,t.created_at,"
+                    "CASE WHEN length(t.content)<=262144 THEN t.content ELSE NULL END AS content,"
+                    "CASE WHEN length(t.metadata)<=65536 THEN t.metadata ELSE NULL END AS metadata,"
+                    "length(t.content) AS source_content_chars,length(t.metadata) AS source_metadata_chars,"
+                    "julianday(t.occurred_at) AS source_sort_time"
+                )
+                rows = [dict(row) for row in conn.execute(
+                    f"SELECT {projection} FROM timeline t WHERE {where} "
+                    "ORDER BY julianday(t.occurred_at),t.created_at,t.id LIMIT ?", params + [limit + 1],
+                ).fetchall()]
+                lookahead = rows[limit] if len(rows) > limit else None
+                return {"rows": rows[:limit], "revision": revision, "read_count": len(rows),
+                        "eof": lookahead is None, "next_boundary": (
+                            [lookahead["source_sort_time"], lookahead["created_at"], lookahead["id"]]
+                            if lookahead is not None else None
+                        )}
+            except sqlite3.OperationalError as exc:
+                if "interrupted" in str(exc):
+                    raise SourceQueryError("source_query_timeout") from exc
+                raise
+            finally:
+                conn.set_progress_handler(None, 0)
+                if conn.in_transaction:
+                    conn.rollback()
 
     async def get_timeline_by_ids(self, event_ids: list[str]) -> dict[str, dict[str, Any]]:
         return await self._run_recoverable_database_operation(self._get_timeline_by_ids_sync, event_ids)
@@ -7666,12 +11596,12 @@ class MemoryStore:
         if not ids:
             return {}
         rows: list[Any] = []
-        with self._lock:
+        with self._read_conn_sync() as conn:
             for index in range(0, len(ids), 500):
                 chunk = ids[index:index + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 rows.extend(
-                    self._conn.execute(
+                    conn.execute(
                         f"SELECT * FROM timeline WHERE id IN ({placeholders})",
                         chunk,
                     ).fetchall()
@@ -7685,6 +11615,8 @@ class MemoryStore:
         scope: str = "",
         limit: int = 40,
         after_timeline_id: str = "",
+        exclude_assigned: bool = False,
+        bot_id: str = "",
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self._unsummarized_timeline_window_sync,
@@ -7692,6 +11624,8 @@ class MemoryStore:
             scope,
             limit,
             after_timeline_id,
+            exclude_assigned,
+            bot_id,
         )
 
     def _unsummarized_timeline_window_sync(
@@ -7700,48 +11634,66 @@ class MemoryStore:
         scope: str,
         limit: int,
         after_timeline_id: str = "",
+        exclude_assigned: bool = False,
+        bot_id: str = "",
     ) -> dict[str, Any]:
         params: list[Any] = [clean_text(session_id, 200)]
         where = "session_id=? AND summarized_at=''"
+        if exclude_assigned:
+            where += " AND NOT EXISTS (SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id)"
         if scope:
             where += " AND scope=?"
             params.append(clean_text(scope, 40))
-        with self._lock:
+        owner_bot = clean_text(bot_id, 120)
+        bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
+        if bot_clause:
+            # 摘要任务也必须按 bot 取事件，否则会把别人的会话总结进自己的记忆。
+            where += bot_clause
+            params.extend(bot_params)
+        event_time_sql = _timeline_time_sql()
+        with self._read_conn_sync() as conn:
             cursor = None
             if clean_text(after_timeline_id, 160):
-                cursor = self._conn.execute(
-                    "SELECT occurred_at, created_at FROM timeline WHERE id=? AND session_id=?",
-                    (clean_text(after_timeline_id, 160), clean_text(session_id, 200)),
+                cursor = conn.execute(
+                    "SELECT occurred_at, created_at, id FROM timeline WHERE id=? AND session_id=?"
+                    + bot_clause,
+                    (clean_text(after_timeline_id, 160), clean_text(session_id, 200), owner_bot)
+                    if owner_bot
+                    else (clean_text(after_timeline_id, 160), clean_text(session_id, 200)),
                 ).fetchone()
             if cursor:
-                where += " AND (occurred_at > ? OR (occurred_at = ? AND created_at > ?))"
+                where += (
+                    f" AND ({event_time_sql}, created_at, id) > "
+                    "(COALESCE(julianday(NULLIF(?, '')), julianday(NULLIF(?, '')), 0), ?, ?)"
+                )
                 params.extend(
                     [
                         clean_text(cursor["occurred_at"], 80),
-                        clean_text(cursor["occurred_at"], 80),
                         clean_text(cursor["created_at"], 80),
+                        clean_text(cursor["created_at"], 80),
+                        clean_text(cursor["id"], 160),
                     ]
                 )
-            total = self._conn.execute(
+            total = conn.execute(
                 f"SELECT COUNT(*) FROM timeline WHERE {where}",
                 params,
             ).fetchone()[0]
-            first = self._conn.execute(
+            first = conn.execute(
                 f"""
                 SELECT occurred_at
                 FROM timeline
                 WHERE {where}
-                ORDER BY occurred_at ASC, created_at ASC
+                ORDER BY {event_time_sql} ASC, created_at ASC, id ASC
                 LIMIT 1
                 """,
                 params,
             ).fetchone()
-            rows = self._conn.execute(
+            rows = conn.execute(
                 f"""
                 SELECT *
                 FROM timeline
                 WHERE {where}
-                ORDER BY occurred_at ASC, created_at ASC
+                ORDER BY {event_time_sql} ASC, created_at ASC, id ASC
                 LIMIT ?
                 """,
                 params + [max(1, int(limit))],
@@ -7755,7 +11707,7 @@ class MemoryStore:
     async def mark_timeline_summarized(self, event_ids: list[str]) -> int:
         return await asyncio.to_thread(self._mark_timeline_summarized_sync, event_ids)
 
-    def _mark_timeline_summarized_sync(self, event_ids: list[str]) -> int:
+    def _mark_timeline_summarized_sync(self, event_ids: list[str], _commit: bool = True) -> int:
         ids = [clean_text(event_id, 120) for event_id in event_ids if clean_text(event_id, 120)]
         if not ids:
             return 0
@@ -7765,15 +11717,17 @@ class MemoryStore:
                 f"UPDATE timeline SET summarized_at=? WHERE id IN ({placeholders})",
                 [utc_now()] + ids,
             )
-            self._conn.commit()
+            # _commit=False 用于批量导入：由外层事务统一提交，避免逐次 fsync。
+            if _commit:
+                self._conn.commit()
         return int(cur.rowcount or 0)
 
     async def get_summary_failure(self, session_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._get_summary_failure_sync, session_id)
 
     def _get_summary_failure_sync(self, session_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
                 "SELECT * FROM summary_failures WHERE session_id=?",
                 (clean_text(session_id, 200),),
             ).fetchone()
@@ -8035,6 +11989,9 @@ class MemoryStore:
         selected_memory_ids: list[str],
         blocked_reasons: list[dict[str, Any]],
         injection_chars: int,
+        retrieval_info: dict[str, Any] | None = None,
+        user_id: str = "",
+        bot_id: str = "",
     ) -> str:
         return await asyncio.to_thread(
             self._add_injection_log_sync,
@@ -8044,6 +12001,9 @@ class MemoryStore:
             selected_memory_ids,
             blocked_reasons,
             injection_chars,
+            retrieval_info,
+            user_id,
+            bot_id,
         )
 
     def _add_injection_log_sync(
@@ -8054,24 +12014,30 @@ class MemoryStore:
         selected_memory_ids: list[str],
         blocked_reasons: list[dict[str, Any]],
         injection_chars: int,
+        retrieval_info: dict[str, Any] | None = None,
+        user_id: str = "",
+        bot_id: str = "",
     ) -> str:
         row_id = new_id("inj")
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO injection_logs(
-                    id, session_id, scope, query, selected_memory_ids,
-                    blocked_reasons, injection_chars, created_at
+                    id, session_id, user_id, bot_id, scope, query,
+                    selected_memory_ids, blocked_reasons, retrieval_info, injection_chars, created_at
                 )
-                VALUES(?,?,?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     row_id,
                     clean_text(session_id, 200),
+                    clean_text(user_id, 120),
+                    clean_text(bot_id, 120),
                     clean_text(scope, 40),
                     clean_text(redact_sensitive_text(query), 1000),
                     json_dumps(selected_memory_ids),
                     json_dumps(redact_sensitive_value(blocked_reasons[:30])),
+                    json_dumps(redact_sensitive_value(retrieval_info or {})),
                     max(0, int(injection_chars or 0)),
                     utc_now(),
                 ),
@@ -8096,8 +12062,8 @@ class MemoryStore:
         if session_id:
             where += " AND session_id=?"
             params.append(session_id)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT * FROM injection_logs
                 WHERE {where}
@@ -8111,6 +12077,7 @@ class MemoryStore:
             item = dict(row)
             item["selected_memory_ids"] = json_loads(item.get("selected_memory_ids"), [])
             item["blocked_reasons"] = json_loads(item.get("blocked_reasons"), [])
+            item["retrieval_info"] = json_loads(item.get("retrieval_info"), {})
             result.append(item)
         return result
 
@@ -8128,19 +12095,50 @@ class MemoryStore:
         limit: int,
         include_pending: bool,
     ) -> list[Any]:
-        where = "lifecycle != 'archived'"
+        # Bot Personal archive references (including legacy rows identified by
+        # their display text) are served by a dedicated bridge and are not
+        # ordinary memory documents.
+        where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()}"
+        # 已经作废的记忆不该再进候选池：superseded / expired / quarantined / deleted
+        # 要么已经被推翻，要么还在隔离区，被当成事实注入就是错的。
+        where += (
+            " AND COALESCE(validity_status, 'active') NOT IN "
+            "('archived', 'deleted', 'superseded', 'expired', 'quarantined')"
+        )
         params: list[Any] = []
         if not include_pending:
             where += " AND review_status != 'pending'"
-        return conn.execute(
+        budget = max(1, int(limit))
+        # 老实现只取「重要度最高的 N 条」：7724 条记忆时就有七成永远进不了候选池，
+        # 十万条时是九成八。现在把预算对半分：一半给最重要的，一半给最近的，
+        # 让「很久以前但刻骨」和「刚发生、重要度还不高」都进得来。
+        important_half = max(1, budget // 2)
+        recent_half = max(1, budget - important_half)
+        rows = conn.execute(
             f"""
-            SELECT * FROM memories
-            WHERE {where}
-            ORDER BY importance DESC, occurred_at DESC
-            LIMIT ?
+            SELECT * FROM (
+                SELECT * FROM memories WHERE {where}
+                ORDER BY importance DESC, {_memory_time_sql()} DESC
+                LIMIT ?
+            )
+            UNION ALL
+            SELECT * FROM (
+                SELECT * FROM memories WHERE {where}
+                ORDER BY {_memory_time_sql()} DESC
+                LIMIT ?
+            )
             """,
-            params + [max(1, int(limit))],
+            params + [important_half] + params + [recent_half],
         ).fetchall()
+        seen: set[str] = set()
+        merged: list[Any] = []
+        for row in rows:
+            row_id = str(row["id"])
+            if row_id in seen:
+                continue
+            seen.add(row_id)
+            merged.append(row)
+        return merged
 
     async def list_core_memories(self, limit: int = 200) -> list[MemoryRecord]:
         """Read active core blocks without routing them through similarity search."""
@@ -8151,8 +12149,9 @@ class MemoryStore:
 
     def _list_core_memories_sync(self, limit: int) -> list[MemoryRecord]:
         now = utc_now()
-        with self._lock:
-            rows = self._conn.execute(
+        conn, lock = self._read_connection_for_bundle()
+        with lock:
+            rows = conn.execute(
                 """
                 SELECT *
                 FROM memories
@@ -8245,6 +12244,31 @@ class MemoryStore:
                 ).fetchone()
                 self._upsert_memory_fts_row(row)
         return {"ok": True, "id": record.id, "revision": next_revision}
+
+    async def delete_automatic_core_memory(self, memory_id: str, *, expected_revision: int) -> dict[str, Any]:
+        """Remove an empty automatic projection only if it has not been edited."""
+        return await self._run_recoverable_database_operation(
+            self._delete_automatic_core_memory_sync, memory_id, expected_revision,
+        )
+
+    def _delete_automatic_core_memory_sync(self, memory_id: str, expected_revision: int) -> dict[str, Any]:
+        with self._lock:
+            with self._transaction_sync():
+                row = self._conn.execute(
+                    "SELECT memory_type, source_plugin, metadata FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
+                if row is None:
+                    return {"ok": False, "code": "not_found"}
+                metadata = json_loads(row["metadata"], {})
+                revision = int(metadata.get("core_revision") or 0) if isinstance(metadata, dict) else 0
+                if (
+                    row["memory_type"] != "core_memory"
+                    or row["source_plugin"] != "memory_companion_core_auto"
+                    or revision != expected_revision
+                ):
+                    return {"ok": False, "code": "revision_conflict"}
+                self._delete_memory_cascade_sync([memory_id])
+                return {"ok": True}
 
     async def list_schedule_context_memories(
         self,
@@ -8351,6 +12375,8 @@ class MemoryStore:
                 """
             )
             params.extend([*profile_types, session_id, user_id, user_id, bot_id, bot_id, bot_id])
+        # This is the dedicated Companion schedule context path; Bot Personal
+        # records remain available here and are not part of ordinary recall.
         where = "lifecycle!='archived' AND review_status!='pending' AND (" + " OR ".join(clauses) + ")"
         if strict_session_only:
             if not session_id:
@@ -8372,7 +12398,7 @@ class MemoryStore:
                         ROW_NUMBER() OVER (
                             PARTITION BY memory_type
                             ORDER BY
-                                COALESCE(NULLIF(occurred_at, ''), NULLIF(updated_at, ''), created_at) DESC,
+                                {_memory_time_sql(include_updated=True)} DESC,
                                 importance DESC
                         ) AS fast_type_rank
                     FROM memories
@@ -8382,7 +12408,7 @@ class MemoryStore:
                 FROM ranked
                 WHERE fast_type_rank<=?
                 ORDER BY
-                    COALESCE(NULLIF(occurred_at, ''), NULLIF(updated_at, ''), created_at) DESC,
+                    {_memory_time_sql(include_updated=True)} DESC,
                     importance DESC
                 """,
                 [*params, per_type_limit],
@@ -8398,6 +12424,8 @@ class MemoryStore:
         group_id: str = "",
         limit: int = 600,
         include_pending: bool = False,
+        subject_person_id: str = "",
+        identity_assurance: str = "",
     ) -> list[MemoryRecord]:
         return await self._run_recoverable_database_operation(
             self._list_current_window_candidate_memories_sync,
@@ -8407,6 +12435,8 @@ class MemoryStore:
             group_id,
             limit,
             include_pending,
+            subject_person_id,
+            identity_assurance,
         )
 
     def _list_current_window_candidate_memories_sync(
@@ -8417,10 +12447,13 @@ class MemoryStore:
         group_id: str,
         limit: int,
         include_pending: bool,
+        subject_person_id: str = "",
+        identity_assurance: str = "",
     ) -> list[MemoryRecord]:
         with self._lock:
             rows = self._current_window_candidate_rows(
-                self._conn, scope, session_id, user_id, group_id, limit, include_pending
+                self._conn, scope, session_id, user_id, group_id, limit, include_pending,
+                subject_person_id, identity_assurance,
             )
         return [MemoryRecord.from_row(row) for row in rows]
 
@@ -8433,38 +12466,88 @@ class MemoryStore:
         group_id: str,
         limit: int,
         include_pending: bool,
+        subject_person_id: str = "",
+        identity_assurance: str = "",
     ) -> list[Any]:
         scope = clean_text(scope, 40).lower()
         session_id = clean_text(session_id, 200)
         user_id = clean_text(user_id, 120)
         group_id = clean_text(group_id, 120)
-        clauses: list[str] = []
-        params: list[Any] = []
+        subject_person_id, identity_assurance = normalize_explicit_person_binding(
+            subject_person_id,
+            identity_assurance,
+        )
+        branches: list[tuple[str, list[Any]]] = []
         if session_id:
-            clauses.append("session_id=?")
-            params.append(session_id)
+            branches.append(("session_id=?", [session_id]))
         if scope == "group" and group_id:
-            clauses.append("(scope='group' AND group_id=?)")
-            params.append(group_id)
+            branches.append(("scope='group' AND group_id=?", [group_id]))
         elif scope == "private" and user_id:
-            clauses.append("(scope='private' AND (subject_id=? OR object_id=?))")
-            params.extend([user_id, user_id])
-        if not clauses:
+            branches.append(("scope='private' AND subject_id=?", [user_id]))
+            branches.append(("scope='private' AND object_id=?", [user_id]))
+            if subject_person_id:
+                branches.append(
+                    (
+                        "scope='private' AND visibility='private_pair' "
+                        "AND subject_person_id=? AND identity_assurance='explicit_linked'",
+                        [subject_person_id],
+                    )
+                )
+        if not branches:
             return []
-        where = "lifecycle != 'archived' AND (" + " OR ".join(clauses) + ")"
+        bounded_limit = max(1, int(limit or 1))
+        base_where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()}"
         if not include_pending:
-            where += " AND review_status != 'pending'"
-        return conn.execute(
-            f"""
-            SELECT *
-            FROM memories
-            WHERE {where}
-            ORDER BY importance DESC,
-                     COALESCE(NULLIF(occurred_at, ''), NULLIF(updated_at, ''), created_at) DESC
-            LIMIT ?
-            """,
-            params + [max(1, int(limit or 1))],
-        ).fetchall()
+            base_where += " AND review_status != 'pending'"
+        time_sql = _memory_time_sql(include_updated=True)
+        order_by = f"importance DESC, {time_sql} DESC"
+        order_params: list[Any] = []
+        if subject_person_id:
+            order_by = (
+                "CASE WHEN subject_person_id=? AND identity_assurance='explicit_linked' "
+                "THEN 0 ELSE 1 END, " + order_by
+            )
+            order_params.append(subject_person_id)
+
+        by_id: dict[str, Any] = {}
+        non_empty_branches: list[list[Any]] = []
+        for branch_where, branch_params in branches:
+            rows = conn.execute(
+                f"""
+                SELECT *, ({time_sql}) AS _cw_sort_time
+                FROM memories
+                WHERE {base_where} AND {branch_where}
+                ORDER BY {order_by}
+                LIMIT ?
+                """,
+                [*branch_params, *order_params, bounded_limit],
+            ).fetchall()
+            if not rows:
+                continue
+            non_empty_branches.append(rows)
+            for row in rows:
+                row_id = str(row["id"])
+                if row_id not in by_id:
+                    by_id[row_id] = row
+        if not by_id:
+            return []
+        if len(non_empty_branches) == 1:
+            return non_empty_branches[0][:bounded_limit]
+        merged = list(by_id.values())
+        merged.sort(
+            key=lambda row: (
+                0
+                if (
+                    subject_person_id
+                    and row["subject_person_id"] == subject_person_id
+                    and row["identity_assurance"] == "explicit_linked"
+                )
+                else 1,
+                -float(row["importance"] if row["importance"] is not None else 0.0),
+                -float(row["_cw_sort_time"] if row["_cw_sort_time"] is not None else 0.0),
+            )
+        )
+        return merged[:bounded_limit]
 
     async def list_time_window_candidate_memories(
         self,
@@ -8504,7 +12587,7 @@ class MemoryStore:
         end = clean_text(end_at, 80)
         if not start or not end:
             return []
-        where = "lifecycle != 'archived'"
+        where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()}"
         params: list[Any] = [start, end, start, end, start, end]
         if not include_pending:
             where += " AND review_status != 'pending'"
@@ -8514,12 +12597,12 @@ class MemoryStore:
             FROM memories
             WHERE {where}
               AND (
-                (occurred_at >= ? AND occurred_at < ?)
-                OR (created_at >= ? AND created_at < ?)
-                OR (updated_at >= ? AND updated_at < ?)
+                (julianday(occurred_at) >= julianday(?) AND julianday(occurred_at) < julianday(?))
+                OR (julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?))
+                OR (julianday(updated_at) >= julianday(?) AND julianday(updated_at) < julianday(?))
               )
             ORDER BY
-                COALESCE(NULLIF(occurred_at, ''), NULLIF(updated_at, ''), created_at) DESC,
+                {_memory_time_sql(include_updated=True)} DESC,
                 importance DESC
             LIMIT ?
             """,
@@ -8563,6 +12646,158 @@ class MemoryStore:
             include_pending,
         )
 
+    def _cached_from_row_light(
+        self,
+        row: Any,
+        *,
+        revision: str = "",
+        copy: bool = True,
+    ) -> MemoryRecord:
+        """Parse a stored row via ``MemoryRecord.from_row_light`` with incremental memoization.
+
+        Candidate-bundle and vector-scan reads repeatedly deserialize thousands of
+        unchanged rows whose large ``metadata`` JSON dominates ``parse_ms``.
+        Entries are retained across ``retrieval_revision`` increments and verified
+        per row against ``(updated_at, raw_metadata, raw_tags)`` (plus scalar
+        non-counter columns when the revision changed or is empty).  Read-only
+        hot paths may pass ``copy=False`` when they never mutate ``metadata`` or
+        ``tags``; callers using the default ``copy=True`` receive shallow copies
+        so mutations never pollute the cache.
+        """
+        row_id = str(row_value(row, "id", "") or "")
+        if not row_id:
+            return MemoryRecord.from_row_light(row)
+
+        updated_at = row_value(row, "updated_at", "")
+        raw_metadata = row_value(row, "metadata", "{}")
+        raw_tags = row_value(row, "tags", "[]")
+        rev = str(revision or "")
+
+        lock = getattr(self, "_record_light_cache_lock", None)
+        if lock is None:
+            lock = self.__dict__.setdefault("_record_light_cache_lock", threading.Lock())
+
+        with lock:
+            cache = self.__dict__.get("_record_light_cache")
+            if cache is None:
+                cache = {}
+                self._record_light_cache = cache
+            entry = cache.get(row_id)
+            if (
+                entry is not None
+                and entry.updated_at == updated_at
+                and entry.raw_metadata == raw_metadata
+                and entry.raw_tags == raw_tags
+            ):
+                template_record = entry.template
+                if (rev and entry.revision == rev) or _row_scalar_fields_match(row, template_record):
+                    if rev and entry.revision != rev:
+                        entry.revision = rev
+                    reinforcement = float(row_value(row, "reinforcement_score", 0.0) or 0.0)
+                    injection_count = int(row_value(row, "injection_count", 0) or 0)
+                    last_injected_at = row_value(row, "last_injected_at", "")
+                    last_accessed_at = row_value(row, "last_accessed_at", "")
+                    access_count = int(row_value(row, "access_count", 0) or 0)
+                    if not copy:
+                        if (
+                            reinforcement == template_record.reinforcement_score
+                            and injection_count == template_record.injection_count
+                            and last_injected_at == template_record.last_injected_at
+                            and last_accessed_at == template_record.last_accessed_at
+                            and access_count == template_record.access_count
+                        ):
+                            return template_record
+                        return replace(
+                            template_record,
+                            reinforcement_score=reinforcement,
+                            injection_count=injection_count,
+                            last_injected_at=last_injected_at,
+                            last_accessed_at=last_accessed_at,
+                            access_count=access_count,
+                        )
+                    return replace(
+                        template_record,
+                        reinforcement_score=reinforcement,
+                        injection_count=injection_count,
+                        last_injected_at=last_injected_at,
+                        last_accessed_at=last_accessed_at,
+                        access_count=access_count,
+                        metadata=dict(template_record.metadata),
+                        tags=list(template_record.tags),
+                    )
+
+        rec = MemoryRecord.from_row_light(row)
+        template = replace(rec, metadata=dict(rec.metadata), tags=list(rec.tags)) if copy else rec
+        with lock:
+            cache = self.__dict__.get("_record_light_cache")
+            if cache is not None:
+                if row_id not in cache and len(cache) >= _RECORD_LIGHT_CACHE_MAX_ENTRIES:
+                    cache.pop(next(iter(cache)))
+                cache[row_id] = _RecordLightCacheEntry(
+                    updated_at,
+                    raw_metadata,
+                    raw_tags,
+                    template,
+                    rev,
+                )
+        return rec
+
+    def _cached_embedding_text_hash(
+        self,
+        memory: MemoryRecord,
+        *,
+        max_chars: int = 1200,
+        revision: str = "",
+    ) -> str:
+        """Return ``memory_embedding_text_hash`` memoized on the immutable row cache entry."""
+        try:
+            limit = max(200, int(max_chars or 1200))
+        except (TypeError, ValueError):
+            limit = 1200
+
+        row_id = memory.id
+        if not row_id:
+            return memory_embedding_text_hash(memory, max_chars=limit)
+
+        lock = getattr(self, "_record_light_cache_lock", None)
+        cache = self.__dict__.get("_record_light_cache")
+        rev = str(revision or "")
+
+        def _entry_matches(entry: _RecordLightCacheEntry) -> bool:
+            template = entry.template
+            if template is memory:
+                return True
+            return bool(
+                rev
+                and entry.revision == rev
+                and template.updated_at == memory.updated_at
+                and template.content == memory.content
+                and template.evidence == memory.evidence
+                and template.memory_type == memory.memory_type
+                and template.scope == memory.scope
+                and template.visibility == memory.visibility
+                and (template.tags is memory.tags or template.tags == memory.tags)
+                and (template.metadata is memory.metadata or template.metadata == memory.metadata)
+            )
+
+        if lock is not None and cache is not None:
+            with lock:
+                entry = cache.get(row_id)
+                if entry is not None and _entry_matches(entry) and entry.embedding_hashes is not None:
+                    cached_hash = entry.embedding_hashes.get(limit)
+                    if cached_hash is not None:
+                        return cached_hash
+
+        digest = memory_embedding_text_hash(memory, max_chars=limit)
+        if lock is not None and cache is not None:
+            with lock:
+                entry = cache.get(row_id)
+                if entry is not None and _entry_matches(entry):
+                    if entry.embedding_hashes is None:
+                        entry.embedding_hashes = {}
+                    entry.embedding_hashes[limit] = digest
+        return digest
+
     def _list_retrieval_candidate_bundle_sync(
         self,
         materialize_limit: int,
@@ -8579,6 +12814,13 @@ class MemoryStore:
         conn, lock = self._read_connection_for_bundle()
         with lock:
             lock_acquired_at = time.perf_counter()
+            try:
+                rev_row = conn.execute(
+                    "SELECT revision FROM retrieval_revision WHERE singleton=1"
+                ).fetchone()
+                bundle_revision = str(int(rev_row["revision"] or 0)) if rev_row else ""
+            except sqlite3.OperationalError:
+                bundle_revision = ""
             ranked_rows = self._materialized_candidate_rows(conn, materialize_limit, include_pending)
             current_window_rows = self._current_window_candidate_rows(
                 conn,
@@ -8588,6 +12830,8 @@ class MemoryStore:
                 clean_text(current_window.get("group_id", ""), 120),
                 int(current_window.get("limit", 0) or 0),
                 include_pending,
+                clean_text(current_window.get("subject_person_id", ""), 80),
+                clean_text(current_window.get("identity_assurance", ""), 40),
             )
             fts_rows = self._fts_candidate_rows(conn, fts_terms, fts_limit, include_pending)
             keyword_fallback_used = len(fts_rows) < max(0, int(keyword_fallback_min_fts or 0))
@@ -8602,12 +12846,22 @@ class MemoryStore:
                 time_rows = self._time_window_candidate_rows(conn, start_at, end_at, tw_limit, include_pending)
             queries_done_at = time.perf_counter()
         parsed = {
-            "ranked_candidates": [MemoryRecord.from_row_light(row) for row in ranked_rows],
-            "current_window_candidates": [MemoryRecord.from_row_light(row) for row in current_window_rows],
-            "fts_candidates": [MemoryRecord.from_row_light(row) for row in fts_rows],
-            "keyword_candidates": [MemoryRecord.from_row_light(row) for row in keyword_rows],
+            "ranked_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in ranked_rows
+            ],
+            "current_window_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in current_window_rows
+            ],
+            "fts_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in fts_rows
+            ],
+            "keyword_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in keyword_rows
+            ],
             "keyword_fallback_used": keyword_fallback_used,
-            "time_window_candidates": [MemoryRecord.from_row_light(row) for row in time_rows],
+            "time_window_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in time_rows
+            ],
         }
         parsed["_timing"] = {
             "lock_wait_ms": int((lock_acquired_at - bundle_started) * 1000),
@@ -8652,21 +12906,29 @@ class MemoryStore:
         query = self._fts_match_query(terms)
         if not query:
             return []
-        where = "m.lifecycle != 'archived'"
+        where = f"m.lifecycle != 'archived' AND {self._recallable_memory_sql('m')}"
         params: list[Any] = [query]
         if not include_pending:
             where += " AND m.review_status != 'pending'"
         try:
             return conn.execute(
                 f"""
+                WITH matched AS (
+                    SELECT m.rowid AS _rid,
+                           bm25(memory_fts) AS _rank,
+                           m.importance AS _imp,
+                           {_memory_time_sql('m')} AS _ts
+                    FROM memory_fts
+                    JOIN memories m ON m.id = memory_fts.memory_id
+                    WHERE memory_fts MATCH ?
+                      AND {where}
+                    ORDER BY _rank, _imp DESC, _ts DESC
+                    LIMIT ?
+                )
                 SELECT m.*
-                FROM memory_fts
-                JOIN memories m ON m.id = memory_fts.memory_id
-                WHERE memory_fts MATCH ?
-                  AND {where}
-                ORDER BY bm25(memory_fts), m.importance DESC,
-                         COALESCE(NULLIF(m.occurred_at, ''), m.created_at) DESC
-                LIMIT ?
+                FROM matched
+                JOIN memories m ON m.rowid = matched._rid
+                ORDER BY matched._rank, matched._imp DESC, matched._ts DESC
                 """,
                 params + [max(1, int(limit or 1))],
             ).fetchall()
@@ -8738,43 +13000,52 @@ class MemoryStore:
         if not cleaned_terms:
             return []
 
-        where = "lifecycle != 'archived'"
+        where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()}"
         params: list[Any] = []
         if not include_pending:
             where += " AND review_status != 'pending'"
 
+        # Short columns first, large 2.3KB ``metadata`` JSON last so matching rows
+        # short-circuit before scanning ``metadata``; two-phase CTE avoids
+        # sorting full 49-column rows inside SQLite's temp B-tree.
         columns = [
             "content",
-            "evidence",
-            "tags",
-            "metadata",
-            "subject_id",
             "subject_name",
-            "object_id",
             "object_name",
+            "tags",
+            "evidence",
+            "subject_id",
+            "object_id",
             "session_id",
             "group_id",
+            "metadata",
         ]
-        term_clauses: list[str] = []
-        for term in cleaned_terms:
-            like = self._like_pattern(term)
-            term_clauses.append(
-                "(" + " OR ".join(f"{column} LIKE ? ESCAPE '\\'" for column in columns) + ")"
+        likes = [self._like_pattern(term) for term in cleaned_terms]
+        col_clauses: list[str] = []
+        for column in columns:
+            col_clauses.append(
+                "(" + " OR ".join(f"{column} LIKE ? ESCAPE '\\'" for _ in likes) + ")"
             )
-            params.extend([like] * len(columns))
-        where += " AND (" + " OR ".join(term_clauses) + ")"
+            params.extend(likes)
+        where += " AND (" + " OR ".join(col_clauses) + ")"
 
         return conn.execute(
             f"""
-            SELECT *
-            FROM memories
-            WHERE {where}
-            ORDER BY
-                CASE WHEN session_id != '' THEN 0 ELSE 1 END,
-                importance DESC,
-                occurred_at DESC,
-                created_at DESC
-            LIMIT ?
+            WITH matched AS (
+                SELECT rowid AS _rid,
+                       CASE WHEN session_id != '' THEN 0 ELSE 1 END AS _s,
+                       importance AS _imp,
+                       occurred_at AS _occ,
+                       created_at AS _cre
+                FROM memories
+                WHERE {where}
+                ORDER BY _s, _imp DESC, _occ DESC, _cre DESC
+                LIMIT ?
+            )
+            SELECT m.*
+            FROM matched
+            JOIN memories m ON m.rowid = matched._rid
+            ORDER BY matched._s, matched._imp DESC, matched._occ DESC, matched._cre DESC
             """,
             params + [max(1, int(limit or 1))],
         ).fetchall()
@@ -8788,7 +13059,7 @@ class MemoryStore:
         return await self._run_recoverable_database_operation(self._recent_memories_sync, limit, include_pending)
 
     def _recent_memories_sync(self, limit: int, include_pending: bool) -> list[MemoryRecord]:
-        where = "1=1"
+        where = self._recallable_memory_sql()
         if not include_pending:
             where += " AND review_status != 'pending'"
         with self._lock:
@@ -8813,6 +13084,12 @@ class MemoryStore:
         session_id: str = "",
         group_id: str = "",
         entity_id: str = "",
+        memory_types: list[str] | tuple[str, ...] | None = None,
+        lifecycle_values: list[str] | tuple[str, ...] | None = None,
+        visibility_values: list[str] | tuple[str, ...] | None = None,
+        source_plugin_exclude: str = "",
+        owner_bot_id: str = "",
+        owner_bot_strict: bool = False,
     ) -> list[MemoryRecord]:
         return await self._run_recoverable_database_operation(
             self._list_memories_sync,
@@ -8828,6 +13105,12 @@ class MemoryStore:
             session_id,
             group_id,
             entity_id,
+            memory_types,
+            lifecycle_values,
+            visibility_values,
+            source_plugin_exclude,
+            owner_bot_id,
+            owner_bot_strict,
         )
 
     def _list_memories_sync(
@@ -8844,9 +13127,26 @@ class MemoryStore:
         session_id: str,
         group_id: str,
         entity_id: str,
+        memory_types: list[str] | tuple[str, ...] | None,
+        lifecycle_values: list[str] | tuple[str, ...] | None,
+        visibility_values: list[str] | tuple[str, ...] | None,
+        source_plugin_exclude: str,
+        owner_bot_id: str = "",
+        owner_bot_strict: bool = False,
     ) -> list[MemoryRecord]:
         params: list[Any] = []
         where = "1=1"
+        owner_bot = clean_text(owner_bot_id, 120)
+        if owner_bot_strict:
+            # 面板按 Bot 分块查看时要精确匹配：空串代表 2.5.0 之前的旧数据，
+            # 不能像召回那样把旧数据混进别的 Bot 的列表里。
+            bot_clause, bot_params = " AND owner_bot_id=?", [owner_bot]
+        else:
+            bot_clause, bot_params = self._bot_scope_clause("owner_bot_id", owner_bot)
+        if bot_clause:
+            # 有 bot_id 的行只归该 bot；'' 是旧数据，继续按公共兜底可读。
+            where += bot_clause
+            params.extend(bot_params)
         if not include_pending:
             where += " AND review_status != 'pending'"
         if query:
@@ -8857,19 +13157,37 @@ class MemoryStore:
                 " OR session_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\')"
             )
             params.extend([like] * 9)
-        if memory_type:
+        requested_types = [clean_text(value, 80) for value in (memory_types or ()) if clean_text(value, 80)]
+        if requested_types:
+            marks = ",".join("?" for _ in requested_types)
+            where += f" AND memory_type IN ({marks})"
+            params.extend(requested_types)
+        elif memory_type:
             where += " AND memory_type=?"
             params.append(clean_text(memory_type, 80))
         if scope:
             where += " AND scope=?"
             params.append(clean_text(scope, 40))
-        if visibility:
+        requested_visibilities = [clean_text(value, 40) for value in (visibility_values or ()) if clean_text(value, 40)]
+        if requested_visibilities:
+            marks = ",".join("?" for _ in requested_visibilities)
+            where += f" AND visibility IN ({marks})"
+            params.extend(requested_visibilities)
+        elif visibility:
             where += " AND visibility=?"
             params.append(clean_text(visibility, 40))
+        if source_plugin_exclude:
+            where += " AND source_plugin != ?"
+            params.append(clean_text(source_plugin_exclude, 120))
         if review_status:
             where += " AND review_status=?"
             params.append(clean_text(review_status, 40))
-        if lifecycle:
+        requested_lifecycles = [clean_text(value, 40) for value in (lifecycle_values or ()) if clean_text(value, 40)]
+        if requested_lifecycles:
+            marks = ",".join("?" for _ in requested_lifecycles)
+            where += f" AND lifecycle IN ({marks})"
+            params.extend(requested_lifecycles)
+        elif lifecycle:
             where += " AND lifecycle=?"
             params.append(clean_text(lifecycle, 40))
         if session_id:
@@ -8882,12 +13200,21 @@ class MemoryStore:
             entity = clean_text(entity_id, 120)
             where += " AND (subject_id=? OR object_id=? OR group_id=? OR session_id LIKE ? ESCAPE '\\')"
             params.extend([entity, entity, entity, self._like_pattern(entity)])
-        with self._lock:
-            rows = self._conn.execute(
+        # S1：这是列表/面板最热的纯读路径。走专用只读连接 + 自己的读锁，
+        # 不再和写事务抢同一把全局 RLock（WAL 下读写本来就可以并行）。
+        # 两种例外退回主连接，保证语义不变：
+        #   - read_only 库的主连接本身就是只读的；
+        #   - 主连接上有未提交事务时，只读连接看不到这些行，必须读主连接（读己之写）。
+        if self._read_only or self._conn.in_transaction:
+            conn, lock = self._conn, self._lock
+        else:
+            conn, lock = self._read_connection_for_bundle()
+        with lock:
+            rows = conn.execute(
                 f"""
                 SELECT * FROM memories
                 WHERE {where}
-                ORDER BY occurred_at DESC, created_at DESC
+                ORDER BY {_memory_time_sql()} DESC, created_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
                 params + [max(1, int(limit)), max(0, int(offset))],
@@ -8955,12 +13282,68 @@ class MemoryStore:
                 FROM memories
                 WHERE {' AND '.join(where)}
                 ORDER BY salience DESC, importance DESC,
-                         COALESCE(NULLIF(valid_from, ''), NULLIF(occurred_at, ''), created_at) DESC
+                         {_memory_time_sql(include_valid_from=True)} DESC
                 LIMIT ? OFFSET ?
                 """,
                 [*params, max(1, int(limit or 1)), max(0, int(offset or 0))],
             ).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
+
+    async def read_authorized_linked_memories(self, authorization, *, limit=8):
+        """Exact native sessions + bot + persona; one predicate for rows/counts.
+
+        The caller must validate the host lease before and after this await.
+        No aliases, identity rewriting, group expansion or fallback search.
+        """
+        return await self._run_recoverable_database_operation(
+            self._read_authorized_linked_memories_sync, authorization, limit)
+
+    def _read_authorized_linked_memories_sync(self, authorization, limit):
+        members = authorization.get("members", [])
+        persona = authorization.get("persona_id")
+        reader = authorization.get("reader_user_id")
+        if (authorization.get("schema") != "companion.linked-memory-read.v1"
+                or not isinstance(persona, str) or not persona or not reader
+                or not isinstance(members, list) or not 1 <= len(members) <= 16):
+            raise ValueError("invalid authorized memory scope")
+        from .linked_memory_scope import member_predicate
+        clauses, params = [], []
+        for member in members:
+            session = member["session_id"]
+            scope, target = parse_scope_from_session(session)
+            if (scope != "private" or not target or not member["native_account_id"]
+                    or not member["bot_id"] or not member["account_id"]
+                    or not session.startswith(member["platform"] + ":")):
+                raise ValueError("incomplete native private route")
+            clause, values = member_predicate(member, persona, reader)
+            clauses.append(clause)
+            params.extend(values)
+        validity, validity_params = validity_where_clause(valid_at=utc_now())
+        where = ("m.scope='private' AND m.visibility IN ('private_pair','shareable') "
+                 "AND m.review_status!='pending' AND m.lifecycle='stable_memory' "
+                 "AND (" + " OR ".join(clauses) + ") AND " + validity)
+        params.extend(validity_params)
+        safe_limit = max(0, min(20, int(limit)))
+        with self._lock:
+            revision = self._memory_revision_sync()
+            source_revision = self._source_revision_sync()
+            rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + where +
+                " ORDER BY m.occurred_at DESC, m.created_at DESC, m.id DESC LIMIT ?", [*params, safe_limit]).fetchall()
+            counts = self._conn.execute("SELECT m.memory_type,COUNT(*) AS n FROM memories m WHERE " +
+                where + " GROUP BY m.memory_type", params).fetchall()
+            if (self._memory_revision_sync() != revision or self._source_revision_sync() != source_revision):
+                raise RuntimeError("memory_summary_snapshot_changed")
+        records = [MemoryRecord.from_row(row) for row in rows]
+        provenance = {}
+        for record in records:
+            member = next(m for m in members if m["session_id"] == record.session_id)
+            identity = member.get("memory_identity", {})
+            provenance[record.id] = {"user_id": member["native_account_id"],
+                "owner_bot_id": identity.get("owner_bot_id", member["account_id"]),
+                "original_owner_bot_id": record.owner_bot_id}
+        return {"records": records, "provenance": provenance,
+                "type_counts": {row["memory_type"]: int(row["n"]) for row in counts},
+                "memory_revision": int(revision), "source_revision": source_revision}
 
     async def read_user_memory_summary_records(
         self,
@@ -9017,17 +13400,21 @@ class MemoryStore:
         if requested_session:
             session_clause = " AND session_id=?"
             params.append(requested_session)
+        validity_clause, validity_params = validity_where_clause(valid_at=utc_now())
+        params.extend(validity_params)
         where = (
             "scope='private' AND review_status!='pending' "
             "AND visibility IN ('private_pair', 'shareable') "
-            f"AND ({identity_clause}){session_clause}"
+            f"AND ({identity_clause}){session_clause} "
+            f"AND lifecycle!='archived' AND {validity_clause}"
         )
         with self._lock:
+            revision = int(self._memory_revision_sync())
             rows = self._conn.execute(
                 f"""
                 SELECT * FROM memories
                 WHERE {where}
-                ORDER BY occurred_at DESC, created_at DESC
+                ORDER BY {_memory_time_sql()} DESC, created_at DESC, id DESC
                 LIMIT ?
                 """,
                 [*params, safe_limit],
@@ -9040,6 +13427,10 @@ class MemoryStore:
                 f"SELECT memory_type, COUNT(*) AS count FROM memories WHERE {where} GROUP BY memory_type",
                 params,
             ).fetchall()
+            # Other MemoryStore instances may write through another connection.
+            # Do not pair old rows with a newer revision from a later read.
+            if int(self._memory_revision_sync()) != revision:
+                raise RuntimeError("memory_summary_snapshot_changed")
 
         records: list[MemoryRecord] = []
         for row in rows:
@@ -9060,6 +13451,7 @@ class MemoryStore:
             "records": records,
             "total": max(0, int(total_row["count"] or 0)) if total_row else 0,
             "type_counts": type_counts,
+            "memory_revision": revision,
         }
 
     @staticmethod
@@ -9071,11 +13463,24 @@ class MemoryStore:
         limit: int | None = 160,
         *,
         include_raw_events: bool = False,
+        include_archive: bool = False,
     ) -> list[dict[str, Any]]:
+        """Aggregate navigation buckets over recallable memories.
+
+        ``include_archive=False`` (the default) reads the
+        ``recallable_memories`` view, so storage-only ``bot_personal_bridge``
+        archive rows can never surface as ordinary private/group windows.
+        Callers that need the archive rows themselves (permission topology --
+        an admin has to be able to grant access to a window whose only rows are
+        archived) opt in explicitly.  Import targets deliberately do not: a
+        ``bot_personal:<digest>`` row is an internal synthetic session, not a
+        chat a user can import memories into.
+        """
         return await asyncio.to_thread(
             self._list_memory_buckets_sync,
             limit,
             include_raw_events,
+            include_archive,
         )
 
     async def preferred_private_session_id(self, user_id: str, bot_id: str = "") -> str:
@@ -9108,7 +13513,7 @@ class MemoryStore:
                     session_id,
                     SUM(CASE WHEN COALESCE(import_batch_id, '')='' THEN 1 ELSE 0 END) AS native_count,
                     COUNT(*) AS total_count,
-                    MAX(COALESCE(NULLIF(occurred_at, ''), created_at)) AS latest_at
+                    MAX({_memory_time_sql()}) AS latest_at
                 FROM memories
                 WHERE scope='private' AND session_id!=''
                   AND (subject_id=? OR object_id=? OR session_id LIKE ? ESCAPE '\\')
@@ -9129,10 +13534,12 @@ class MemoryStore:
         self,
         limit: int | None,
         include_raw_events: bool = False,
+        include_archive: bool = False,
     ) -> list[dict[str, Any]]:
+        source = "memories" if include_archive else self.RECALLABLE_MEMORY_VIEW
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 WITH normalized AS (
                     SELECT
                         scope,
@@ -9183,8 +13590,9 @@ class MemoryStore:
                             THEN 1
                             ELSE 0
                         END AS is_searchable,
-                        occurred_at
-                    FROM memories
+                        occurred_at,
+                        {_memory_time_sql()} AS sort_time
+                    FROM {source}
                     WHERE scope IN ('private', 'group')
                       AND review_status!='pending'
                 ), ranked AS (
@@ -9197,16 +13605,20 @@ class MemoryStore:
                                     WHEN is_searchable=1 THEN 0
                                     ELSE 1
                                 END ASC,
-                                occurred_at DESC,
+                                sort_time DESC,
                                 sample_session_id DESC
                         ) AS sample_rank,
                         ROW_NUMBER() OVER (
                             PARTITION BY scope, target_id, sample_bot_id
                             ORDER BY
                                 CASE WHEN target_name!='' THEN 0 ELSE 1 END ASC,
-                                occurred_at DESC,
+                                sort_time DESC,
                                 sample_session_id DESC
-                        ) AS name_rank
+                        ) AS name_rank,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY scope, target_id, sample_bot_id
+                            ORDER BY sort_time DESC, sample_session_id DESC
+                        ) AS latest_rank
                     FROM normalized
                     WHERE target_id!=''
                 )
@@ -9215,6 +13627,7 @@ class MemoryStore:
                     target_id,
                     MAX(CASE WHEN name_rank=1 THEN target_name ELSE '' END) AS target_name,
                     MAX(CASE WHEN name_rank=1 THEN occurred_at ELSE '' END) AS name_latest_at,
+                    MAX(CASE WHEN name_rank=1 THEN sort_time ELSE 0 END) AS name_latest_sort,
                     MAX(CASE WHEN sample_rank=1 THEN sample_session_id ELSE '' END) AS sample_session_id,
                     MAX(CASE WHEN sample_rank=1 THEN sample_group_id ELSE '' END) AS sample_group_id,
                     sample_bot_id,
@@ -9223,38 +13636,17 @@ class MemoryStore:
                     SUM(
                         is_searchable
                     ) AS searchable_count,
-                    MAX(
-                        CASE
-                            WHEN is_searchable=1 THEN occurred_at
-                            ELSE ''
-                        END
-                    ) AS active_latest_at,
-                    MAX(occurred_at) AS latest_at
+                    MAX(CASE WHEN sample_rank=1 AND is_searchable=1 THEN occurred_at ELSE '' END) AS active_latest_at,
+                    MAX(CASE WHEN is_searchable=1 THEN sort_time ELSE 0 END) AS active_latest_sort,
+                    MAX(CASE WHEN latest_rank=1 THEN occurred_at ELSE '' END) AS latest_at,
+                    MAX(sort_time) AS latest_sort
                 FROM ranked
                 GROUP BY scope, target_id, sample_bot_id
                 ORDER BY
                     scope ASC,
-                    CASE
-                        WHEN MAX(
-                            CASE
-                                WHEN is_searchable=1 THEN occurred_at
-                                ELSE ''
-                            END
-                        )!='' THEN 0
-                        ELSE 1
-                    END ASC,
-                    COALESCE(
-                        NULLIF(
-                            MAX(
-                                CASE
-                                    WHEN is_searchable=1 THEN occurred_at
-                                    ELSE ''
-                                END
-                            ),
-                            ''
-                        ),
-                        MAX(occurred_at)
-                    ) DESC
+                    CASE WHEN MAX(is_searchable)>0 THEN 0 ELSE 1 END ASC,
+                    MAX(CASE WHEN is_searchable=1 THEN sort_time ELSE 0 END) DESC,
+                    MAX(sort_time) DESC
                 """,
                 (1 if include_raw_events else 0,),
             ).fetchall()
@@ -9276,41 +13668,42 @@ class MemoryStore:
                     "searchable_count": int(bucket.get("searchable_count") or 0),
                     "active_latest_at": clean_text(bucket.get("active_latest_at"), 80),
                     "latest_at": clean_text(bucket.get("latest_at"), 80),
+                    "active_latest_sort": float(bucket.get("active_latest_sort") or 0),
+                    "latest_sort": float(bucket.get("latest_sort") or 0),
                 }
                 candidate_priority = (
                     bool(sample_context["active_latest_at"]),
-                    sample_context["active_latest_at"] or sample_context["latest_at"],
+                    sample_context["active_latest_sort"] or sample_context["latest_sort"],
                 )
                 current = merged.get(key)
                 if current is None:
                     bucket["target_id"] = target_id
                     bucket["sample_contexts"] = [sample_context]
                     bucket["_sample_has_active"] = candidate_priority[0]
-                    bucket["_sample_latest_at"] = candidate_priority[1]
+                    bucket["_sample_latest_sort"] = candidate_priority[1]
                     bucket["_name_latest_at"] = clean_text(bucket.get("name_latest_at"), 80)
+                    bucket["_name_latest_sort"] = float(bucket.get("name_latest_sort") or 0)
                     merged[key] = bucket
                     continue
                 current["memory_count"] = int(current.get("memory_count") or 0) + int(bucket.get("memory_count") or 0)
                 current["archived_count"] = int(current.get("archived_count") or 0) + int(bucket.get("archived_count") or 0)
                 current["searchable_count"] = int(current.get("searchable_count") or 0) + int(bucket.get("searchable_count") or 0)
-                current["active_latest_at"] = max(
-                    clean_text(current.get("active_latest_at"), 80),
-                    clean_text(bucket.get("active_latest_at"), 80),
-                )
-                current["latest_at"] = max(
-                    clean_text(current.get("latest_at"), 80),
-                    clean_text(bucket.get("latest_at"), 80),
-                )
+                if sample_context["active_latest_sort"] > float(current.get("active_latest_sort") or 0):
+                    current["active_latest_at"] = sample_context["active_latest_at"]
+                    current["active_latest_sort"] = sample_context["active_latest_sort"]
+                if sample_context["latest_sort"] > float(current.get("latest_sort") or 0):
+                    current["latest_at"] = sample_context["latest_at"]
+                    current["latest_sort"] = sample_context["latest_sort"]
                 current_priority = (
                     bool(current.get("_sample_has_active")),
-                    clean_text(current.get("_sample_latest_at"), 80),
+                    float(current.get("_sample_latest_sort") or 0),
                 )
                 if candidate_priority > current_priority:
                     current["sample_session_id"] = bucket.get("sample_session_id")
                     current["sample_group_id"] = bucket.get("sample_group_id")
                     current["sample_bot_id"] = bucket.get("sample_bot_id")
                     current["_sample_has_active"] = candidate_priority[0]
-                    current["_sample_latest_at"] = candidate_priority[1]
+                    current["_sample_latest_sort"] = candidate_priority[1]
                 contexts = current.setdefault("sample_contexts", [])
                 existing_context = next(
                     (
@@ -9325,54 +13718,57 @@ class MemoryStore:
                 else:
                     existing_priority = (
                         bool(clean_text(existing_context.get("active_latest_at"), 80)),
-                        clean_text(existing_context.get("active_latest_at"), 80)
-                        or clean_text(existing_context.get("latest_at"), 80),
+                        float(existing_context.get("active_latest_sort") or 0)
+                        or float(existing_context.get("latest_sort") or 0),
                     )
                     existing_context["memory_count"] = int(existing_context.get("memory_count") or 0) + sample_context["memory_count"]
                     existing_context["archived_count"] = int(existing_context.get("archived_count") or 0) + sample_context["archived_count"]
                     existing_context["searchable_count"] = int(existing_context.get("searchable_count") or 0) + sample_context["searchable_count"]
-                    existing_context["active_latest_at"] = max(
-                        clean_text(existing_context.get("active_latest_at"), 80),
-                        sample_context["active_latest_at"],
-                    )
-                    existing_context["latest_at"] = max(
-                        clean_text(existing_context.get("latest_at"), 80),
-                        sample_context["latest_at"],
-                    )
+                    if sample_context["active_latest_sort"] > float(existing_context.get("active_latest_sort") or 0):
+                        existing_context["active_latest_at"] = sample_context["active_latest_at"]
+                        existing_context["active_latest_sort"] = sample_context["active_latest_sort"]
+                    if sample_context["latest_sort"] > float(existing_context.get("latest_sort") or 0):
+                        existing_context["latest_at"] = sample_context["latest_at"]
+                        existing_context["latest_sort"] = sample_context["latest_sort"]
                     if candidate_priority > existing_priority:
                         existing_context["session_id"] = sample_context["session_id"]
                         existing_context["group_id"] = sample_context["group_id"]
                 candidate_name = clean_text(bucket.get("target_name"), 120)
                 candidate_name_at = clean_text(bucket.get("name_latest_at"), 80)
+                candidate_name_sort = float(bucket.get("name_latest_sort") or 0)
                 current_name = clean_text(current.get("target_name"), 120)
                 current_name_at = clean_text(current.get("_name_latest_at"), 80)
+                current_name_sort = float(current.get("_name_latest_sort") or 0)
                 if (
                     candidate_name
                     and candidate_name not in {target_id, clean_text(bucket.get("sample_session_id"), 200)}
-                    and (not current_name or candidate_name_at > current_name_at)
+                    and (not current_name or candidate_name_sort > current_name_sort)
                 ):
                     current["target_name"] = candidate_name
                     current["_name_latest_at"] = candidate_name_at
+                    current["_name_latest_sort"] = candidate_name_sort
             buckets = list(merged.values())
             for bucket in buckets:
                 contexts = bucket.get("sample_contexts") or []
                 contexts.sort(
                     key=lambda item: (
                         bool(clean_text(item.get("active_latest_at"), 80)),
-                        clean_text(item.get("active_latest_at"), 80)
-                        or clean_text(item.get("latest_at"), 80),
+                        float(item.get("active_latest_sort") or 0)
+                        or float(item.get("latest_sort") or 0),
                     ),
                     reverse=True,
                 )
                 bucket.pop("_sample_has_active", None)
-                bucket.pop("_sample_latest_at", None)
+                bucket.pop("_sample_latest_sort", None)
                 bucket.pop("_name_latest_at", None)
+                bucket.pop("_name_latest_sort", None)
                 bucket.pop("name_latest_at", None)
+                bucket.pop("name_latest_sort", None)
             buckets.sort(
                 key=lambda item: (
                     bool(int(item.get("searchable_count") or 0)),
-                    clean_text(item.get("active_latest_at"), 80)
-                    or clean_text(item.get("latest_at"), 80),
+                    float(item.get("active_latest_sort") or 0)
+                    or float(item.get("latest_sort") or 0),
                     clean_text(item.get("scope"), 40),
                     clean_text(item.get("target_id"), 160),
                 ),
@@ -9382,8 +13778,12 @@ class MemoryStore:
                 buckets = buckets[: max(1, int(limit))]
             for bucket in buckets:
                 bucket.pop("active_latest_at", None)
+                bucket.pop("active_latest_sort", None)
+                bucket.pop("latest_sort", None)
                 for context in bucket.get("sample_contexts") or []:
                     context.pop("active_latest_at", None)
+                    context.pop("active_latest_sort", None)
+                    context.pop("latest_sort", None)
                 bucket["target_name"] = self._resolve_bucket_target_name_sync(
                     clean_text(bucket.get("scope"), 40),
                     clean_text(bucket.get("target_id"), 160),
@@ -9539,8 +13939,8 @@ class MemoryStore:
         if effect:
             where += " AND effect=?"
             params.append(self._normalize_acl_effect(effect))
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT * FROM memory_acl_rules
                 WHERE {where}
@@ -9581,6 +13981,7 @@ class MemoryStore:
         effect: str,
         enabled: bool,
         note: str,
+        _commit: bool = True,
     ) -> dict[str, Any]:
         now = utc_now()
         owner_scope = clean_text(owner_scope, 40)
@@ -9622,7 +14023,8 @@ class MemoryStore:
                 """,
                 (owner_scope, owner_id, reader_scope, reader_id),
             ).fetchone()
-            self._conn.commit()
+            if _commit:
+                self._conn.commit()
         return self._acl_rule_from_row(row) if row else data
 
     async def delete_acl_rule(self, rule_id: str) -> bool:
@@ -9663,8 +14065,8 @@ class MemoryStore:
         return await asyncio.to_thread(self._list_acl_policies_sync)
 
     def _list_acl_policies_sync(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM memory_acl_policies").fetchall()
+        with self._read_conn_sync() as conn:
+            rows = conn.execute("SELECT * FROM memory_acl_policies").fetchall()
         return [self._acl_policy_from_row(row) for row in rows]
 
     async def upsert_acl_policy(
@@ -9693,8 +14095,9 @@ class MemoryStore:
         window_id: str,
         read_mode: str,
         share_mode: str,
-        capture_enabled: Any,
-        recall_enabled: Any,
+        capture_enabled: Any = _ACL_UNSET,
+        recall_enabled: Any = _ACL_UNSET,
+        _commit: bool = True,
     ) -> dict[str, Any]:
         window_scope = clean_text(window_scope, 40)
         window_id = clean_text(window_id, 160)
@@ -9745,11 +14148,19 @@ class MemoryStore:
                 "SELECT * FROM memory_acl_policies WHERE window_scope=? AND window_id=?",
                 (window_scope, window_id),
             ).fetchone()
-            self._conn.commit()
-            self._acl_feature_override_cache[(window_scope, window_id)] = (
-                next_capture,
-                next_recall,
-            )
+            if _commit:
+                self._conn.commit()
+                # Only a committed row may become the in-process authority; the
+                # transactional branch is staged until its writer commits.
+                self._publish_acl_projection_sync(
+                    (window_scope, window_id),
+                    (next_capture, next_recall),
+                )
+            else:
+                self._stage_acl_projection_sync(
+                    (window_scope, window_id),
+                    (next_capture, next_recall),
+                )
         return self._acl_policy_from_row(row) if row else data
 
     @staticmethod
@@ -9786,39 +14197,22 @@ class MemoryStore:
         return bool(value)
 
     def get_scope_feature_override_sync(self, scope: str, window_id: str) -> dict[str, bool | None]:
+        """Return the window override from the in-process ACL projection.
+
+        Synchronous callers (capture, recall and topology checks) run on the
+        event loop thread, so this must stay free of SQL I/O and of the store
+        write lock.  The projection is loaded once at startup, republished by
+        the write path after its commit, and reconciled in the background, so
+        a missing entry means the window genuinely has no stored policy.
+        """
         scope = clean_text(scope, 40)
         window_id = clean_text(window_id, 160)
         if scope not in {"private", "group"} or not window_id:
             return {"capture_enabled": None, "recall_enabled": None}
-        cache_key = (scope, window_id)
-        with self._lock:
-            cached = self._acl_feature_override_cache.get(cache_key)
-            if cached is not None:
-                capture_enabled, recall_enabled = cached
-                return {
-                    "capture_enabled": capture_enabled,
-                    "recall_enabled": recall_enabled,
-                }
-            try:
-                row = self._conn.execute(
-                    "SELECT capture_enabled, recall_enabled FROM memory_acl_policies "
-                    "WHERE window_scope=? AND window_id=?",
-                    (scope, window_id),
-                ).fetchone()
-            except sqlite3.OperationalError as exc:
-                if "no such column" not in str(exc).lower():
-                    raise
-                row = None
-            values = (
-                (None, None)
-                if not row
-                else (
-                    None if row["capture_enabled"] is None else bool(row["capture_enabled"]),
-                    None if row["recall_enabled"] is None else bool(row["recall_enabled"]),
-                )
-            )
-            self._acl_feature_override_cache[cache_key] = values
-        capture_enabled, recall_enabled = values
+        cached = self._acl_feature_override_cache.get((scope, window_id))
+        if cached is None:
+            return {"capture_enabled": None, "recall_enabled": None}
+        capture_enabled, recall_enabled = cached
         return {
             "capture_enabled": capture_enabled,
             "recall_enabled": recall_enabled,
@@ -9848,12 +14242,115 @@ class MemoryStore:
         if not ids:
             return {}
         placeholders = ",".join("?" for _ in ids)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM memories WHERE id IN ({placeholders})",
                 ids,
             ).fetchall()
         return {row["id"]: MemoryRecord.from_row(row) for row in rows}
+
+    async def update_memory_owner_bot(self, memory_id: str, owner_bot_id: str) -> bool:
+        """Update the Memory Atom owner and its mirrored metadata field."""
+        return await self._run_recoverable_database_operation(
+            self._update_memory_owner_bot_sync,
+            memory_id,
+            owner_bot_id,
+        )
+
+    def _update_memory_owner_bot_sync(self, memory_id: str, owner_bot_id: str) -> bool:
+        memory_id = clean_text(memory_id, 120)
+        owner_bot_id = clean_text(owner_bot_id, 120)
+        if not memory_id or not owner_bot_id or owner_bot_id.casefold() in {"self", "bot", "bot_self"}:
+            return False
+        with self._lock:
+            with self._transaction_sync():
+                row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
+                if not row:
+                    return False
+                metadata = json_loads(row["metadata"], {})
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                metadata["owner_bot_id"] = owner_bot_id
+                atom = self._memory_atom_record_for_row(
+                    row,
+                    metadata=json_dumps(metadata),
+                    owner_bot_id=owner_bot_id,
+                )
+                cur = self._conn.execute(
+                    """
+                    UPDATE memories
+                    SET owner_bot_id=?, metadata=?, canonical_key=?, content_fingerprint=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        owner_bot_id,
+                        json_dumps(metadata),
+                        atom.canonical_key,
+                        atom.content_fingerprint,
+                        utc_now(),
+                        memory_id,
+                    ),
+                )
+                refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
+                self._upsert_memory_fts_row(refreshed)
+                return cur.rowcount > 0
+
+    async def correct_user_memory(self, ctx, *, action="correct", memory_id="", expected_version="",
+                                  correction_id="", content="", profile_value="", profile_polarity="", trace_id=""):
+        return await self._run_recoverable_database_operation(
+            self._correct_user_memory_sync, ctx, action, memory_id, expected_version,
+            correction_id, content, profile_value, profile_polarity, trace_id,
+        )
+
+    def _correct_user_memory_sync(self, ctx, action, memory_id, expected_version,
+                                 correction_id, content, profile_value, profile_polarity, trace_id):
+        if action not in {"correct", "lookup"} or not correction_id or len(correction_id) > 120:
+            raise MemoryRevisionError("invalid_correction_request")
+        scope_ref = correction_scope(ctx)
+        request_hash = digest([memory_id, expected_version, content, profile_value, profile_polarity, ctx.message_id, ctx.message_text])
+        with self._lock, self._transaction_sync():
+            existing = self._conn.execute(
+                "SELECT * FROM memory_correction_receipts WHERE scope_ref=? AND correction_id=?",
+                (scope_ref, correction_id),
+            ).fetchone()
+            if existing:
+                if action != "lookup" and existing["request_hash"] != request_hash:
+                    raise MemoryRevisionError("idempotency_conflict")
+                return {**json_loads(existing["receipt"], {}), "deduplicated": True}
+            if action == "lookup":
+                return {"ok": False, "reason_code": "correction_receipt_missing"}
+            row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
+            old = MemoryRecord.from_row(row) if row else None
+            if old is None or not correction_owner(ctx, old):
+                raise MemoryRevisionError("memory_not_owned")
+            if memory_ref(old)["version"] != expected_version or not current_memory(old):
+                raise MemoryRevisionError("memory_revision_conflict")
+            correction_ref = "correction:" + digest([scope_ref, correction_id])
+            replacement = revised_memory(
+                old, ctx, content=content, profile_value=profile_value,
+                profile_polarity=profile_polarity,
+                correction_ref=correction_ref, new_id="mem_" + digest([scope_ref, correction_id])[:32],
+            )
+            old_ref = memory_ref(old)
+            old.validity_status, old.lifecycle, old.updated_at = "superseded", "archived", utc_now()
+            old.metadata = {**old.metadata, "superseded_by": replacement.id, "correction_ref": correction_ref}
+            if old.memory_type in self.PROFILE_MEMORY_TYPES:
+                old.metadata.update(profile_state="superseded", profile_status="superseded")
+            self._write_memory_record_sync(old)
+            if self._profile_single_value_domain_conflict_sync(replacement):
+                raise MemoryRevisionError("profile_revision_conflict")
+            self._write_memory_record_sync(replacement)
+            receipt = {
+                "ok": True, "status": "succeeded", "effect_state": "committed", "deduplicated": False,
+                "correction_id": correction_id, "correction_ref": correction_ref, "trace_id": trace_id,
+                "old_ref": old_ref, "new_ref": memory_ref(replacement), "committed_at": replacement.created_at,
+                "source_message_id": ctx.message_id,
+            }
+            self._conn.execute(
+                "INSERT INTO memory_correction_receipts(scope_ref, correction_id, request_hash, receipt) VALUES(?,?,?,?)",
+                (scope_ref, correction_id, request_hash, json_dumps(receipt)),
+            )
+            return receipt
 
     async def update_memory_payload(
         self,
@@ -10169,23 +14666,556 @@ class MemoryStore:
             self._conn.commit()
             return cur.rowcount > 0
 
-    async def delete_memory(self, memory_id: str) -> bool:
-        return await asyncio.to_thread(self._delete_memory_sync, memory_id)
+    async def delete_memory(self, memory_id: str, *, purge_sources: bool = False) -> bool:
+        return await self._run_recoverable_database_operation(
+            self._delete_memory_sync, memory_id, purge_sources=purge_sources
+        )
 
-    def _delete_memory_sync(self, memory_id: str) -> bool:
+    async def delete_memory_report(
+        self, memory_id: str, *, purge_sources: bool = True
+    ) -> dict[str, int]:
+        """删除一条记忆并返回各表清理明细（面板/命令用它说明「删干净了」）。"""
         memory_id = clean_text(memory_id, 120)
+        if not memory_id:
+            return {}
+        return await asyncio.to_thread(
+            self._delete_memory_report_sync, memory_id, purge_sources
+        )
+
+    def _delete_memory_report_sync(
+        self, memory_id: str, purge_sources: bool = True
+    ) -> dict[str, int]:
         with self._lock:
             with self._transaction_sync():
+                exists = self._conn.execute(
+                    "SELECT 1 FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
+                if exists is None:
+                    return {}
+                return self._delete_memory_cascade_sync(
+                    [memory_id], purge_sources=purge_sources
+                )
+
+    async def erase_person_data(
+        self, *, user_id: str, platform: str = "", bot_id: str = ""
+    ) -> dict[str, Any]:
+        """按人擦除（被遗忘权）：记忆、原话、人卡、分量、情绪、画像、注入日志一起清。"""
+        return await asyncio.to_thread(
+            self._erase_person_data_sync, user_id, platform, bot_id
+        )
+
+    @staticmethod
+    def _timeline_ids_in_metadata(value: Any) -> set[str]:
+        refs: set[str] = set()
+        if isinstance(value, dict):
+            for item in value.values():
+                refs.update(MemoryStore._timeline_ids_in_metadata(item))
+        elif isinstance(value, (list, tuple, set)):
+            for item in value:
+                refs.update(MemoryStore._timeline_ids_in_metadata(item))
+        elif isinstance(value, str):
+            ref = value.strip()
+            if ref.startswith("timeline:"):
+                ref = ref[len("timeline:"):]
+            if ref.startswith("tl_") and len(ref) <= 160:
+                refs.add(ref)
+        return refs
+
+    def _timeline_reference_memories_sync(
+        self, event_ids: set[str]
+    ) -> list[tuple[str, dict[str, Any]]]:
+        if not event_ids:
+            return []
+        matches: list[tuple[str, dict[str, Any]]] = []
+        # S5：先在 SQL 侧把「metadata 里根本没有 tl_ 引用」的行滤掉，只对可能的行
+        # 做 json 解析。老库/只读快照没有生成列时退回全表，行为不变。
+        if self._memory_timeline_ref_available_sync():
+            query = "SELECT id, metadata FROM memories WHERE has_timeline_ref = 1"
+        else:
+            query = "SELECT id, metadata FROM memories"
+        with self._lock:
+            rows = self._conn.execute(query).fetchall()
+        for row in rows:
+            metadata = json_loads(row["metadata"], {})
+            if not isinstance(metadata, dict):
+                continue
+            if event_ids.intersection(self._timeline_ids_in_metadata(metadata)):
+                matches.append((clean_text(row["id"], 120), metadata))
+        return matches
+
+    def _mark_timeline_sources_expired_sync(self, event_ids: list[str]) -> int:
+        targets = {
+            clean_text(value, 160)
+            for value in event_ids
+            if clean_text(value, 160).startswith("tl_")
+        }
+        if not targets:
+            return 0
+        changed = 0
+        now = utc_now()
+        with self._lock:
+            for memory_id, metadata in self._timeline_reference_memories_sync(targets):
+                previous = metadata.get("source_expired_event_ids")
+                expired = [
+                    clean_text(value, 160)
+                    for value in previous
+                    if clean_text(value, 160)
+                ] if isinstance(previous, list) else []
+                matching = targets.intersection(self._timeline_ids_in_metadata(metadata))
+                merged = list(dict.fromkeys([*expired, *sorted(matching)]))
+                if merged == expired:
+                    continue
+                metadata["source_expired_event_ids"] = merged
+                self._conn.execute(
+                    "UPDATE memories SET metadata=?, updated_at=? WHERE id=?",
+                    (json_dumps(metadata), now, memory_id),
+                )
+                changed += 1
+        return changed
+
+    def _delete_memories_referencing_timeline_ids_sync(self, event_ids: list[str]) -> int:
+        targets = {
+            clean_text(value, 160)
+            for value in event_ids
+            if clean_text(value, 160).startswith("tl_")
+        }
+        if not targets:
+            return 0
+        with self._lock:
+            memory_ids = [
+                memory_id
+                for memory_id, _metadata in self._timeline_reference_memories_sync(targets)
+            ]
+            for memory_id in memory_ids:
                 self._conn.execute("DELETE FROM review_queue WHERE memory_id=?", (memory_id,))
                 self._conn.execute("DELETE FROM memory_embeddings WHERE memory_id=?", (memory_id,))
                 self._conn.execute("DELETE FROM relationship_edges WHERE source_memory_id=?", (memory_id,))
                 self._conn.execute("DELETE FROM knowledge_edges WHERE source_memory_id=?", (memory_id,))
                 self._delete_memory_fts_row(memory_id)
-                cur = self._conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
-                return cur.rowcount > 0
+                self._conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
+        return len(memory_ids)
+
+    def _table_exists_sync(self, table: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", (table,)
+        ).fetchone()
+        return row is not None
+
+    def _scrub_knowledge_nodes_for_memories_sync(self, memory_ids: list[str]) -> dict[str, int]:
+        """P0-2：记忆删掉后，它在知识图谱里投影出的节点/边不能留下。
+
+        memory 节点的 label 就是记忆正文，person/topic/fact/cue 节点的 label 来自
+        这条记忆的抽取结果；只删边不删节点，等于把内容换个表继续留着。
+        被别的记忆共用的节点只在没有任何边再指向它时才删。
+        """
+        ids = [clean_text(value, 120) for value in memory_ids if clean_text(value, 120)]
+        counts = {"knowledge_edges": 0, "knowledge_nodes": 0}
+        if not ids:
+            return counts
+        candidates: set[str] = set()
+        owned_nodes: set[str] = set()
+        for chunk_start in range(0, len(ids), 400):
+            chunk = ids[chunk_start:chunk_start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in self._conn.execute(
+                f"SELECT source_node_id, target_node_id FROM knowledge_edges "
+                f"WHERE source_memory_id IN ({placeholders})",
+                chunk,
+            ).fetchall():
+                for node_id in (row["source_node_id"], row["target_node_id"]):
+                    node_id = clean_text(node_id, 120)
+                    if node_id:
+                        candidates.add(node_id)
+            for row in self._conn.execute(
+                f"""
+                SELECT id, json_extract(metadata, '$.memory_id') AS memory_id,
+                       json_extract(metadata, '$.source_memory_id') AS source_memory_id
+                FROM knowledge_nodes
+                WHERE json_valid(metadata)
+                  AND (json_extract(metadata, '$.memory_id') IN ({placeholders})
+                       OR json_extract(metadata, '$.source_memory_id') IN ({placeholders}))
+                """,
+                [*chunk, *chunk],
+            ).fetchall():
+                node_id = clean_text(row["id"], 120)
+                if not node_id:
+                    continue
+                if clean_text(row["memory_id"], 120) in ids:
+                    owned_nodes.add(node_id)
+                else:
+                    candidates.add(node_id)
+            counts["knowledge_edges"] += int(
+                self._conn.execute(
+                    f"DELETE FROM knowledge_edges WHERE source_memory_id IN ({placeholders})",
+                    chunk,
+                ).rowcount or 0
+            )
+        for node_id in owned_nodes:
+            counts["knowledge_edges"] += int(
+                self._conn.execute(
+                    "DELETE FROM knowledge_edges WHERE source_node_id=? OR target_node_id=?",
+                    (node_id, node_id),
+                ).rowcount or 0
+            )
+            counts["knowledge_nodes"] += int(
+                self._conn.execute("DELETE FROM knowledge_nodes WHERE id=?", (node_id,)).rowcount or 0
+            )
+        for node_id in candidates - owned_nodes:
+            used = self._conn.execute(
+                "SELECT 1 FROM knowledge_edges WHERE source_node_id=? OR target_node_id=? LIMIT 1",
+                (node_id, node_id),
+            ).fetchone()
+            if used is not None:
+                continue
+            counts["knowledge_nodes"] += int(
+                self._conn.execute("DELETE FROM knowledge_nodes WHERE id=?", (node_id,)).rowcount or 0
+            )
+        return counts
+
+    def _scrub_person_knowledge_nodes_sync(self, user_id: str, platform: str = "") -> dict[str, int]:
+        """P0-2：知识图谱里以这个人为标签的节点也要一起消失。
+
+        节点本身不存 user_id，只能靠 label 认人：先用 identities 里登记过的显示名
+        和别名收齐候选标签，再按 label 精确匹配，避免误删同名的人。
+        """
+        user_id = clean_text(user_id, 120)
+        platform = clean_text(platform, 40)
+        counts = {"knowledge_edges": 0, "knowledge_nodes": 0}
+        if not user_id:
+            return counts
+        labels: set[str] = {user_id}
+        if self._table_exists_sync("identities"):
+            where = "entity_kind='user' AND entity_id=?"
+            params: list[Any] = [user_id]
+            if platform:
+                where += " AND platform=?"
+                params.append(platform)
+            for row in self._conn.execute(
+                f"SELECT display_name, aliases FROM identities WHERE {where}", params
+            ).fetchall():
+                display_name = clean_text(row["display_name"], 160)
+                if display_name:
+                    labels.add(display_name)
+                raw_aliases = json_loads(row["aliases"], [])
+                if isinstance(raw_aliases, list):
+                    for alias in raw_aliases[:20]:
+                        alias = clean_text(alias, 160)
+                        if alias:
+                            labels.add(alias)
+        labels = {label for label in labels if len(label) >= 2}
+        if not labels or not self._table_exists_sync("knowledge_nodes"):
+            return counts
+        node_ids: set[str] = set()
+        for label in labels:
+            for row in self._conn.execute(
+                "SELECT id FROM knowledge_nodes "
+                "WHERE node_type IN ('person', 'bot', 'user', 'window') "
+                "AND lower(label)=lower(?)",
+                (label,),
+            ).fetchall():
+                node_ids.add(clean_text(row["id"], 120))
+            for row in self._conn.execute(
+                "SELECT id FROM knowledge_nodes WHERE node_type='window' "
+                "AND lower(label) LIKE lower(?)",
+                (f"%{label}%",),
+            ).fetchall():
+                node_ids.add(clean_text(row["id"], 120))
+        for node_id in node_ids:
+            if not node_id:
+                continue
+            counts["knowledge_edges"] += int(
+                self._conn.execute(
+                    "DELETE FROM knowledge_edges WHERE source_node_id=? OR target_node_id=?",
+                    (node_id, node_id),
+                ).rowcount or 0
+            )
+            counts["knowledge_nodes"] += int(
+                self._conn.execute("DELETE FROM knowledge_nodes WHERE id=?", (node_id,)).rowcount or 0
+            )
+        return counts
+
+    def _scrub_correction_receipts_sync(self, user_id: str, memory_ids: list[str]) -> int:
+        """P0-2：纠正回执里带着 old_ref/new_ref（记忆 id），擦除后不能留。"""
+        if not self._table_exists_sync("memory_correction_receipts"):
+            return 0
+        patterns = [clean_text(user_id, 120)]
+        patterns.extend(clean_text(value, 120) for value in memory_ids)
+        patterns = [value for value in dict.fromkeys(patterns) if len(value) >= 3]
+        if not patterns:
+            return 0
+        conditions = " OR ".join("scope_ref LIKE ? OR receipt LIKE ?" for _ in patterns)
+        params: list[Any] = []
+        for value in patterns:
+            params.extend([f"%{value}%", f"%{value}%"])
+        return int(
+            self._conn.execute(
+                f"DELETE FROM memory_correction_receipts WHERE {conditions}", params
+            ).rowcount or 0
+        )
+
+    def _scrub_memory_from_injection_logs_sync(self, memory_id: str) -> int:
+        """把已删除的记忆从注入日志的选中清单里摘掉；日志本身保留，审计记录不被伪造。"""
+        if not self._table_exists_sync("injection_logs"):
+            return 0
+        changed = 0
+        rows = self._conn.execute(
+            "SELECT id, selected_memory_ids FROM injection_logs WHERE selected_memory_ids LIKE ?",
+            (f"%{memory_id}%",),
+        ).fetchall()
+        for row in rows:
+            raw = json_loads(row["selected_memory_ids"], [])
+            if not isinstance(raw, list):
+                continue
+            kept = [item for item in raw if clean_text(item, 120) != memory_id]
+            if len(kept) == len(raw):
+                continue
+            self._conn.execute(
+                "UPDATE injection_logs SET selected_memory_ids=? WHERE id=?",
+                (json_dumps(kept), row["id"]),
+            )
+            changed += 1
+        return changed
+
+    def _delete_memory_cascade_sync(
+        self, memory_ids: list[str], *, purge_sources: bool = False
+    ) -> dict[str, int]:
+        """把一条记忆在所有表里的残留一起清掉。
+
+        P0-2：旧版只删 6 张表，timeline / injection_logs / portraits / person_weights
+        等还留着同一件事的痕迹，等于「删了但没被遗忘」。这里按引用关系逐表清理：
+        embeddings / fts / review_queue / 关系边 / 知识边 / 生活源监听 / 导入段引用 /
+        摘要批次引用 / 注入日志选中清单。purge_sources=True 时再清正文来源（timeline），
+        但只清「没有别的记忆还在引用、且没被摘要批次占用」的事件，避免摘要队列断链。
+        """
+        deleted: dict[str, int] = {}
+        ids = [clean_text(value, 120) for value in memory_ids if clean_text(value, 120)]
+        if not ids:
+            return deleted
+        timeline_ids: set[str] = set()
+        for chunk_start in range(0, len(ids), 400):
+            chunk = ids[chunk_start:chunk_start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in self._conn.execute(
+                f"SELECT id, metadata FROM memories WHERE id IN ({placeholders})", chunk
+            ).fetchall():
+                metadata = json_loads(row["metadata"], {})
+                if isinstance(metadata, dict):
+                    timeline_ids.update(self._timeline_ids_in_metadata(metadata))
+        self._delete_many_by_ids("review_queue", "memory_id", ids, deleted)
+        self._delete_many_by_ids("memory_embeddings", "memory_id", ids, deleted)
+        self._delete_many_by_ids("relationship_edges", "source_memory_id", ids, deleted)
+        for table, count in self._scrub_knowledge_nodes_for_memories_sync(ids).items():
+            deleted[table] = deleted.get(table, 0) + count
+        if self._table_exists_sync("life_source_watches"):
+            self._delete_many_by_ids("life_source_watches", "memory_id", ids, deleted)
+        if self._table_exists_sync("chat_import_segments"):
+            for chunk_start in range(0, len(ids), 400):
+                chunk = ids[chunk_start:chunk_start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"UPDATE chat_import_segments SET summary_memory_id='' "
+                    f"WHERE summary_memory_id IN ({placeholders})",
+                    chunk,
+                )
+        if self._table_exists_sync("summary_batches"):
+            for chunk_start in range(0, len(ids), 400):
+                chunk = ids[chunk_start:chunk_start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"UPDATE summary_batches SET memory_id='' WHERE memory_id IN ({placeholders})",
+                    chunk,
+                )
+        for memory_id in ids:
+            self._delete_memory_fts_row(memory_id)
+            self._scrub_memory_from_injection_logs_sync(memory_id)
+        if purge_sources and timeline_ids:
+            skipped = 0
+            for timeline_id in sorted(timeline_ids):
+                if self._table_exists_sync("summary_batch_events"):
+                    busy = self._conn.execute(
+                        "SELECT 1 FROM summary_batch_events WHERE event_id=? LIMIT 1",
+                        (timeline_id,),
+                    ).fetchone()
+                    if busy is not None:
+                        skipped += 1
+                        continue
+                if self._timeline_reference_memories_sync({timeline_id}):
+                    skipped += 1
+                    continue
+                self._delete_many_by_ids("timeline", "id", [timeline_id], deleted)
+            deleted["timeline_skipped"] = deleted.get("timeline_skipped", 0) + skipped
+        self._delete_many_by_ids("memories", "id", ids, deleted)
+        return deleted
+
+    def _delete_memory_sync(self, memory_id: str, *, purge_sources: bool = False) -> bool:
+        memory_id = clean_text(memory_id, 120)
+        if not memory_id:
+            return False
+        with self._lock:
+            with self._transaction_sync():
+                exists = self._conn.execute(
+                    "SELECT 1 FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
+                if exists is None:
+                    return False
+                self._delete_memory_cascade_sync([memory_id], purge_sources=purge_sources)
+                return True
+
+    def _erase_person_data_sync(
+        self, user_id: str, platform: str = "", bot_id: str = ""
+    ) -> dict[str, Any]:
+        """按人擦除：把某个人在这台 bot 上的全部痕迹清掉（被遗忘权）。"""
+        user_id = clean_text(user_id, 120)
+        platform = clean_text(platform, 40)
+        bot_id = clean_text(bot_id, 120)
+        if not user_id:
+            return {"ok": False, "code": "user_required", "deleted": {}}
+        deleted: dict[str, int] = {}
+        with self._lock:
+            with self._transaction_sync():
+                clauses = [
+                    "(subject_kind='user' AND subject_id=?) OR (object_kind='user' AND object_id=?)"
+                ]
+                params: list[Any] = [user_id, user_id]
+                if platform:
+                    clauses.append("platform=?")
+                    params.append(platform)
+                if bot_id:
+                    clauses.append("owner_bot_id=?")
+                    params.append(bot_id)
+                memory_where = " AND ".join(f"({clause})" for clause in clauses)
+                memory_ids = [
+                    row["id"]
+                    for row in self._conn.execute(
+                        f"SELECT id FROM memories WHERE {memory_where}", params
+                    ).fetchall()
+                ]
+                deleted.update(
+                    self._delete_memory_cascade_sync(memory_ids, purge_sources=True)
+                )
+                for table, count in self._scrub_person_knowledge_nodes_sync(
+                    user_id, platform
+                ).items():
+                    deleted[table] = deleted.get(table, 0) + count
+                receipts_removed = self._scrub_correction_receipts_sync(
+                    user_id, memory_ids
+                )
+                if receipts_removed:
+                    deleted["memory_correction_receipts"] = (
+                        deleted.get("memory_correction_receipts", 0) + receipts_removed
+                    )
+                timeline_where = "(subject_id=? OR object_id=?)"
+                timeline_params: list[Any] = [user_id, user_id]
+                timeline_ids = [
+                    row["id"]
+                    for row in self._conn.execute(
+                        f"SELECT id FROM timeline WHERE {timeline_where}", timeline_params
+                    ).fetchall()
+                ]
+                for chunk_start in range(0, len(timeline_ids), 400):
+                    chunk = timeline_ids[chunk_start:chunk_start + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    if self._table_exists_sync("summary_batch_events"):
+                        self._conn.execute(
+                            f"DELETE FROM summary_batch_events WHERE event_id IN ({placeholders})",
+                            chunk,
+                        )
+                self._delete_many_by_ids("timeline", "id", timeline_ids, deleted)
+                identity_params: list[Any] = [user_id]
+                identity_where = "entity_kind='user' AND entity_id=?"
+                if platform:
+                    identity_where += " AND platform=?"
+                    identity_params.append(platform)
+                deleted["identities"] = self._delete_where(
+                    "identities", identity_where, identity_params
+                )
+                weight_params: list[Any] = [user_id]
+                weight_where = "user_id=?"
+                if platform:
+                    weight_where += " AND platform=?"
+                    weight_params.append(platform)
+                if bot_id:
+                    weight_where += " AND bot_id=?"
+                    weight_params.append(bot_id)
+                deleted["person_weights"] = self._delete_where(
+                    "person_weights", weight_where, weight_params
+                )
+                if self._table_exists_sync("message_source_tombstones"):
+                    deleted["message_source_tombstones"] = self._delete_where(
+                        "message_source_tombstones", "subject_id=?", [user_id]
+                    )
+                if self._table_exists_sync("chat_import_batches"):
+                    deleted["chat_import_batches"] = self._delete_where(
+                        "chat_import_batches", "user_id=?", [user_id]
+                    )
+                if self._table_exists_sync("emotion_events"):
+                    event_rows = self._conn.execute(
+                        "SELECT event_id FROM emotion_events "
+                        "WHERE actor_ref LIKE ? OR target_ref LIKE ? OR quoted_target_ref LIKE ?",
+                        (f"%{user_id}%", f"%{user_id}%", f"%{user_id}%"),
+                    ).fetchall()
+                    event_ids = [row["event_id"] for row in event_rows]
+                    if event_ids:
+                        self._delete_many_by_ids(
+                            "emotion_event_deliveries", "event_id", event_ids, deleted
+                        )
+                        self._delete_many_by_ids(
+                            "emotion_events", "event_id", event_ids, deleted
+                        )
+                portrait_tables = (
+                    "portrait_people",
+                    "portrait_facts",
+                    "portrait_evidence",
+                    "portrait_daily_runs",
+                    "portrait_learning_queue",
+                    "portrait_suppressions",
+                    "portrait_scope_capabilities",
+                )
+                candidate_ids = {
+                    user_id,
+                    f"{platform}:{user_id}" if platform else user_id,
+                    f"user:{platform}:{user_id}" if platform else user_id,
+                }
+                for table in portrait_tables:
+                    if not self._table_exists_sync(table):
+                        continue
+                    placeholders = ",".join("?" for _ in candidate_ids)
+                    cur = self._conn.execute(
+                        f"DELETE FROM {table} WHERE person_id IN ({placeholders})",
+                        list(candidate_ids),
+                    )
+                    deleted[table] = deleted.get(table, 0) + int(cur.rowcount or 0)
+                if self._table_exists_sync("injection_logs"):
+                    # P0-2：只按 session_id LIKE 会漏掉（也会误伤）别人——
+                    # 先按 user_id 精确删；老数据没有 user_id（''）时再退回 session 匹配。
+                    columns = {
+                        row["name"]
+                        for row in self._conn.execute(
+                            "PRAGMA table_info(injection_logs)"
+                        ).fetchall()
+                    }
+                    if "user_id" in columns:
+                        cur = self._conn.execute(
+                            "DELETE FROM injection_logs "
+                            "WHERE (user_id<>'' AND user_id=?) OR session_id LIKE ?",
+                            (user_id, f"%{user_id}%"),
+                        )
+                    else:  # pragma: no cover - 老库没有迁移列时的兜底
+                        cur = self._conn.execute(
+                            "DELETE FROM injection_logs WHERE session_id LIKE ?",
+                            (f"%{user_id}%",),
+                        )
+                    deleted["injection_logs"] = deleted.get("injection_logs", 0) + int(
+                        cur.rowcount or 0
+                    )
+                self._embedding_candidate_cache.clear()
+                self._embedding_candidate_cache_revision = ""
+        return {"ok": True, "user_id": user_id, "platform": platform, "bot_id": bot_id, "deleted": deleted}
 
     async def update_review_status(self, memory_id: str, status: str) -> bool:
-        return await asyncio.to_thread(self._update_review_status_sync, memory_id, status)
+        return await self._run_recoverable_database_operation(
+            self._update_review_status_sync, memory_id, status
+        )
 
     def _update_review_status_sync(self, memory_id: str, status: str) -> bool:
         memory_id = clean_text(memory_id, 120)
@@ -10452,7 +15482,9 @@ class MemoryStore:
             return cur.rowcount > 0
 
     async def update_memory_visibility(self, memory_id: str, visibility: str) -> bool:
-        return await asyncio.to_thread(self._update_memory_visibility_sync, memory_id, visibility)
+        return await self._run_recoverable_database_operation(
+            self._update_memory_visibility_sync, memory_id, visibility
+        )
 
     def _update_memory_visibility_sync(self, memory_id: str, visibility: str) -> bool:
         memory_id = clean_text(memory_id, 120)
@@ -10480,7 +15512,9 @@ class MemoryStore:
                 return cur.rowcount > 0
 
     async def update_memory_lifecycle(self, memory_id: str, lifecycle: str) -> bool:
-        return await asyncio.to_thread(self._update_memory_lifecycle_sync, memory_id, lifecycle)
+        return await self._run_recoverable_database_operation(
+            self._update_memory_lifecycle_sync, memory_id, lifecycle
+        )
 
     def _update_memory_lifecycle_sync(self, memory_id: str, lifecycle: str) -> bool:
         lifecycle = clean_text(lifecycle, 40)
@@ -10501,21 +15535,41 @@ class MemoryStore:
         return await asyncio.to_thread(self._maintenance_repair_sync)
 
     def _maintenance_repair_sync(self) -> dict[str, Any]:
+        with self._lock, self._transaction_sync():
+            manual_fixed = self._normalize_legacy_manual_visibility_sync()
+            internal_bot_self_fixed = self._normalize_internal_bot_self_scopes_sync()
+            utterance_fixed_cur = self._conn.execute(
+                """
+                UPDATE memories
+                SET reality_level='observed_utterance', updated_at=?
+                WHERE memory_type='conversation_event' AND reality_level='real_user_fact'
+                """,
+                (utc_now(),),
+            )
+            utterance_fixed = int(utterance_fixed_cur.rowcount or 0)
+
+        fingerprint_fixed = 0
+        batch_size = max(1, int(self.MAINTENANCE_REPAIR_BATCH_SIZE))
         with self._lock:
-            with self._transaction_sync():
-                manual_fixed = self._normalize_legacy_manual_visibility_sync()
-                internal_bot_self_fixed = self._normalize_internal_bot_self_scopes_sync()
-                utterance_fixed_cur = self._conn.execute(
-                    """
-                    UPDATE memories
-                    SET reality_level='observed_utterance', updated_at=?
-                    WHERE memory_type='conversation_event' AND reality_level='real_user_fact'
-                    """,
-                    (utc_now(),),
+            marker = self._conn.execute(
+                "SELECT value FROM schema_metadata WHERE key='maintenance_fingerprint_repair_version'"
+            ).fetchone()
+        full_fingerprint_audit = (
+            marker is None
+            or clean_text(marker["value"], 40) != self.MAINTENANCE_FINGERPRINT_REPAIR_VERSION
+        )
+        last_rowid = 0
+        while True:
+            with self._lock, self._transaction_sync():
+                fingerprint_filter = "" if full_fingerprint_audit else (
+                    " AND (content_fingerprint='' OR COALESCE(merged_count, 0)<1)"
                 )
-                all_rows = self._conn.execute("SELECT * FROM memories").fetchall()
-                fingerprint_fixed = 0
-                for row in all_rows:
+                rows = self._conn.execute(
+                    "SELECT rowid AS _repair_rowid, * FROM memories "
+                    f"WHERE rowid>?{fingerprint_filter} ORDER BY rowid LIMIT ?",
+                    (last_rowid, batch_size),
+                ).fetchall()
+                for row in rows:
                     record = MemoryRecord.from_row(row)
                     old_fingerprint = record.content_fingerprint
                     record.content_fingerprint = ""
@@ -10526,60 +15580,93 @@ class MemoryStore:
                             (record.content_fingerprint, utc_now(), record.id),
                         )
                         fingerprint_fixed += 1
+                if rows:
+                    last_rowid = int(rows[-1]["_repair_rowid"])
+            if len(rows) < batch_size:
+                break
+            time.sleep(0)
 
-                duplicates = self._conn.execute(
+        with self._lock, self._transaction_sync():
+            duplicates = self._conn.execute(
+                """
+                SELECT content_fingerprint, COUNT(*) AS count
+                FROM memories
+                WHERE content_fingerprint!='' AND lifecycle!='archived'
+                GROUP BY content_fingerprint
+                HAVING count > 1
+                """
+            ).fetchall()
+            merged = 0
+            for dup in duplicates:
+                rows = self._conn.execute(
                     """
-                    SELECT content_fingerprint, COUNT(*) AS count
+                    SELECT id, importance, confidence, merged_count, created_at
                     FROM memories
-                    WHERE content_fingerprint!='' AND lifecycle!='archived'
-                    GROUP BY content_fingerprint
-                    HAVING count > 1
-                    """
+                    WHERE content_fingerprint=? AND lifecycle!='archived'
+                    ORDER BY merged_count DESC, importance DESC, created_at ASC
+                    """,
+                    (dup["content_fingerprint"],),
                 ).fetchall()
-                merged = 0
-                for dup in duplicates:
-                    rows = self._conn.execute(
+                keep = rows[0]
+                for row in rows[1:]:
+                    self._conn.execute(
                         """
-                        SELECT id, importance, confidence, merged_count, created_at
-                        FROM memories
-                        WHERE content_fingerprint=? AND lifecycle!='archived'
-                        ORDER BY merged_count DESC, importance DESC, created_at ASC
+                        UPDATE memories
+                        SET lifecycle='archived', validity_status='archived', supersedes_id=?, updated_at=?
+                        WHERE id=?
                         """,
-                        (dup["content_fingerprint"],),
-                    ).fetchall()
-                    keep = rows[0]
-                    for row in rows[1:]:
+                        (keep["id"], utc_now(), row["id"]),
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE memories
+                        SET importance=max(importance, ?),
+                            confidence=max(confidence, ?),
+                            merged_count=COALESCE(merged_count, 1) + COALESCE(?, 1),
+                            updated_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            row["importance"],
+                            row["confidence"],
+                            row["merged_count"],
+                            utc_now(),
+                            keep["id"],
+                        ),
+                    )
+                    if self._fts_enabled:
                         self._conn.execute(
-                            """
-                            UPDATE memories
-                            SET lifecycle='archived', validity_status='archived', supersedes_id=?, updated_at=?
-                            WHERE id=?
-                            """,
-                            (keep["id"], utc_now(), row["id"]),
+                            "DELETE FROM memory_fts WHERE memory_id=?",
+                            (row["id"],),
                         )
-                        self._conn.execute(
-                            """
-                            UPDATE memories
-                            SET importance=max(importance, ?),
-                                confidence=max(confidence, ?),
-                                merged_count=COALESCE(merged_count, 1) + COALESCE(?, 1),
-                                updated_at=?
-                            WHERE id=?
-                            """,
-                            (
-                                row["importance"],
-                                row["confidence"],
-                                row["merged_count"],
-                                utc_now(),
-                                keep["id"],
-                            ),
-                        )
-                        merged += 1
-                fts_rebuilt = self._rebuild_memory_fts_sync() if self._fts_enabled else 0
+                    merged += 1
+            if full_fingerprint_audit:
+                self._conn.execute(
+                    """
+                    INSERT INTO schema_metadata(key,value,updated_at)
+                    VALUES('maintenance_fingerprint_repair_version',?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (self.MAINTENANCE_FINGERPRINT_REPAIR_VERSION, utc_now()),
+                )
+            # Fingerprint fixes do not affect FTS text, and archived duplicates
+            # are removed from the index above. Rebuild only if the searchable
+            # row count still differs from the index.
+            fts_rebuild_needed = False
+            if self._fts_enabled:
+                recallable_count = int(
+                    self._conn.execute(
+                        f"SELECT COUNT(*) FROM memories WHERE {self._recallable_memory_sql()}"
+                    ).fetchone()[0]
+                    or 0
+                )
+                fts_count = int(self._conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()[0] or 0)
+                fts_rebuild_needed = recallable_count != fts_count
+            fts_rebuilt = self._rebuild_memory_fts_sync() if self._fts_enabled and fts_rebuild_needed else 0
         return {
             "manual_visibility_fixed": manual_fixed,
             "internal_bot_self_scope_fixed": internal_bot_self_fixed,
-            "utterance_reality_fixed": int(utterance_fixed_cur.rowcount or 0),
+            "utterance_reality_fixed": utterance_fixed,
             "fingerprint_fixed": fingerprint_fixed,
             "duplicates_archived": merged,
             "fts_rebuilt": fts_rebuilt,
@@ -10591,13 +15678,13 @@ class MemoryStore:
     def _list_decay_candidate_pool_sync(self, limit: int) -> list[MemoryRecord]:
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT *
                 FROM memories
-                WHERE lifecycle='stable_memory'
-                  AND review_status!='pending'
+                WHERE (lifecycle='stable_memory' AND review_status!='pending')
+                   OR (lifecycle='short_term_candidate' AND review_status='pending')
                 ORDER BY
-                    COALESCE(NULLIF(occurred_at, ''), created_at) ASC,
+                    {_memory_time_sql()} ASC,
                     created_at ASC
                 LIMIT ?
                 """,
@@ -10605,10 +15692,16 @@ class MemoryStore:
             ).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
-    async def archive_raw_events_older_than(self, cutoff_at: str, limit: int = 1000) -> int:
-        return await asyncio.to_thread(self._archive_raw_events_older_than_sync, cutoff_at, limit)
+    async def archive_raw_events_older_than(
+        self, cutoff_at: str, limit: int = 1000, *, protect_imprint: bool = True
+    ) -> int:
+        return await asyncio.to_thread(
+            self._archive_raw_events_older_than_sync, cutoff_at, limit, protect_imprint
+        )
 
-    def _archive_raw_events_older_than_sync(self, cutoff_at: str, limit: int) -> int:
+    def _archive_raw_events_older_than_sync(
+        self, cutoff_at: str, limit: int, protect_imprint: bool = True
+    ) -> int:
         cutoff_at = clean_text(cutoff_at, 80)
         if not cutoff_at:
             return 0
@@ -10617,11 +15710,12 @@ class MemoryStore:
             with self._transaction_sync():
                 rows = self._conn.execute(
                     """
-                    SELECT id, metadata
+                    SELECT id, metadata, tags, durability
                     FROM memories
                     WHERE lifecycle='raw_event'
-                      AND COALESCE(NULLIF(occurred_at, ''), created_at) < ?
-                    ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) ASC
+                      AND COALESCE(durability, 'normal') NOT IN ('pinned', 'durable')
+                      AND COALESCE(julianday(NULLIF(occurred_at, '')), julianday(NULLIF(created_at, '')), 0) < julianday(?)
+                    ORDER BY COALESCE(julianday(NULLIF(occurred_at, '')), julianday(NULLIF(created_at, '')), 0) ASC
                     LIMIT ?
                     """,
                     (cutoff_at, max(1, int(limit or 1))),
@@ -10631,6 +15725,14 @@ class MemoryStore:
                     metadata = json_loads(row["metadata"], {})
                     if not isinstance(metadata, dict):
                         metadata = {}
+                    tags = json_loads(row["tags"], [])
+                    if protect_imprint and is_protected_from_retention(
+                        durability=row["durability"],
+                        tags=tags if isinstance(tags, list) else [],
+                        metadata=metadata,
+                    ):
+                        # 刻骨的、要紧的、她指定要留的，到这里就绕开。
+                        continue
                     metadata["retention_archived"] = {
                         "reason": "raw_event_retention",
                         "cutoff_at": cutoff_at,
@@ -10650,27 +15752,136 @@ class MemoryStore:
                     archived += int(cur.rowcount or 0)
         return archived
 
+    async def archive_expired_pending_candidates(self, cutoff_at: str, limit: int = 1000) -> int:
+        return await asyncio.to_thread(self._archive_expired_pending_candidates_sync, cutoff_at, limit)
+
+    def _archive_expired_pending_candidates_sync(self, cutoff_at: str, limit: int) -> int:
+        cutoff_at = clean_text(cutoff_at, 80)
+        if not cutoff_at:
+            return 0
+        now = utc_now()
+        with self._lock, self._transaction_sync():
+            rows = self._conn.execute(
+                """
+                SELECT id, metadata, tags, durability
+                FROM memories
+                WHERE lifecycle='short_term_candidate'
+                  AND review_status='pending'
+                  AND COALESCE(julianday(NULLIF(valid_to, '')), julianday(NULLIF(created_at, '')), 0) < julianday(?)
+                ORDER BY COALESCE(julianday(NULLIF(valid_to, '')), julianday(NULLIF(created_at, '')), 0) ASC
+                LIMIT ?
+                """,
+                (cutoff_at, max(1, int(limit or 1))),
+            ).fetchall()
+            archived = 0
+            for row in rows:
+                tags = json_loads(row["tags"], [])
+                tags = {clean_text(tag, 80).casefold() for tag in tags} if isinstance(tags, list) else set()
+                if row["durability"] == "pinned" or tags & {"manual", "protected", "keep", "no_decay"}:
+                    continue
+                metadata = json_loads(row["metadata"], {})
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                metadata["pending_review_archived"] = {
+                    "reason": "review_retention_expired",
+                    "cutoff_at": cutoff_at,
+                    "archived_at": now,
+                }
+                cur = self._conn.execute(
+                    """
+                    UPDATE memories
+                    SET lifecycle='archived', validity_status='archived', review_status='expired',
+                        metadata=?, updated_at=?
+                    WHERE id=? AND lifecycle='short_term_candidate' AND review_status='pending'
+                    """,
+                    (json_dumps(metadata), now, row["id"]),
+                )
+                if cur.rowcount:
+                    self._conn.execute(
+                        "UPDATE review_queue SET status='expired', updated_at=? WHERE memory_id=? AND status='pending'",
+                        (now, row["id"]),
+                    )
+                    archived += 1
+        return archived
+
     async def prune_retained_rows(
         self,
         *,
         summarized_timeline_cutoff: str = "",
+        unsummarized_timeline_cutoff: str = "",
         injection_log_cutoff: str = "",
         limit: int = 2000,
     ) -> dict[str, int]:
         return await asyncio.to_thread(
             self._prune_retained_rows_sync,
             summarized_timeline_cutoff,
+            unsummarized_timeline_cutoff,
             injection_log_cutoff,
             limit,
         )
 
+    async def unsummarized_timeline_backlog(self) -> dict[str, Any]:
+        """Report how much raw history never became a memory, and how old it is."""
+        def read():
+            with self._lock:
+                row = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS total,
+                           MIN(COALESCE(NULLIF(occurred_at, ''), created_at)) AS oldest
+                    FROM timeline
+                    WHERE summarized_at=''
+                    """
+                ).fetchone()
+                frozen = self._conn.execute(
+                    """
+                    SELECT COUNT(*) FROM timeline t
+                    JOIN summary_batch_events e ON e.event_id=t.id
+                    JOIN summary_batches b ON b.id=e.batch_id
+                    WHERE t.summarized_at='' AND b.state='quarantined'
+                    """
+                ).fetchone()
+            return {
+                "unsummarized_events": int((row["total"] if row else 0) or 0),
+                "oldest_unsummarized_at": clean_text(row["oldest"] if row else "", 80),
+                "quarantined_frozen_events": int((frozen[0] if frozen else 0) or 0),
+            }
+
+        return await asyncio.to_thread(read)
+
+    async def list_summary_backlog_sessions(self, *, limit: int = 5) -> list[dict[str, Any]]:
+        """Sessions whose raw timeline never became memory, oldest backlog first."""
+
+        def read():
+            with self._read_conn_sync() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT session_id,
+                           COALESCE(MAX(scope), '') AS scope,
+                           COALESCE(MAX(bot_id), '') AS bot_id,
+                           COUNT(*) AS pending_events,
+                           MIN(COALESCE(NULLIF(occurred_at, ''), created_at)) AS oldest
+                    FROM timeline
+                    WHERE summarized_at=''
+                      AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id)
+                    GROUP BY session_id
+                    ORDER BY oldest
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit or 1)),),
+                ).fetchall()
+                return [dict(row) for row in rows]
+
+        return await asyncio.to_thread(read)
+
     def _prune_retained_rows_sync(
         self,
         summarized_timeline_cutoff: str,
+        unsummarized_timeline_cutoff: str,
         injection_log_cutoff: str,
         limit: int,
     ) -> dict[str, int]:
         summarized_timeline_cutoff = clean_text(summarized_timeline_cutoff, 80)
+        unsummarized_timeline_cutoff = clean_text(unsummarized_timeline_cutoff, 80)
         injection_log_cutoff = clean_text(injection_log_cutoff, 80)
         safe_limit = max(1, int(limit or 1))
         deleted = {"timeline": 0, "injection_logs": 0}
@@ -10683,17 +15894,37 @@ class MemoryStore:
                         FROM timeline
                         WHERE summarized_at!=''
                           AND retention_class!='historical_archive'
-                          AND COALESCE(NULLIF(occurred_at, ''), created_at) < ?
-                        ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) ASC
+                          AND COALESCE(julianday(NULLIF(occurred_at, '')),julianday(NULLIF(created_at, '')),0) < julianday(?)
+                        ORDER BY COALESCE(julianday(NULLIF(occurred_at, '')),julianday(NULLIF(created_at, '')),0) ASC
                         LIMIT ?
                         """,
                         (summarized_timeline_cutoff, safe_limit),
                     ).fetchall()
                     ids = [row["id"] for row in rows]
                     if ids:
+                        self._mark_timeline_sources_expired_sync(ids)
                         result: dict[str, int] = {}
                         self._delete_many_by_ids("timeline", "id", ids, result)
                         deleted["timeline"] = result.get("timeline", 0)
+                if unsummarized_timeline_cutoff:
+                    rows = self._conn.execute(
+                        """
+                        SELECT id
+                        FROM timeline
+                        WHERE summarized_at=''
+                          AND retention_class!='historical_archive'
+                          AND COALESCE(NULLIF(occurred_at, ''), created_at) < ?
+                          AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id)
+                        ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) ASC
+                        LIMIT ?
+                        """,
+                        (unsummarized_timeline_cutoff, safe_limit),
+                    ).fetchall()
+                    ids = [row["id"] for row in rows]
+                    if ids:
+                        result: dict[str, int] = {}
+                        self._delete_many_by_ids("timeline", "id", ids, result)
+                        deleted["timeline"] = deleted.get("timeline", 0) + result.get("timeline", 0)
                 if injection_log_cutoff:
                     rows = self._conn.execute(
                         """
@@ -10710,7 +15941,93 @@ class MemoryStore:
                         result = {}
                         self._delete_many_by_ids("injection_logs", "id", ids, result)
                         deleted["injection_logs"] = result.get("injection_logs", 0)
+                try:
+                    self._conn.execute(
+                        """
+                        DELETE FROM vector_corpus_changes
+                        WHERE seq <= (
+                            SELECT COALESCE(MAX(seq), 0) - 8192
+                            FROM vector_corpus_changes
+                        )
+                        """
+                    )
+                except sqlite3.OperationalError:
+                    pass
         return deleted
+
+    async def archive_stale_pending_memories(self, cutoff_at: str, limit: int = 500) -> int:
+        """冷归档没人审的候选（P0-5：真正的工作丢给线程，别冻住事件循环）。"""
+        return await asyncio.to_thread(
+            self._run_with_database_recovery_sync,
+            self._archive_stale_pending_memories_sync,
+            cutoff_at,
+            limit,
+        )
+
+    def _archive_stale_pending_memories_sync(self, cutoff_at: str, limit: int = 500) -> int:
+        """Cold-archive review candidates nobody looked at within the window.
+
+        A pending candidate is excluded from every recall query and, before this,
+        from the decay pool as well, so a batch that could not be validated used
+        to hang in ``short_term_candidate``/``pending`` forever. Archiving keeps
+        it recoverable while letting the review queue drain.
+        """
+        cutoff_at = clean_text(cutoff_at, 80)
+        if not cutoff_at:
+            return 0
+        safe_limit = max(1, int(limit or 1))
+        with self._lock:
+            with self._transaction_sync():
+                rows = self._conn.execute(
+                    """
+                    SELECT id
+                    FROM memories
+                    WHERE review_status='pending'
+                      AND lifecycle='short_term_candidate'
+                      AND COALESCE(NULLIF(occurred_at, ''), created_at) < ?
+                    ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) ASC
+                    LIMIT ?
+                    """,
+                    (cutoff_at, safe_limit),
+                ).fetchall()
+                if not rows:
+                    return 0
+                ids = [row["id"] for row in rows]
+                now = utc_now()
+                archived = 0
+                for memory_id in ids:
+                    metadata_row = self._conn.execute(
+                        "SELECT metadata FROM memories WHERE id=?", (memory_id,)
+                    ).fetchone()
+                    metadata = json_loads(metadata_row["metadata"], {}) if metadata_row else {}
+                    metadata = metadata if isinstance(metadata, dict) else {}
+                    metadata["pending_review_expired"] = {
+                        "archived_at": now,
+                        "cutoff": cutoff_at,
+                    }
+                    cur = self._conn.execute(
+                        """
+                        UPDATE memories
+                        SET lifecycle='archived',
+                            validity_status='archived',
+                            metadata=?,
+                            updated_at=?
+                        WHERE id=? AND lifecycle!='archived'
+                        """,
+                        (json_dumps(metadata), now, memory_id),
+                    )
+                    archived += int(cur.rowcount or 0)
+                    self._conn.execute(
+                        "DELETE FROM memory_embeddings WHERE memory_id=?", (memory_id,)
+                    )
+                    self._conn.execute(
+                        "UPDATE review_queue SET status='superseded', updated_at=? "
+                        "WHERE memory_id=? AND status='pending'",
+                        (now, memory_id),
+                    )
+                self._embedding_candidate_cache.clear()
+                self._embedding_candidate_cache_revision = ""
+        return archived
 
     async def archive_memories(
         self,
@@ -10839,6 +16156,7 @@ class MemoryStore:
         if not memory_id or not provider_id or not text_hash or not values:
             return
         now = utc_now()
+        packed = _pack_embedding_vector(values)
         with self._lock:
             self._conn.execute(
                 """
@@ -10858,13 +16176,220 @@ class MemoryStore:
                     provider_id,
                     text_hash,
                     len(values),
-                    json_dumps(values),
+                    packed,
                     now,
                     now,
                     memory_id,
                 ),
             )
             self._conn.commit()
+
+    async def search_memory_embeddings(self, **kwargs: Any) -> Any:
+        from .vector_search import search_embeddings_sync
+
+        cancelled = threading.Event()
+        try:
+            return await self._run_recoverable_database_operation(
+                lambda: search_embeddings_sync(self, **kwargs, cancelled=cancelled),
+            )
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def _spawn_vector_warmup_task(
+        self,
+        warmup_key: tuple,
+        coro_factory: Callable[[threading.Event], Any],
+    ) -> bool:
+        """Register and start one single-flight vector warmup task if not closing."""
+        if self._closing or self._closed:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        cancel_event = threading.Event()
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            with self._vector_warmup_lock:
+                current = self._vector_warmup_tasks.get(warmup_key)
+                if current is not None and current[0] is done_task:
+                    self._vector_warmup_tasks.pop(warmup_key, None)
+
+        with self._vector_warmup_lock:
+            if self._closing or self._closed:
+                return False
+            existing = self._vector_warmup_tasks.get(warmup_key)
+            if existing is not None and not existing[0].done():
+                return False
+            task = loop.create_task(coro_factory(cancel_event))
+            self._vector_warmup_tasks[warmup_key] = (task, cancel_event)
+            task.add_done_callback(_cleanup)
+        return True
+
+    def schedule_vector_snapshot_warmup(
+        self,
+        *,
+        warmup_key: tuple,
+        provider_id: str,
+        query: list[float],
+        expected_revision: str,
+        authorization_key: tuple,
+        eligible: Callable[[MemoryRecord], bool],
+        include_pending: bool,
+        top_k: int,
+        threshold: float,
+        batch_size: int,
+        max_text_chars: int,
+        selection_time: float,
+    ) -> bool:
+        """Schedule a detached single-flight vector snapshot build after a cold-miss cancel."""
+        if self._closing or self._closed or not query:
+            return False
+
+        cache_key = (
+            provider_id,
+            len(query),
+            bool(include_pending),
+            max_text_chars,
+            authorization_key,
+        )
+        if self._vector_search_lock.acquire(blocking=False):
+            try:
+                cached = self._vector_search_cache.get(cache_key)
+                if (
+                    cached is not None
+                    and cached.revision == expected_revision
+                    and cached.valid_until > selection_time
+                ):
+                    return False
+            finally:
+                self._vector_search_lock.release()
+
+        query_copy = list(query)
+        safe_top_k = max(1, int(top_k or 1))
+
+        async def _run_warmup(cancel_event: threading.Event) -> None:
+            from .vector_search import search_embeddings_sync
+
+            try:
+                await self._run_recoverable_database_operation(
+                    lambda: search_embeddings_sync(
+                        self,
+                        provider_id=provider_id,
+                        query=query_copy,
+                        expected_revision=expected_revision,
+                        authorization_key=authorization_key,
+                        eligible=eligible,
+                        include_pending=include_pending,
+                        top_k=safe_top_k,
+                        threshold=threshold,
+                        batch_size=batch_size,
+                        max_text_chars=max_text_chars,
+                        selection_time=selection_time,
+                        cancelled=cancel_event,
+                    )
+                )
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "[MemoryStore] vector snapshot warmup failed: %s",
+                    exc,
+                )
+
+        return self._spawn_vector_warmup_task(warmup_key, _run_warmup)
+
+    async def prewarm_vector_corpus(
+        self,
+        *,
+        provider_id: str = "",
+        dimension: int = 0,
+        include_pending: bool = False,
+        batch_size: int = 1200,
+        max_text_chars: int = 1200,
+        cancelled: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Warm ``_record_light_cache`` and the shared ``VectorCorpus`` off-loop."""
+        cancel_event = cancelled if cancelled is not None else threading.Event()
+        try:
+            return await self._run_recoverable_database_operation(
+                self._prewarm_vector_corpus_sync,
+                provider_id,
+                dimension,
+                include_pending,
+                batch_size,
+                max_text_chars,
+                cancel_event,
+            )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
+
+    def _prewarm_vector_corpus_sync(
+        self,
+        provider_id: str,
+        dimension: int,
+        include_pending: bool,
+        batch_size: int,
+        max_text_chars: int,
+        cancelled: threading.Event,
+    ) -> dict[str, Any]:
+        from .vector_search import prewarm_vector_corpus_sync
+
+        return prewarm_vector_corpus_sync(
+            self,
+            provider_id=clean_text(provider_id, 160),
+            dimension=max(0, int(dimension or 0)),
+            include_pending=bool(include_pending),
+            batch_size=max(1, int(batch_size or 1200)),
+            max_text_chars=max(200, int(max_text_chars or 1200)),
+            cancelled=cancelled,
+        )
+
+    def schedule_startup_vector_corpus_warmup(
+        self,
+        *,
+        provider_id: str = "",
+        dimension: int = 0,
+        include_pending: bool = False,
+        batch_size: int = 1200,
+        max_text_chars: int = 1200,
+        settle_seconds: float = 0.5,
+    ) -> bool:
+        """Schedule a non-blocking, cancellable background prewarm for the shared corpus."""
+        norm_provider = clean_text(provider_id, 160)
+        norm_max_chars = max(200, int(max_text_chars or 1200))
+        norm_batch = max(1, int(batch_size or 1200))
+        norm_dim = max(0, int(dimension or 0))
+        delay = max(0.0, float(settle_seconds or 0.0))
+        warmup_key = ("__startup_corpus__", norm_provider, bool(include_pending), norm_max_chars)
+
+        async def _run_corpus_warmup(cancel_event: threading.Event) -> None:
+            try:
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                if cancel_event.is_set() or self._closing or self._closed:
+                    return
+                await self.prewarm_vector_corpus(
+                    provider_id=norm_provider,
+                    dimension=norm_dim,
+                    include_pending=bool(include_pending),
+                    batch_size=norm_batch,
+                    max_text_chars=norm_max_chars,
+                    cancelled=cancel_event,
+                )
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "[MemoryStore] startup vector corpus warmup skipped/failed: %s",
+                    exc,
+                )
+
+        return self._spawn_vector_warmup_task(warmup_key, _run_corpus_warmup)
 
     async def list_embedding_candidate_rows(
         self,
@@ -10899,7 +16424,7 @@ class MemoryStore:
             cached = self._embedding_candidate_cache.get(cache_key)
             if cached is not None:
                 return deepcopy(cached)
-        where = "m.lifecycle != 'archived' AND e.provider_id=?"
+        where = f"m.lifecycle != 'archived' AND {self._recallable_memory_sql('m')} AND e.provider_id=?"
         params: list[Any] = [provider_id]
         if not include_pending:
             where += " AND m.review_status != 'pending'"
@@ -10913,23 +16438,16 @@ class MemoryStore:
                 FROM memory_embeddings e
                 JOIN memories m ON m.id=e.memory_id
                 WHERE {where}
-                ORDER BY m.importance DESC, COALESCE(NULLIF(m.occurred_at, ''), m.created_at) DESC
+                ORDER BY m.importance DESC, {_memory_time_sql('m')} DESC
                 LIMIT ?
                 """,
                 params + [safe_limit],
             ).fetchall()
         result: list[tuple[MemoryRecord, list[float], str]] = []
         for row in rows:
-            payload = json_loads(row["embedding_vector"], [])
-            if not isinstance(payload, list):
-                continue
-            vector: list[float] = []
-            for item in payload:
-                try:
-                    vector.append(float(item))
-                except Exception:
-                    vector = []
-                    break
+            vector = _normalize_embedding_vector_values(
+                _unpack_embedding_vector(row["embedding_vector"])
+            )
             if not vector:
                 continue
             result.append((MemoryRecord.from_row(row), vector, clean_text(row["embedding_text_hash"], 80)))
@@ -11002,7 +16520,7 @@ class MemoryStore:
         provider_id = clean_text(provider_id, 160)
         if not provider_id:
             return [], 0, True
-        where = "m.lifecycle != 'archived'"
+        where = f"m.lifecycle != 'archived' AND {self._recallable_memory_sql('m')}"
         params: list[Any] = [provider_id]
         if not include_pending:
             where += " AND m.review_status != 'pending'"
@@ -11021,7 +16539,7 @@ class MemoryStore:
                 LEFT JOIN memory_embeddings e
                   ON e.memory_id=m.id AND e.provider_id=?
                 WHERE {where}
-                  ORDER BY m.importance DESC, COALESCE(NULLIF(m.occurred_at, ''), m.created_at) DESC
+                  ORDER BY m.importance DESC, {_memory_time_sql('m')} DESC
                   LIMIT ?
                   OFFSET ?
                 """,
@@ -11044,6 +16562,54 @@ class MemoryStore:
         exhausted = processed >= len(rows) and len(rows) < scan_limit
         return result, next_offset, exhausted
 
+    async def fade_memories(self, updates: list[dict[str, Any]]) -> int:
+        """把一批记忆「淡化」一档：只降 salience、记下淡到第几步，不删行。"""
+
+        return await asyncio.to_thread(self._fade_memories_sync, updates)
+
+    def _fade_memories_sync(self, updates: list[dict[str, Any]]) -> int:
+        items: list[dict[str, Any]] = []
+        for item in updates or []:
+            if not isinstance(item, dict):
+                continue
+            memory_id = clean_text(item.get("id"), 120)
+            if not memory_id:
+                continue
+            items.append(item)
+        if not items:
+            return 0
+        timestamp = utc_now()
+        with self._lock:
+            with self._transaction_sync():
+                for item in items:
+                    memory_id = clean_text(item.get("id"), 120)
+                    row = self._conn.execute(
+                        "SELECT importance, salience, metadata FROM memories WHERE id=?",
+                        (memory_id,),
+                    ).fetchone()
+                    if not row:
+                        continue
+                    try:
+                        salience = float(item.get("salience"))
+                    except (TypeError, ValueError):
+                        salience = 0.0
+                    salience = max(0.0, min(1.0, salience))
+                    metadata = json_loads(row["metadata"], {})
+                    if not isinstance(metadata, dict):
+                        metadata = {}
+                    metadata["fade_level"] = max(0, int(item.get("fade_level") or 0))
+                    metadata["faded_at"] = timestamp
+                    self._conn.execute(
+                        """
+                        UPDATE memories
+                        SET salience=?, metadata=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (salience, json_dumps(metadata), timestamp, memory_id),
+                    )
+            self._conn.commit()
+        return len(items)
+
     async def mark_accessed(self, memory_ids: list[str]) -> None:
         await asyncio.to_thread(self._mark_accessed_sync, memory_ids)
 
@@ -11057,7 +16623,9 @@ class MemoryStore:
             self._conn.execute(
                 f"""
                 UPDATE memories
-                SET access_count = access_count + 1, last_accessed_at = ?
+                SET access_count = access_count + 1,
+                    last_accessed_at = ?,
+                    reinforcement_score = min(1.0, reinforcement_score + 0.01)
                 WHERE id IN ({placeholders})
                 """,
                 [now] + ids,
@@ -11087,10 +16655,12 @@ class MemoryStore:
                 UPDATE memories
                 SET injection_count = injection_count + 1,
                     last_injected_at = ?,
+                    last_accessed_at = ?,
+                    access_count = access_count + 1,
                     reinforcement_score = min(1.0, reinforcement_score + 0.025)
                 WHERE id IN ({placeholders})
                 """,
-                [timestamp, *ids],
+                [timestamp, timestamp, *ids],
             )
             self._conn.commit()
         return max(0, int(cur.rowcount or 0))
@@ -11102,10 +16672,27 @@ class MemoryStore:
         return await self._run_recoverable_database_operation(self._memory_revision_sync)
 
     def _memory_revision_sync(self) -> str:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
                 "SELECT revision FROM retrieval_revision WHERE singleton=1"
             ).fetchone()
+        if not row:
+            return "0"
+        return str(int(row["revision"] or 0))
+
+    async def acl_revision(self) -> str:
+        return await self._run_recoverable_database_operation(self._acl_revision_sync)
+
+    def _acl_revision_sync(self) -> str:
+        with self._read_conn_sync() as conn:
+            try:
+                row = conn.execute(
+                    "SELECT revision FROM acl_revision WHERE singleton=1"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                row = conn.execute(
+                    "SELECT revision FROM retrieval_revision WHERE singleton=1"
+                ).fetchone()
         if not row:
             return "0"
         return str(int(row["revision"] or 0))
@@ -11128,6 +16715,16 @@ class MemoryStore:
             by_scope = {
                 row["scope"]: row["count"]
                 for row in self._conn.execute("SELECT scope, COUNT(*) AS count FROM memories GROUP BY scope").fetchall()
+            }
+            # Rows owned by a different Bot are invisible to recall by design, so
+            # an owner that drifted (a redeployed adapter, a second platform) used
+            # to look like missing memory. Surface the split next to the counts.
+            by_owner_bot = {
+                row["owner"] or "<empty>": row["count"]
+                for row in self._conn.execute(
+                    "SELECT owner_bot_id AS owner, COUNT(*) AS count FROM memories "
+                    "GROUP BY owner_bot_id ORDER BY count DESC LIMIT 20"
+                ).fetchall()
             }
         current_wal_files = self._database_file_snapshot()
         last_wal_health = dict(self._last_wal_health)
@@ -11153,12 +16750,14 @@ class MemoryStore:
             "injection_logs": injection_logs,
             "acl_rules": acl_rules,
             "by_scope": by_scope,
+            "by_owner_bot": by_owner_bot,
             "wal": {
                 **last_wal_health,
                 **current_wal_files,
                 "current_files": current_wal_files,
                 "last_health_check": last_wal_health,
                 "last_database_error": dict(self._last_database_error),
+                "last_recovery_failure": dict(self._last_recovery_failure),
                 "database_recovery_attempts": self._database_recovery_attempts,
                 "database_recovery_successes": self._database_recovery_successes,
             },
@@ -11190,6 +16789,96 @@ class MemoryStore:
             )
             self._conn.commit()
         return row_id
+
+    async def import_batch_ops(self, ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """批量导入写入（portable JSONL 导入用），合并为单事务一次 commit。
+
+        ops 为有序写入描述列表，元素形如：
+          - {"kind": "memory", "record": MemoryRecord, "review_reason": str}
+          - {"kind": "identity", "params": {platform, entity, aliases, profile, confidence}}
+          - {"kind": "relationship", "params": {详见 _upsert_relationship_sync 关键字参数}}
+          - {"kind": "timeline", "params": {event_type, session_id, scope, subject_id,
+             object_id, content, metadata, occurred_at}, "summarize": bool}
+          - {"kind": "acl_rule", "params": {owner_scope, owner_id, reader_scope,
+             reader_id, effect, enabled, note}}
+          - {"kind": "acl_policy", "params": {window_scope, window_id, read_mode,
+             share_mode, capture_enabled, recall_enabled}}
+        单项失败被 SAVEPOINT 隔离，不拖累整批；全部完成后一次 commit。
+        返回与 ops 等长的结果列表，每项为 {"ok": bool, ...}。
+        """
+        return await asyncio.to_thread(self._import_batch_ops_sync, ops)
+
+    def _import_batch_ops_sync(
+        self, ops: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        if not ops:
+            return results
+        with self._lock:
+            with self._transaction_sync():
+                for index, op in enumerate(ops):
+                    kind = "unknown"
+                    try:
+                        if not isinstance(op, dict):
+                            raise TypeError("batch operation must be a mapping")
+                        kind = clean_text(op.get("kind"), 40) or "unknown"
+                        with self._transaction_sync():  # 单项 SAVEPOINT 隔离失败
+                            if kind == "memory":
+                                memory_id = self._insert_memory_sync(
+                                    op["record"],
+                                    op.get("review_reason") or "",
+                                    _commit=False,
+                                )
+                                results.append({"ok": True, "memory_id": memory_id})
+                            elif kind == "identity":
+                                row_id = self._upsert_identity_row_locked(
+                                    **op["params"]
+                                )
+                                results.append({"ok": True, "row_id": row_id})
+                            elif kind == "relationship":
+                                row_id = self._upsert_relationship_sync(
+                                    _commit=False, **op["params"]
+                                )
+                                results.append({"ok": True, "row_id": row_id})
+                            elif kind == "timeline":
+                                event_id = self._add_timeline_event_sync(
+                                    **op["params"]
+                                )
+                                if op.get("summarize"):
+                                    self._mark_timeline_summarized_sync(
+                                        [event_id], _commit=False
+                                    )
+                                results.append({"ok": True, "event_id": event_id})
+                            elif kind == "acl_rule":
+                                result = self._upsert_acl_rule_sync(
+                                    _commit=False, **op["params"]
+                                )
+                                results.append({"ok": True, "result": result})
+                            elif kind == "acl_policy":
+                                result = self._upsert_acl_policy_sync(
+                                    _commit=False, **op["params"]
+                                )
+                                results.append({"ok": True, "result": result})
+                            else:
+                                results.append(
+                                    {"ok": False, "code": f"unknown_batch_op:{kind}"}
+                                )
+                    except Exception as exc:
+                        logger.warning(
+                            "[MemoryCompanion] 批量导入单项失败 index=%s kind=%s error=%s",
+                            index,
+                            kind,
+                            exc,
+                            exc_info=True,
+                        )
+                        results.append(
+                            {
+                                "ok": False,
+                                "code": "batch_op_error",
+                                "error": clean_text(str(exc), 300),
+                            }
+                        )
+        return results
 
     async def upsert_emotion_event(self, value: Any) -> dict[str, Any]:
         return await self._run_recoverable_database_operation(self._upsert_emotion_event_sync, value)
@@ -11438,8 +17127,8 @@ class MemoryStore:
             params.append(clean_text(session_id, 220))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         params.append(max(1, min(500, int(limit or 50))))
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM emotion_events{where} ORDER BY occurred_at DESC, revision DESC LIMIT ?",
                 params,
             ).fetchall()
@@ -11896,3 +17585,20 @@ class MemoryStore:
         result.pop("created_at", None)
         result["schema_version"] = "companion_emotion_event.v1"
         return result
+
+    def _remove_legacy_redaction_tracking_triggers_sync(self) -> None:
+        """Remove legacy triggers that made every safe write rescan the full store.
+
+        Store write APIs redact text and metadata before persistence. The old
+        triggers could not distinguish those safe writes from legacy data, so
+        one new chat message invalidated the marker and forced an O(N) scan on
+        the next startup.
+        """
+        self._conn.executescript(
+            """
+            DROP TRIGGER IF EXISTS trg_redaction_memories_insert;
+            DROP TRIGGER IF EXISTS trg_redaction_memories_update;
+            DROP TRIGGER IF EXISTS trg_redaction_timeline_insert;
+            DROP TRIGGER IF EXISTS trg_redaction_timeline_update;
+            """
+        )

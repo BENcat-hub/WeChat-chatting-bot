@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f5f4ec">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="icon" type="image/png" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/style.css?v=13">
+  <link rel="stylesheet" href="/live.css?v=15">
+  <title>移动助手</title>
+  <script src="/panels.js?v=19" defer></script>
+  <script src="/app.js?v=29" defer></script>
+  <link rel="stylesheet" href="/room.css?v=24">
+  <script src="/live.js?v=21" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <button class="v3-avatar" id="v3-avatar" type="button" aria-label="轻触头像；长按互动"><img class="avatar" src="/art/avatar.png" alt="" width="34" height="34"></button>
+      <div class="identity">
+        <h1>移动助手</h1>
+        <p class="presence" id="presence" data-status="offline" role="status">离线</p>
+      </div>
+      <button class="pill-action" id="draw" type="button" hidden>
+        <span class="glyph glyph-spark" aria-hidden="true"></span>画图
+      </button>
+      <button class="round-btn search-open" id="chat-search-open" type="button" aria-label="搜索聊天" title="搜索聊天" aria-haspopup="dialog" aria-controls="chat-search" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></svg>
+      </button>
+      <button class="round-btn" id="open-settings" type="button" aria-label="设置">
+        <span class="glyph glyph-more" aria-hidden="true"></span>
+      </button>
+    </header>
+
+    <div class="conn" id="conn" hidden>
+      <span class="conn-dot" aria-hidden="true"></span>
+      <span id="conn-text" role="status">离线 · 草稿与待发保留</span>
+      <button id="conn-retry" type="button" hidden>立即重连</button>
+    </div>
+
+    <button class="live-strip" id="live-strip" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="live-sheet" hidden>
+      <span class="live-mark" aria-hidden="true"><svg viewBox="0 0 28 28"><path d="M6 22h16M8 21V12a6 6 0 0 1 12 0v9M14 7v14M8 15h12"/></svg></span>
+      <span class="live-strip-main"><span class="live-strip-title">她的此刻</span><span id="live-summary">等待状态</span></span>
+      <span class="live-strip-side"><span id="live-freshness">连接中</span><svg class="live-arrow" viewBox="0 0 20 20" aria-hidden="true"><path d="m7 5 5 5-5 5"/></svg></span>
+    </button>
+
+    <section class="draft-branch" id="resume-reading-strip" aria-label="阅读进度" hidden>
+      <p id="resume-reading-status" role="status"></p>
+      <button id="resume-reading" type="button">回到上次位置</button>
+      <button id="resume-reading-dismiss" type="button" aria-label="忽略上次阅读位置">忽略</button>
+    </section>
+
+    <main class="timeline" id="timeline" aria-label="聊天记录" tabindex="0">
+      <div class="history"><button type="button" id="history" hidden>更早的消息</button></div>
+      <div id="empty" class="chat-empty" hidden>
+        <span class="chat-empty-mark" aria-hidden="true">
+          <img src="/art/avatar.png" alt="" width="72" height="72">
+        </span>
+        <h2>今天也和她说点什么</h2>
+        <p>消息会先存在这台手机上，连上 Mac 后自动送出。</p>
+        <div class="suggestions">
+          <button type="button" data-suggestion="在做什么呢？">在做什么呢？</button>
+          <button type="button" data-suggestion="你好，介绍一下自己吧。">你好，介绍一下自己吧</button>
+          <button type="button" data-suggestion="今天有什么计划？">今天有什么计划？</button>
+        </div>
+      </div>
+      <div id="messages"></div>
+    </main>
+
+    <main class="panel-view" id="panel-view" aria-labelledby="panel-title" hidden>
+      <div class="panel-sticky"><span id="panel-sticky-title"></span></div>
+      <header class="panel-header">
+        <div class="panel-heading">
+          <h2 id="panel-title"></h2>
+          <p id="panel-status" role="status"></p>
+        </div>
+        <button type="button" id="panel-refresh" class="round-btn" aria-label="刷新">
+          <span class="glyph glyph-refresh" aria-hidden="true"></span>
+          <span id="panel-refresh-label" class="sr-only">刷新</span>
+        </button>
+      </header>
+      <div class="world-switch" id="world-switch" role="group" aria-label="面板视图" hidden></div>
+      <div class="panel-content" id="panel-content"></div>
+    </main>
+
+    <button class="latest" id="latest" type="button" hidden>
+      <span id="latest-text">回到最新</span>
+      <span class="glyph glyph-chevron" aria-hidden="true"></span>
+    </button>
+
+    <div class="toast" id="banner" role="status" hidden></div>
+
+    <footer id="footer">
+      <section id="draft-branch" class="draft-branch" aria-label="草稿状态" hidden>
+        <p id="draft-branch-status" role="status"></p>
+        <button id="draft-review" type="button" aria-haspopup="dialog" aria-controls="draft-choices" hidden>比较草稿</button>
+      </section>
+      <div id="attachments" class="attachments" hidden></div>
+      <form id="composer" data-mode="idle">
+        <input id="files" type="file" accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/mp4,audio/x-m4a,audio/wav,audio/x-wav,audio/wave,.mp3,.wav,.m4a" multiple hidden>
+        <button class="composer-btn" id="attach" aria-label="添加图片或音频" type="button">
+          <span class="glyph glyph-add" aria-hidden="true"></span>
+        </button>
+        <div class="composer-field">
+          <textarea id="draft" aria-label="消息" placeholder="说点什么…" rows="1" maxlength="16000"></textarea>
+        </div>
+        <div class="composer-actions">
+          <button class="composer-btn" id="record" aria-label="录制语音" aria-pressed="false" type="button">
+            <span class="glyph glyph-mic" aria-hidden="true"></span>
+          </button>
+          <button class="send" id="send" type="submit" aria-label="发送消息">
+            <span class="glyph glyph-send" aria-hidden="true"></span>
+          </button>
+        </div>
+      </form>
+    </footer>
+
+    <nav class="app-nav" id="app-nav" aria-label="主导航" hidden>
+      <button type="button" data-view="chat" aria-current="page">
+        <span class="nav-icon" aria-hidden="true"><span class="glyph glyph-chat"></span></span>聊天
+      </button>
+      <button type="button" data-view="world">
+        <span class="nav-icon" aria-hidden="true"><span class="glyph glyph-home"></span></span>世界
+      </button>
+      <button type="button" data-view="desire">
+        <span class="nav-icon" aria-hidden="true"><span class="glyph glyph-heart"></span></span>欲望
+      </button>
+      <button type="button" data-view="emotion">
+        <span class="nav-icon" aria-hidden="true"><span class="glyph glyph-emotion"></span></span>情绪
+      </button>
+      <button type="button" data-view="dice">
+        <span class="nav-icon" aria-hidden="true"><span class="glyph glyph-dice"></span></span>骰子
+      </button>
+    </nav>
+
+    <section id="pair" class="pair" hidden aria-labelledby="pair-title">
+      <form id="pair-form" class="pair-card">
+        <span class="pair-mark"><img src="/art/avatar.png" alt="" width="72" height="72"></span>
+        <h2 id="pair-title">配对这台手机</h2>
+        <p class="pair-note">这是离线学习版。页面保留配对界面，但不会连接服务器，请不要输入真实配对码。</p>
+        <label class="field">
+          <span>配对码</span>
+          <input id="pair-code" disabled name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
+        </label>
+        <label class="field">
+          <span>设备名称</span>
+          <input id="device-name" name="device_name" value="我的手机" maxlength="80" required>
+        </label>
+        <button class="btn btn-primary" type="submit" disabled>连接</button>
+        <p id="pair-error" class="form-error" role="alert" hidden></p>
+        <p class="pair-foot">消息只保存在你的 Mac 与这台手机上。</p>
+      </form>
+    </section>
+  </div>
+
+  <dialog id="v3-diary" class="sheet diary-sheet" aria-labelledby="v3-diary-title">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <header class="sheet-head"><h2 id="v3-diary-title">生活手记</h2><button id="v3-done" class="round-btn" type="button" aria-label="关闭生活手记">×</button></header>
+    <div class="sheet-body diary-body">
+      <div class="diary-date">
+        <button id="v3-prev" type="button">更早</button><time id="v3-selected-date"></time><button id="v3-next" type="button">更近</button>
+      </div>
+      <button type="button" class="live-minor agenda-entry" data-agenda-entry aria-haspopup="dialog" aria-controls="v3-agenda" disabled>约定 <span>查看近期安排 ›</span></button>
+      <p id="v3-diary-feedback" role="status" hidden></p>
+      <section class="diary-entry" aria-labelledby="v3-day-title">
+        <h3 id="v3-day-title">房间里的生活</h3>
+        <p id="v3-day-status" role="status"></p><button id="v3-day-retry" type="button" hidden>重试活动记录</button>
+        <ol id="v3-day" class="diary-rows"></ol>
+      </section>
+      <section class="diary-entry" aria-labelledby="v3-memory-title">
+        <h3 id="v3-memory-title">聊天留影</h3><p id="v3-memory-empty"></p>
+        <ol id="v3-memory" class="diary-rows"></ol>
+      </section>
+      <section class="diary-entry" aria-labelledby="v3-pins-title">
+        <h3 id="v3-pins-title">贴住的便签</h3>
+        <p>仅保存消息编号和位置，不另存正文。上下左右键可移动便签。</p><div id="v3-notes"></div>
+      </section>
+    </div>
+  </dialog>
+  <dialog id="v3-action" class="sheet" aria-labelledby="v3-action-title"><div class="sheet-body"><h2 id="v3-action-title">这条消息</h2><p id="v3-action-status" role="status" hidden></p><button id="v3-pin" type="button">存为便签</button><button id="v3-copy" type="button">复制</button><button id="v3-quote" type="button">引用到草稿</button><button id="v3-cancel" type="button">取消</button></div></dialog>
+  <dialog id="chat-search" class="sheet chat-search" data-viewport-layout aria-labelledby="chat-search-title">
+    <header class="sheet-head">
+      <h2 id="chat-search-title">找聊天文字</h2>
+      <form method="dialog"><button id="chat-search-close" class="round-btn" aria-label="关闭聊天搜索" type="submit">×</button></form>
+    </header>
+    <div class="sheet-body" id="chat-search-body">
+      <section id="chat-search-list-view">
+        <p class="search-scope">只找这个窗口已经加载的聊天文字。要查更早的消息，请先回聊天加载。</p>
+        <form id="chat-search-form" method="dialog">
+          <label class="field"><span>关键词</span>
+            <input id="chat-search-query" type="search" maxlength="120" autocomplete="off" spellcheck="false" enterkeyhint="search" placeholder="例如：蓝杯子" autofocus>
+          </label>
+          <button id="chat-search-submit" type="submit" class="btn btn-primary">搜索</button>
+        </form>
+        <p id="chat-search-status" role="status" aria-atomic="true"></p>
+        <ol id="chat-search-results"></ol>
+        <p id="chat-search-preview-note" role="status" hidden></p>
+      </section>
+      <section id="chat-search-preview" hidden aria-labelledby="chat-search-preview-caption">
+        <button class="btn btn-quiet" id="chat-search-preview-back" type="button">返回搜索结果</button>
+        <h3 id="chat-search-preview-caption"></h3>
+        <p class="search-scope">这里只显示这条消息已加载的正文。</p>
+        <div id="chat-search-preview-text"></div>
+      </section>
+    </div>
+  </dialog>
+
+  <dialog id="draft-choices" class="sheet draft-choices" aria-labelledby="draft-title">
+    <header class="sheet-head">
+      <h2 id="draft-title">比较两个草稿</h2>
+      <form method="dialog"><button class="round-btn" aria-label="关闭比较" autofocus type="submit">×</button></form>
+    </header>
+    <div class="sheet-body">
+      <p id="draft-choices-status" role="status"></p>
+      <section aria-labelledby="draft-own-label"><h3 id="draft-own-label">本窗口草稿</h3><pre id="draft-own-text" tabindex="0"></pre></section>
+      <section aria-labelledby="draft-shared-label"><h3 id="draft-shared-label">共享草稿</h3><pre id="draft-shared-text" tabindex="0"></pre></section>
+      <div class="draft-buttons">
+        <button id="draft-use-shared" type="button" class="btn btn-quiet">采用共享草稿</button>
+        <button id="draft-promote" type="button" class="btn btn-primary">把本窗设为共享</button>
+        <button id="draft-keep" type="button" class="btn btn-quiet">只留在本窗口</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="settings" class="sheet" tabindex="-1" aria-labelledby="settings-title">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <header class="sheet-head">
+      <h2 id="settings-title">设置</h2>
+      <form method="dialog">
+        <button class="round-btn" aria-label="关闭">
+          <span class="glyph glyph-close" aria-hidden="true"></span>
+        </button>
+      </form>
+    </header>
+    <div class="sheet-body">
+      <section class="group">
+        <h3>外观</h3>
+        <div class="avatar-setting">
+          <div class="avatar-preview" aria-hidden="true">
+            <span id="user-avatar-placeholder">我</span>
+            <img class="user-avatar-image" alt="" width="44" height="44" hidden>
+          </div>
+          <div class="avatar-setting-info">
+            <div class="choice-label">我的头像</div>
+            <small>保存在当前设备</small>
+            <p id="user-avatar-status" role="status" hidden></p>
+          </div>
+          <div class="avatar-setting-actions">
+            <button class="btn btn-quiet" id="choose-user-avatar" disabled type="button">选择图片</button>
+            <button class="btn btn-quiet" id="remove-user-avatar" disabled type="button" hidden>移除</button>
+          </div>
+          <input id="user-avatar-file" type="file" accept="image/*" hidden>
+        </div>
+        <div class="choice-row">
+          <span class="choice-label">主题</span>
+          <div class="seg" role="radiogroup" aria-label="主题">
+            <label><input type="radio" name="theme" value="auto"><span>自动</span></label>
+            <label><input type="radio" name="theme" value="light"><span>浅色</span></label>
+            <label><input type="radio" name="theme" value="dark"><span>深色</span></label>
+          </div>
+        </div>
+        <div class="choice-row">
+          <span class="choice-label">字号</span>
+          <div class="seg" role="radiogroup" aria-label="字号">
+            <label><input type="radio" name="font-size" value="small"><span>小</span></label>
+            <label><input type="radio" name="font-size" value="normal"><span>标准</span></label>
+            <label><input type="radio" name="font-size" value="large"><span>大</span></label>
+          </div>
+        </div>
+        <div class="switch-row">
+          <label for="v3-audio">房间环境音<small>仅前台播放，默认关闭</small></label><select id="v3-audio"><option value="">关</option><option value="rain">窗外小雨</option><option value="fan">风扇</option><option value="city">远处车流</option></select>
+        </div><div class="switch-row">
+          <label for="notifications">浏览器通知<small>页面开着时才提醒</small></label>
+          <input type="checkbox" id="notifications" role="switch">
+        </div>
+      </section>
+
+      <section class="group">
+        <h3>连接</h3>
+        <label class="field">
+          <span>服务器地址</span>
+          <input type="url" id="server-url" disabled inputmode="url" autocomplete="off">
+        </label>
+        <button class="btn btn-quiet" id="open-server" disabled type="button">打开此地址</button>
+        <label class="field">
+          <span>设备令牌<small>换手机或重新配对时填</small></span>
+          <input type="password" id="settings-token" disabled autocomplete="off" placeholder="配对后获得的长串令牌">
+        </label>
+        <button class="btn btn-quiet" id="save-token" disabled type="button">更新令牌</button>
+      </section>
+
+      <section class="group">
+        <h3>本机</h3>
+        <button class="btn btn-quiet" id="clear-cache" type="button">清除草稿与本地缓存</button>
+        <button class="btn btn-quiet btn-danger" id="revoke" type="button">解除这台手机的配对</button>
+      </section>
+      <p class="note" id="settings-note" role="status" hidden></p>
+      <p class="sheet-foot">移动助手 · 离线前端学习版</p>
+    </div>
+  </dialog>
+
+  <dialog id="panel-action" class="sheet sheet-compact" tabindex="-1" aria-labelledby="panel-action-title">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <form method="dialog" class="sheet-body">
+      <h2 id="panel-action-title"></h2>
+      <p class="note" id="panel-action-description"></p>
+      <label id="panel-action-field" class="field" hidden>
+        <span>衣物名称</span>
+        <input id="panel-action-name" maxlength="120">
+      </label>
+      <div class="panel-action-buttons">
+        <button class="btn btn-quiet" value="cancel">取消</button>
+        <button class="btn btn-primary" id="panel-action-submit" value="send">发送</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="live-sheet" class="sheet live-sheet" tabindex="-1" aria-labelledby="live-sheet-title">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <header class="sheet-head live-head">
+      <div><p>移动助手 · 一室日常</p><h2 id="live-sheet-title">她的此刻</h2></div>
+      <form method="dialog"><button class="round-btn live-close" aria-label="关闭此刻" type="submit">×</button></form>
+    </header>
+    <div class="sheet-body live-body">
+      <figure class="now-card" id="now-card" data-scene="unknown" data-mode="unknown" data-pose="none">
+        <div class="now-art" id="now-art" aria-hidden="true"></div>
+        <figcaption class="now-copy">
+          <div><span class="now-place" id="now-place">地点未确认</span><p id="now-action">等她的状态更新</p><div id="now-objects" class="now-objects" hidden></div></div>
+          <span class="now-time" id="now-time">等待同步</span>
+        </figcaption>
+      </figure>
+      <div class="live-actions">
+        <button id="v3-book" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5c-2-2-6-2-9-1v14c3-1 7-1 9 1 2-2 6-2 9-1V4c-3-1-7-1-9 1zm0 0v14"/></svg>生活手记</button>
+        <button id="live-chat" class="live-chat" type="button">继续聊天 <span aria-hidden="true">↗</span></button>
+      </div>
+      <button type="button" class="live-minor agenda-entry" data-agenda-entry aria-haspopup="dialog" aria-controls="v3-agenda" disabled>约定 <span>查看近期安排 ›</span></button>
+      <details class="live-details" id="live-details">
+        <summary>更多状态 <span id="live-details-freshness"></span></summary>
+        <div class="live-detail-body">
+          <div class="live-grid">
+            <div><span>情绪</span><b id="live-mood">—</b></div>
+            <div><span>欲望</span><b id="live-arousal">—</b></div>
+            <div><span>体温</span><b id="live-temp">—</b></div>
+            <div><span>湿度</span><b id="live-wet">—</b></div>
+            <div><span>我的位置</span><b id="live-my-place">—</b></div>
+            <div><span>天气</span><b id="live-weather">—</b></div>
+            <div><span>节拍</span><b id="live-phase">—</b></div>
+            <div><span>谁在推</span><b id="live-autonomy">—</b></div>
+          </div>
+          <button id="v3-sit" class="live-minor" type="button" data-draft-shortcut hidden>把坐下动作加到草稿</button>
+          <p class="live-wear" data-draft-feedback role="status" hidden></p>
+          <div class="live-wear" id="live-wear"></div>
+          <details class="live-details live-director"><summary>出图裁决</summary><dl><dt>理由</dt><dd id="live-gate">—</dd><dt>体检</dt><dd id="live-notes">—</dd></dl></details>
+        </div>
+      </details>
+    </div>
+  </dialog>
+
+  <dialog id="v3-agenda" class="sheet sheet-compact agenda-sheet" aria-labelledby="v3-agenda-title">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <header class="sheet-head live-head">
+      <div><p>移动助手 · 一室日常</p><h2 id="v3-agenda-title">约定</h2></div>
+      <form method="dialog"><button class="round-btn live-close" aria-label="关闭约定" type="submit" autofocus>×</button></form>
+    </header>
+    <div class="sheet-body agenda-body">
+      <p id="agenda-status" role="status"></p>
+      <ul id="agenda-rows" class="agenda-rows" aria-label="近期约定"></ul>
+      <p class="agenda-caption">这里只显示编号、状态和原定时间（北京时间）。</p>
+      <div class="agenda-actions">
+        <button type="button" class="live-minor" id="agenda-draft" data-draft-shortcut>到聊天填入 /承诺</button>
+        <button type="button" class="live-minor" id="agenda-copy">复制命令</button>
+      </div>
+      <p data-draft-feedback role="status" hidden></p>
+      <p class="agenda-caption">填入草稿不会发送。需要查看详情时，自己确认并发送即可。</p>
+    </div>
+  </dialog>
+
+  <dialog id="lightbox" class="lightbox" aria-label="图片预览">
+    <form method="dialog">
+      <button class="round-btn lightbox-close" aria-label="关闭图片">
+        <span class="glyph glyph-close" aria-hidden="true"></span>
+      </button>
+    </form>
+    <img id="full-image" alt="图片预览">
+  </dialog>
+  <template id="audio-template" data-failed="这段语音暂时不能播放。" data-offline="离线时没能播放。联网后可重新加载语音。" data-loading="正在重新加载语音…" data-retry="暂时不能重新加载这段语音，请稍后再试。" data-paused="已暂停加载。需要时可以再试。">
+    <div class="draft-branch" data-audio-recovery><p role="status"></p><button type="button" data-reload-audio>重新加载语音</button></div>
+  </template>
+</body>
+</html>

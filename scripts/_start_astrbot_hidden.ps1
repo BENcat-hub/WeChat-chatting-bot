@@ -53,6 +53,12 @@ if ($owners.Count -gt 0) {
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
 $env:ASTRBOT_RELOAD = '1'
+$__tmp = Join-Path $astrbotRoot "tmp"
+if (-not (Test-Path $__tmp)) { New-Item -ItemType Directory -Path $__tmp -Force | Out-Null }
+$env:TEMP = $__tmp
+$env:TMP = $__tmp
+$env:SQLITE_TMPDIR = $__tmp
+$env:ASTRBOT_TMP = $__tmp
 if (-not $env:DEEPSEEK_API_KEY) {
     $env:DEEPSEEK_API_KEY = [Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY', 'User')
 }

@@ -3,8 +3,16 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .attached_dialog_theme import build_attached_dialog_css
 from .chat_theme import build_chat_theme_css
+from .console_theme import build_console_css
 from .constants import VERSION
+from .glass import NOT_COLORED, build_glass_tokens
+from .glass import backdrop_filter_lines as _backdrop_filter_lines
+from .overlay_theme import build_overlay_css
+from .page_glass_theme import build_page_glass_css
+from .selector_dialog_theme import build_selector_dialog_css
+from .trace_theme import build_trace_css
 
 _ADVANCED_CSS_BLOCKED_AT_RULE = re.compile(r"@import\b", re.IGNORECASE)
 _EXTERNAL_URL = re.compile(r"url\(\s*(['\"]?)(https?:|//)", re.IGNORECASE)
@@ -167,7 +175,8 @@ def build_theme_css(config: dict[str, Any]) -> str:
             "html.astrbot-palette-active .v-application__wrap,",
             "html.astrbot-palette-active .v-main,",
             "html.astrbot-palette-active #app .page-wrapper,",
-            "html.astrbot-palette-active #app .plugin-page-frame {",
+            "html.astrbot-palette-active #app .plugin-page-frame,",
+            "html.astrbot-palette-active #app .plugin-view-frame {",
             "  background: transparent !important;",
             "}",
             "",
@@ -199,7 +208,7 @@ def build_theme_css(config: dict[str, Any]) -> str:
             "",
             _config_tabs_css(),
             "",
-            _settings_surface_css(),
+            _settings_surface_css(stats_card_blur),
             "",
             _extension_surface_css(),
             "",
@@ -216,6 +225,18 @@ def build_theme_css(config: dict[str, Any]) -> str:
             _extension_loading_dialog_css(),
             "",
             _astrbot_update_dialog_surface_css(),
+            "",
+            build_page_glass_css(stats_card_blur),
+            "",
+            build_overlay_css(stats_card_blur),
+            "",
+            build_selector_dialog_css(stats_card_blur),
+            "",
+            build_console_css(stats_card_blur),
+            "",
+            build_attached_dialog_css(),
+            "",
+            build_trace_css(stats_card_blur),
             "",
             build_chat_theme_css(),
             "",
@@ -260,7 +281,6 @@ def _floating_scrollbar_css() -> str:
             f"  --astrbot-scrollbar-thumb-active: {thumb_active};",
             "  --astrbot-scrollbar-thumb-border: transparent;",
             f"  --astrbot-scrollbar-thumb-shadow: {thumb_shadow};",
-            "  scrollbar-color: var(--astrbot-scrollbar-thumb) transparent;",
             "  scrollbar-gutter: auto;",
             "}",
             "",
@@ -274,11 +294,27 @@ def _floating_scrollbar_css() -> str:
             "html.astrbot-palette-active #app .v-navigation-drawer,",
             "html.astrbot-palette-active #app .v-overlay-container,",
             "html.astrbot-palette-active .v-overlay-container {",
-            "  scrollbar-color: var(--astrbot-scrollbar-thumb) transparent !important;",
             "  scrollbar-gutter: auto !important;",
             "}",
             "",
-            "html.astrbot-palette-active * {",
+            # Chromium 121 起，元素上只要有非 auto 的 scrollbar-color，就会忽略
+            # 下方全部 ::-webkit-scrollbar 样式并回退为默认宽度、带箭头的滚动条。
+            # AstrBot 4.29.4 起上游也只给火狐设置这两个属性，这里同样限定为不支持
+            # webkit 滚动条伪元素的浏览器；4.29.3 及更早版本上游仍对所有元素设置
+            # thin 和颜色（颜色取自上方根节点的变量），外观与此前一致。
+            "@supports not selector(::-webkit-scrollbar) {",
+            "  html.astrbot-palette-active,",
+            "  html.astrbot-palette-active * {",
+            "    scrollbar-color: var(--astrbot-scrollbar-thumb) transparent !important;",
+            "  }",
+            "}",
+            "",
+            # 上游单独设了 scrollbar-width: thin 的区域在 Chromium 下本就不读 webkit
+            # 样式，必须保留颜色，否则会露出浏览器默认的灰色轨道：聊天输入框与已发送
+            # 消息的附件条、添加供应商弹窗的内容区。
+            "html.astrbot-palette-active .attachments-preview,",
+            "html.astrbot-palette-active .sent-attachments,",
+            "html.astrbot-palette-active .source-dialog__body {",
             "  scrollbar-color: var(--astrbot-scrollbar-thumb) transparent !important;",
             "}",
             "",
@@ -516,7 +552,8 @@ def _surface_css(stats_card_blur: int) -> str:
             "html.astrbot-palette-active #app .v-main .composer-shell,",
             "html.astrbot-palette-active #app .v-main .project-composer-shell,",
             "html.astrbot-palette-active #app .v-main .standalone-composer,",
-            "html.astrbot-palette-active #app .v-main .console-page,",
+            # 控制台页最外层比里面的卡片左右各宽 12px，再铺一层底色会在卡片背后
+            # 露出一圈深色边框，卡片自身的底色由下方 console-page 规则承担。
             "html.astrbot-palette-active #app .v-main .plugin-detail-page,",
             "html.astrbot-palette-active #app .v-main .stats-page,",
             "html.astrbot-palette-active #app .v-main .trace-page,",
@@ -785,13 +822,16 @@ def _dashboard_shell_css() -> str:
 def _layout_frame_css() -> str:
     return "\n".join(
         [
-            # 4.29 正文区域改为卡片式外框：左/上 1px 描边和左上 12px 圆角在
-            # 透明壁纸上会露接缝。只清除主布局直属 wrapper 的外框装饰，
-            # 不误伤内部卡片；旧版没有这些装饰，清除为空操作。
+            # 4.29 正文区域改为卡片式外框：1px 描边和 12px 圆角在透明壁纸上
+            # 会露接缝。beta.1 只有左/上描边和左上圆角，beta.2 起四边描边、
+            # 四角圆角，这里一并清除。只处理主布局直属 wrapper，不误伤内部卡片；
+            # 旧版没有这些装饰，清除为空操作。
             "html.astrbot-palette-active #app .v-main > .page-wrapper {",
             "  border-left: none !important;",
             "  border-top: none !important;",
-            "  border-top-left-radius: 0 !important;",
+            "  border-right: none !important;",
+            "  border-bottom: none !important;",
+            "  border-radius: 0 !important;",
             "}",
             "",
             # 4.29 非 macOS 给 .v-main 铺侧栏色渐变，深色 Chat 还有一条更强规则，
@@ -985,19 +1025,6 @@ def _page_specific_surface_css() -> str:
             "}",
         ]
     )
-
-
-def _backdrop_filter_lines(blur: int) -> list[str]:
-    # blur(0px) 仍会触发浏览器的滤镜合成，关闭时必须输出 none
-    if blur <= 0:
-        return [
-            "  backdrop-filter: none !important;",
-            "  -webkit-backdrop-filter: none !important;",
-        ]
-    return [
-        f"  backdrop-filter: blur({blur}px) saturate(1.08) !important;",
-        f"  -webkit-backdrop-filter: blur({blur}px) saturate(1.08) !important;",
-    ]
 
 
 def _stats_highlight_css(stats_card_blur: int) -> str:
@@ -1321,10 +1348,11 @@ def _stats_highlight_css(stats_card_blur: int) -> str:
             "  -webkit-backdrop-filter: none !important;",
             "}",
             "",
-            # 4.28 Trace 页：主卡片底色由 --trace-card 变量驱动（亮主题实色
-            # #f5f6f7、暗主题 on-surface 0.06），用 !important 接管为普通玻璃
-            # 表面，同时压住 .trace-page.is-dark 的暗色变体；.trace-card 是
-            # 本页唯一新增的模糊载体。
+            # 4.28～4.29.1 Trace 页：主卡片底色由 --trace-card 变量驱动
+            # （亮主题实色 #f5f6f7、暗主题 on-surface 0.06），用 !important
+            # 接管为普通玻璃表面，同时压住 .trace-page.is-dark 的暗色变体；
+            # .trace-card 是旧版本页唯一新增的模糊载体。4.29.3 起的新骨架
+            # 由 trace_theme.py 接管，以下旧规则继续保留。
             "html.astrbot-palette-active #app .v-main .trace-page {",
             f"  --trace-card: {surface} !important;",
             "}",
@@ -2008,6 +2036,30 @@ def _stats_highlight_css(stats_card_blur: int) -> str:
     )
 
 
+# 配置方案抽屉：4.29-beta.2 起改为共用组件 ConfigProfileDrawer，卡片/头部/内容
+# 类名由 config-drawer-* 改为 config-profile-drawer-*。新旧类名并存以兼容旧版，
+# 两套选择器只做同样的事，不会同时出现在同一个页面。
+_CONFIG_DRAWER_SCOPES = (
+    "html.astrbot-palette-active .v-overlay-container .config-drawer-card",
+    "html.astrbot-palette-active .v-overlay-container .config-profile-drawer-card",
+)
+
+
+def _config_drawer(suffix: str = "") -> list[str]:
+    """返回新旧两套抽屉卡片类名下、带相同后代后缀的选择器。"""
+    return [scope + suffix for scope in _CONFIG_DRAWER_SCOPES]
+
+
+def _config_drawer_parts() -> list[str]:
+    """抽屉头部与内容区：类名前缀随抽屉卡片新旧而不同。"""
+    return [
+        f"{_CONFIG_DRAWER_SCOPES[0]} .config-drawer-header",
+        f"{_CONFIG_DRAWER_SCOPES[0]} .config-drawer-content",
+        f"{_CONFIG_DRAWER_SCOPES[1]} .config-profile-drawer-header",
+        f"{_CONFIG_DRAWER_SCOPES[1]} .config-profile-drawer-content",
+    ]
+
+
 def _config_tabs_css() -> str:
     tab_shadow = (
         "0 1px 4px rgba(0, 0, 0, 0.44), "
@@ -2018,33 +2070,33 @@ def _config_tabs_css() -> str:
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs",
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs.v-tabs",
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs .v-slide-group",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs.v-tabs",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs .v-slide-group",
+        *_config_drawer(" .config-tabs"),
+        *_config_drawer(" .config-tabs.v-tabs"),
+        *_config_drawer(" .config-tabs .v-slide-group"),
     ]
     tab_buttons = [
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs .v-tab",
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs .v-btn.v-tab",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs .v-tab",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs .v-btn.v-tab",
+        *_config_drawer(" .config-tabs .v-tab"),
+        *_config_drawer(" .config-tabs .v-btn.v-tab"),
     ]
     active_tabs = [
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs .v-tab.v-tab--selected",
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs .v-tab.v-btn--active",
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs .v-tab.v-slide-group-item--active",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs .v-tab.v-tab--selected",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs .v-tab.v-btn--active",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs .v-tab.v-slide-group-item--active",
+        *_config_drawer(" .config-tabs .v-tab.v-tab--selected"),
+        *_config_drawer(" .config-tabs .v-tab.v-btn--active"),
+        *_config_drawer(" .config-tabs .v-tab.v-slide-group-item--active"),
     ]
     overlays = [
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs .v-tab .v-btn__overlay",
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs .v-tab .v-btn__underlay",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs .v-tab .v-btn__overlay",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs .v-tab .v-btn__underlay",
+        *_config_drawer(" .config-tabs .v-tab .v-btn__overlay"),
+        *_config_drawer(" .config-tabs .v-tab .v-btn__underlay"),
     ]
     sliders = [
         "html.astrbot-palette-active #app .v-main .config-panel .config-tabs .v-tab__slider",
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card .config-tabs .v-tab__slider",
+        *_config_drawer(" .config-tabs .v-tab__slider"),
     ]
     return "\n".join(
         [
@@ -2248,8 +2300,14 @@ def _token_stats_detail_css() -> str:
     )
 
 
-def _settings_surface_css() -> str:
-    surface = "rgba(var(--v-theme-surface), var(--astrbot-palette-surface-opacity, 0))"
+def _settings_surface_css(stats_card_blur: int) -> str:
+    blur = max(0, min(40, stats_card_blur))
+    tokens = build_glass_tokens(blur)
+    glass = tokens.enabled
+    # 毛玻璃开启时内层行/表格只留分割线，由外层卡片承担底色与模糊；
+    # 关闭时保持原有的按界面透明度染色。
+    inner_surface = "transparent" if glass else tokens.surface
+    inner_border = tokens.divider if glass else tokens.border
     primary_soft = (
         "rgba(var(--v-theme-primary), "
         "calc(var(--astrbot-palette-surface-opacity, 0) * 0.12))"
@@ -2258,93 +2316,118 @@ def _settings_surface_css() -> str:
         "rgba(var(--v-theme-on-surface), "
         "calc(var(--astrbot-palette-surface-opacity, 0) * 0.08))"
     )
-    border = (
-        "rgba(var(--v-theme-on-surface), "
-        "calc(var(--astrbot-palette-surface-opacity, 0) * 0.18))"
-    )
-    divider = (
-        "rgba(var(--v-theme-on-surface), "
-        "calc(var(--astrbot-palette-surface-opacity, 0) * 0.14))"
-    )
+    page = "html.astrbot-palette-active #app .v-main .settings-page"
+    not_colored = NOT_COLORED
+    # v-card 载体需带 :not 链，把特异度抬到与通用 .v-card 复位规则持平，
+    # 后置顺序才能让背景模糊胜出。
+    carriers = [
+        f"{page} .settings-list-card",
+        f"{page} .system-config-group .v-card{not_colored}",
+        f"{page} .storage-cleanup-card",
+    ]
+    table_parts = [
+        f"{page} .settings-table-wrap",
+        f"{page} .settings-table-wrap .v-table",
+        f"{page} .settings-table-wrap table",
+        f"{page} .settings-table-wrap thead",
+        f"{page} .settings-table-wrap tbody",
+        f"{page} .settings-table-wrap tr",
+        f"{page} .settings-table-wrap th",
+        f"{page} .settings-table-wrap td",
+    ]
+    inner = [
+        f"{page} .settings-item",
+        f"{page} .system-config-group .config-section",
+        f"{page} .system-config-group .config-row",
+        # 嵌套对象配置的行包装层（.object-config > .config-item）原本也被染了一层。
+        f"{page} .system-config-group .config-item",
+        f"{page} .system-config-group .property-info .v-list-item",
+        f"{page} .api-key-panel",
+        *table_parts,
+        f"{page} .storage-cleanup-panel",
+    ]
+    dividers = [
+        f"{page} .settings-item",
+        f"{page} .system-config-group .config-divider",
+        f"{page} .system-config-group .collapsed-config-toggle-row",
+        f"{page} .settings-table-wrap th",
+        f"{page} .settings-table-wrap td",
+    ]
     return "\n".join(
         [
-            "html.astrbot-palette-active #app .v-main .settings-page {",
-            "  --settings-border: "
-            "rgba(var(--v-theme-on-surface), "
-            "calc(var(--astrbot-palette-surface-opacity, 0) * 0.18));",
-            "  --settings-divider: "
-            "rgba(var(--v-theme-on-surface), "
-            "calc(var(--astrbot-palette-surface-opacity, 0) * 0.14));",
+            f"{page} {{",
+            f"  --settings-border: {tokens.border};",
+            f"  --settings-divider: {tokens.divider};",
             "  background: transparent !important;",
             "}",
             "",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-list-card,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-item,",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-group .v-card,",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-group .config-section,",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-group .config-row,",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-group .property-info .v-list-item,",
-            "html.astrbot-palette-active #app .v-main .settings-page .api-key-panel,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap .v-table,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap table,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap thead,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap tbody,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap tr,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap th,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap td,",
-            "html.astrbot-palette-active #app .v-main .settings-page .storage-cleanup-panel,",
-            "html.astrbot-palette-active #app .v-main .settings-page .storage-cleanup-card {",
-            f"  background: {surface} !important;",
-            "  box-shadow: none !important;",
-            "  backdrop-filter: none !important;",
-            f"  border-color: {border} !important;",
+            # 外层玻璃载体：只有这一组执行真实的背景模糊。
+            ",\n".join(carriers) + " {",
+            f"  background: {tokens.surface} !important;",
+            f"  background-color: {tokens.surface} !important;",
+            f"  border-color: {tokens.border} !important;",
+            f"  box-shadow: {tokens.shadow} !important;",
+            *_backdrop_filter_lines(blur),
             "}",
             "",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-item,",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-group .config-divider,",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-group .collapsed-config-toggle-row,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap th,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-table-wrap td {",
-            f"  border-color: {divider} !important;",
-            "}",
-            "",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-nav__item:hover,",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-nav__item--active,",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-group .config-row:hover,",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-group .collapsed-config-toggle-row,",
-            "html.astrbot-palette-active #app .v-main .settings-page .api-key-name-cell code,",
-            "html.astrbot-palette-active #app .v-main .settings-page .storage-cleanup-chip,",
-            "html.astrbot-palette-active #app .v-main .settings-page .storage-cleanup-action {",
-            f"  background: {neutral_soft} !important;",
-            "  box-shadow: none !important;",
-            "}",
-            "",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-nav__item--active::before {",
-            "  background: "
-            "rgba(var(--v-theme-on-surface), "
-            "calc(var(--astrbot-palette-surface-opacity, 0) * 0.52)) !important;",
-            "}",
-            "",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-restart-bar {",
-            f"  background: {surface} !important;",
+            # 内层行、表格、面板：不再叠加底色与滤镜。
+            ",\n".join(inner) + " {",
+            f"  background: {inner_surface} !important;",
             "  box-shadow: none !important;",
             "  backdrop-filter: none !important;",
             "  -webkit-backdrop-filter: none !important;",
-            f"  border: 1px solid {border} !important;",
+            f"  border-color: {inner_border} !important;",
             "}",
             "",
-            "html.astrbot-palette-active #app .v-main .settings-page .system-config-restart-bar__button {",
+            ",\n".join(dividers) + " {",
+            f"  border-color: {tokens.divider} !important;",
+            "}",
+            "",
+            # 悬停行、折叠开关行等小块状态底色仍随界面透明度。设置页左侧导航
+            # 项的悬停/选中底色与选中竖条沿用原生固定值，不在此接管，避免
+            # 透明度为 0 时选中态消失。
+            f"{page} .system-config-group .config-row:hover,",
+            f"{page} .system-config-group .collapsed-config-toggle-row,",
+            f"{page} .api-key-name-cell code,",
+            f"{page} .storage-cleanup-chip,",
+            f"{page} .storage-cleanup-action {{",
             f"  background: {neutral_soft} !important;",
             "  box-shadow: none !important;",
             "}",
             "",
-            "html.astrbot-palette-active #app .v-main .settings-page .api-key-panel .v-chip:not(.bg-primary):not(.bg-secondary):not(.bg-success):not(.bg-warning):not(.bg-error):not(.bg-info),",
-            "html.astrbot-palette-active #app .v-main .settings-page .api-key-panel .v-btn:not(.bg-primary):not(.bg-secondary):not(.bg-success):not(.bg-warning):not(.bg-error):not(.bg-info),",
-            "html.astrbot-palette-active #app .v-main .settings-page .settings-item__control .v-btn:not(.bg-primary):not(.bg-secondary):not(.bg-success):not(.bg-warning):not(.bg-error):not(.bg-info) {",
+            # 窄屏下导航项原生变为实色 surface 块，恢复透明并保留原生三态。
+            "@media (max-width: 720px) {",
+            f"  {page} .settings-nav__item {{",
+            "    background: transparent !important;",
+            f"    border-color: {tokens.border} !important;",
+            "  }",
+            "",
+            f"  {page} .settings-nav__item:hover {{",
+            "    background: rgba(var(--v-theme-on-surface), 0.045) !important;",
+            "  }",
+            "",
+            f"  {page} .settings-nav__item--active,",
+            f"  {page} .settings-nav__item--active:hover {{",
+            "    background: rgba(var(--v-theme-on-surface), 0.07) !important;",
+            "  }",
+            "}",
+            "",
+            # 需要重启提示条：原生自带 16px 模糊，被通用规则压成透明后补回，
+            # 跟随界面毛玻璃强度。
+            f"{page} .system-config-restart-bar {{",
+            f"  background: {tokens.surface_strong} !important;",
+            f"  background-color: {tokens.surface_strong} !important;",
+            f"  box-shadow: {tokens.shadow} !important;",
+            *_backdrop_filter_lines(blur),
+            f"  border: 1px solid {tokens.border} !important;",
+            "}",
+            "",
+            f"{page} .api-key-panel .v-chip{not_colored},",
+            f"{page} .api-key-panel .v-btn{not_colored},",
+            f"{page} .settings-item__control .v-btn{not_colored} {{",
             f"  background: {primary_soft} !important;",
             "  box-shadow: none !important;",
-            f"  border-color: {border} !important;",
+            f"  border-color: {tokens.border} !important;",
             "}",
         ]
     )
@@ -2435,7 +2518,21 @@ def _component_management_surface_css(stats_card_blur: int) -> str:
             f"  background-color: {surface} !important;",
             f"  border-color: {border} !important;",
             f"  box-shadow: {shadow} !important;",
+            # 原生分段按钮组只有 4px 直角，与同页 14px 圆角的筛选框不协调；
+            # 首尾按钮同步圆角，否则外轮廓的边框会被容器裁出缺口。
+            "  border-radius: 14px !important;",
+            "  overflow: hidden !important;",
             *_backdrop_filter_lines(blur),
+            "}",
+            "",
+            ",\n".join(f"{item} > .v-btn:first-child" for item in component_surfaces)
+            + " {",
+            "  border-radius: 14px 0 0 14px !important;",
+            "}",
+            "",
+            ",\n".join(f"{item} > .v-btn:last-child" for item in component_surfaces)
+            + " {",
+            "  border-radius: 0 14px 14px 0 !important;",
             "}",
             "",
             ",\n".join(fields) + " {",
@@ -2542,9 +2639,13 @@ def _extension_surface_css() -> str:
             "html.astrbot-palette-active #app .v-main .plugin-detail-page .handler-card tr,",
             "html.astrbot-palette-active #app .v-main .plugin-detail-page .handler-card td,",
             "html.astrbot-palette-active #app .v-main .plugin-detail-page .docs-card,",
+            # 4.29-beta.2 起插件页壳类名由 plugin-page-* 改为 plugin-view-*，新旧并存。
             "html.astrbot-palette-active #app .v-main .plugin-page-page,",
             "html.astrbot-palette-active #app .v-main .plugin-page-state,",
             "html.astrbot-palette-active #app .v-main .plugin-page-frame,",
+            "html.astrbot-palette-active #app .v-main .plugin-view-page,",
+            "html.astrbot-palette-active #app .v-main .plugin-view-state,",
+            "html.astrbot-palette-active #app .v-main .plugin-view-frame,",
             "html.astrbot-palette-active #app .v-main .market-plugin-card,",
             "html.astrbot-palette-active #app .v-main .extension-card,",
             "html.astrbot-palette-active #app .v-main .extension-card-text,",
@@ -2704,9 +2805,6 @@ def _platform_dialog_surface_css() -> str:
         "html.astrbot-palette-active .v-overlay-container .v-dialog "
         ".v-card:has(.route-source-cell)"
     )
-    config_drawer = (
-        "html.astrbot-palette-active .v-overlay-container .config-drawer-card"
-    )
 
     solid_surfaces = [
         route_card,
@@ -2725,43 +2823,42 @@ def _platform_dialog_surface_css() -> str:
         f"{route_card} .v-table__wrapper > table > tbody > tr > td",
         f"{route_card} .v-table__wrapper > table > thead > tr > th",
         f"{route_card} .v-data-table-footer",
-        f"{config_drawer}",
-        f"{config_drawer} .config-drawer-header",
-        f"{config_drawer} .config-drawer-content",
-        f"{config_drawer} .config-page",
-        f"{config_drawer} .config-panel",
-        f"{config_drawer} .config-toolbar",
-        f"{config_drawer} .config-content",
-        f"{config_drawer} .config-section",
-        f"{config_drawer} .config-item",
-        f"{config_drawer} .config-item-wrapper",
-        f"{config_drawer} .nested-container",
-        f"{config_drawer} .object-config",
-        f"{config_drawer} .simple-config",
-        f"{config_drawer} .array-item",
-        f"{config_drawer} .object-item",
-        f"{config_drawer} .v-banner.unsaved-changes-banner",
+        *_config_drawer(),
+        *_config_drawer_parts(),
+        *_config_drawer(" .config-page"),
+        *_config_drawer(" .config-panel"),
+        *_config_drawer(" .config-toolbar"),
+        *_config_drawer(" .config-content"),
+        *_config_drawer(" .config-section"),
+        *_config_drawer(" .config-item"),
+        *_config_drawer(" .config-item-wrapper"),
+        *_config_drawer(" .nested-container"),
+        *_config_drawer(" .object-config"),
+        *_config_drawer(" .simple-config"),
+        *_config_drawer(" .array-item"),
+        *_config_drawer(" .object-item"),
+        *_config_drawer(" .v-banner.unsaved-changes-banner"),
     ]
     soft_surfaces = [
         f"{route_card} .v-table__wrapper > table > tbody > tr:hover",
         f"{route_card} .v-field",
         f"{route_card} .v-list",
         f"{route_card} .route-source-mode-link",
-        f"{config_drawer} .v-card",
-        f"{config_drawer} .config-page .v-card",
-        f"{config_drawer} .config-row:hover",
-        f"{config_drawer} .collapsed-config-toggle-row",
-        f"{config_drawer} .plugin-set-display-row",
-        f"{config_drawer} .persona-preview-row",
-        f"{config_drawer} .selected-plugins-full-width",
-        f"{config_drawer} .template-list-editor",
-        f"{config_drawer} .object-editor",
-        f"{config_drawer} .config-item-card",
-        f"{config_drawer} .list-config-item",
-        f"{config_drawer} .storage-cleanup-panel",
-        f"{config_drawer} .v-field",
-        f"{config_drawer} .v-list",
-        f"{config_drawer} .v-list-item",
+        *_config_drawer(" .v-card"),
+        *_config_drawer(" .config-page .v-card"),
+        *_config_drawer(" .config-row:hover"),
+        *_config_drawer(" .collapsed-config-toggle-row"),
+        *_config_drawer(" .plugin-set-display-row"),
+        *_config_drawer(" .persona-preview-row"),
+        *_config_drawer(" .selected-plugins-full-width"),
+        *_config_drawer(" .template-list-editor"),
+        *_config_drawer(" .object-editor"),
+        *_config_drawer(" .config-item-card"),
+        *_config_drawer(" .list-config-item"),
+        *_config_drawer(" .storage-cleanup-panel"),
+        *_config_drawer(" .v-field"),
+        *_config_drawer(" .v-list"),
+        *_config_drawer(" .v-list-item"),
     ]
     bordered = [
         f"{route_card} .v-data-table",
@@ -2770,13 +2867,13 @@ def _platform_dialog_surface_css() -> str:
         f"{route_card} .v-table__wrapper > table > thead > tr > th",
         f"{route_card} .v-table__wrapper > table > tbody > tr > td",
         f"{route_card} .v-field",
-        f"{config_drawer}",
-        f"{config_drawer} .v-divider",
-        f"{config_drawer} .config-section",
-        f"{config_drawer} .config-row",
-        f"{config_drawer} .config-item",
-        f"{config_drawer} .nested-container",
-        f"{config_drawer} .v-field",
+        *_config_drawer(),
+        *_config_drawer(" .v-divider"),
+        *_config_drawer(" .config-section"),
+        *_config_drawer(" .config-row"),
+        *_config_drawer(" .config-item"),
+        *_config_drawer(" .nested-container"),
+        *_config_drawer(" .v-field"),
     ]
 
     return "\n".join(

@@ -477,9 +477,6 @@ class SceneContextMixin:
             except Exception:
                 calendar_timeline = {}
         calendar_candidates: list[dict[str, Any]] = []
-        scene_owner = self._proactive_calendar_candidate_owner(
-            str(user.get("user_id") or "") if isinstance(user, dict) else ""
-        )
         candidates_getter = getattr(self, "_agenda_calendar_candidates_store", None)
         if callable(candidates_getter):
             try:
@@ -500,7 +497,6 @@ class SceneContextMixin:
                         if isinstance(item, dict)
                         and _single_line(item.get("title"), 100)
                         and str(item.get("lifecycle_state") or item.get("lifecycle") or "candidate") not in {"confirmed", "active", "completed", "cancelled", "expired"}
-                        and self._proactive_calendar_candidate_owned_by(item, scene_owner)
                     ][:8]
             except Exception:
                 calendar_candidates = []

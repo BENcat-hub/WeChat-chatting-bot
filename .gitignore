@@ -93,3 +93,24 @@ bertvits2/jieba.cache
 # 人味儿评估语料（含真实聊天内容，不入库）
 _restore-20261111/corpus-*.json
 _restore-20261111/eval-*.json
+
+# ---- 2026-12-31 上传前清理：训练数据 / 模型备份 / 临时安装 / 任务残留 ----
+rvc-backend/train/
+rvc-backend/train_src/
+rvc-backend/train_meta/
+models_backup/
+pip-unpack-*/
+pip-install-*/
+pip-build-tracker-*/
+pip-ephem-wheel-cache-*/
+comtypes-gen-*.lock
+_commit_msg*.txt
+astrbot/data/user_preferences.json
+astrbot/data/plugins/data/
+astrbot/data/plugins/_backup-plugins-*/
+akasha-bridge/*.wav
+akasha-bridge/_probe_*.json
+akasha-bridge/wxui-spec-*.json
+_restore-20261111/probe_audio/
+data/phone_tunnel.json
+secrets/qqmusic_credential.json

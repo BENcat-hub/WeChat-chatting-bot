@@ -16,7 +16,9 @@ from .sensitive_data import redact_sensitive_value
 PORTABLE_FORMAT = "astrbot-memory-jsonl"
 PORTABLE_VERSION = 1
 MAX_PORTABLE_BYTES = 64 * 1024 * 1024
+MAX_PORTABLE_RECORDS = 200_000
 PORTABLE_EXPORT_PAGE_SIZE = 500
+PORTABLE_IMPORT_BATCH_SIZE = 200
 
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -28,6 +30,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "knowledge_graph.retrieval_expansion_enabled": False,
         "memory_injection.top_k": 4,
         "memory_injection.max_chars": 1400,
+        "memory_injection.max_item_chars": 240,
         "context_orchestration.query_mode": "current_message",
         "memory_summary.min_events": 12,
         "memory_summary.trigger_event_count": 24,
@@ -38,8 +41,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "retrieval_advanced.embedding_backfill_enabled": True,
         "knowledge_graph.enabled": True,
         "knowledge_graph.retrieval_expansion_enabled": True,
-        "memory_injection.top_k": 6,
+        "memory_injection.top_k": 4,
         "memory_injection.max_chars": 1800,
+        "memory_injection.max_item_chars": 240,
         "context_orchestration.query_mode": "current_message",
         "memory_summary.min_events": 8,
         "memory_summary.trigger_event_count": 12,
@@ -53,11 +57,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "knowledge_graph.retrieval_expansion_enabled": True,
         "memory_injection.top_k": 8,
         "memory_injection.max_chars": 2400,
+        "memory_injection.max_item_chars": 240,
         "context_orchestration.query_mode": "current_message",
-        "context_orchestration_advanced.self_timeline_limit": 2,
+        "context_orchestration_advanced.self_timeline_limit": 4,
         "context_orchestration_advanced.user_profile_limit": 2,
         "context_orchestration_advanced.current_window_limit": 3,
-        "context_orchestration_advanced.conversation_summary_limit": 2,
+        "context_orchestration_advanced.conversation_summary_limit": 3,
         "context_orchestration_advanced.stable_memory_limit": 4,
         "memory_summary.min_events": 8,
         "memory_summary.trigger_event_count": 12,
@@ -201,23 +206,20 @@ def detect_preset(config: ConfigView) -> str:
     return "custom"
 
 
-def persist_runtime_config(raw: dict[str, Any], data_dir: Path) -> Path:
-    data_dir = Path(data_dir)
-    root = data_dir.parent.parent if data_dir.parent.name == "plugin_data" else data_dir.parent
-    path = root / "config" / "astrbot_plugin_memory_companion_config.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(suffix=".tmp", prefix=path.stem, dir=str(path.parent))
+def persist_runtime_config(raw: dict[str, Any], updates: dict[str, Any]) -> str:
+    save_config = getattr(raw, "save_config", None)
+    if not callable(save_config):
+        raise RuntimeError("AstrBot plugin configuration saving is unavailable")
+
+    previous = dict(raw)
+    raw.update(updates)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(raw, handle, ensure_ascii=False, indent=2)
-        os.replace(temp_name, path)
+        save_config()
     except Exception:
-        try:
-            os.unlink(temp_name)
-        except OSError:
-            pass
+        raw.clear()
+        raw.update(previous)
         raise
-    return path
+    return str(getattr(raw, "config_path", ""))
 
 
 def scan_plugin_conflicts(plugin_root: Path) -> list[dict[str, Any]]:
@@ -270,6 +272,15 @@ async def build_operational_report(service: Any) -> dict[str, Any]:
         warnings.append("Embedding 已启用但未指定 Provider，将依赖自动发现。")
     if calls <= 0:
         warnings.append("还没有模型调用统计，Token 与耗时结论暂无样本。")
+    recovery_failure = (stats.get("wal") or {}).get("last_recovery_failure") or {}
+    if isinstance(recovery_failure, dict) and recovery_failure:
+        diagnostics = recovery_failure.get("diagnostics") or {}
+        hint = clean_text(diagnostics.get("hint"), 400)
+        reason = clean_text(recovery_failure.get("reason"), 80) or "database_unavailable"
+        warnings.append(
+            "记忆库最近一次写入被拒绝（原因码：%s）。%s"
+            % (reason, hint or "请在面板重试，或检查数据目录权限与占用情况。")
+        )
     return {
         "preset": detect_preset(service.config),
         "preset_label": PRESET_LABELS[detect_preset(service.config)],
@@ -304,10 +315,65 @@ async def build_operational_report(service: Any) -> dict[str, Any]:
 
 
 class PortableMemoryArchive:
-    def __init__(self, store: Any, data_dir: Path):
+    """Export/import portable JSONL archives.
+
+    P5: import/export entry points accept a caller supplied path.  Until now
+    only the config writer constrained paths, so a page API caller could point
+    the importer at any file on disk.  allowed_roots keeps archives inside the
+    plugin data directory (and its parent, so a backup exported to a sibling
+    directory stays importable) while still allowing callers to widen the set
+    explicitly.
+    """
+
+    def __init__(
+        self,
+        store: Any,
+        data_dir: Path,
+        allowed_roots: tuple[Path, ...] | None = None,
+    ):
         self.store = store
         self.data_dir = Path(data_dir)
         self.export_dir = self.data_dir / "exports"
+        if allowed_roots is None:
+            allowed_roots = (self.data_dir, self.data_dir.parent)
+        self.allowed_roots = tuple(Path(root).expanduser() for root in allowed_roots)
+
+    def _resolved_root(self, root: Path) -> Path | None:
+        try:
+            return Path(root).expanduser().resolve(strict=False)
+        except OSError:
+            return None
+
+    def _is_inside_allowed_roots(self, resolved: Path) -> bool:
+        for root in self.allowed_roots:
+            base = self._resolved_root(root)
+            if base is None:
+                continue
+            if resolved == base or base in resolved.parents:
+                return True
+        return False
+
+    def _resolve_source_path(self, path: str) -> Path:
+        """Resolve an archive path and refuse anything outside allowed roots."""
+        raw = clean_text(path, 1024)
+        if not raw:
+            raise ValueError("portable archive path is required")
+        if ".." in Path(raw.replace(chr(92), "/")).parts:
+            raise ValueError("portable archive path must not contain two dots")
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            # Relative archive paths are resolved against the plugin data dir,
+            # never against whatever cwd the bot process happens to run in.
+            candidate = self.data_dir / candidate
+        try:
+            resolved = candidate.resolve(strict=False)
+        except OSError as exc:
+            raise ValueError(
+                f"portable archive path cannot be resolved: {clean_text(exc, 120)}"
+            ) from exc
+        if not self._is_inside_allowed_roots(resolved):
+            raise ValueError("portable archive path is outside the plugin data directory")
+        return resolved
 
     async def export(self) -> dict[str, Any]:
         stats = await self.store.stats()
@@ -370,10 +436,11 @@ class PortableMemoryArchive:
         return {"path": str(path), "counts": counts, "format": PORTABLE_FORMAT, "version": PORTABLE_VERSION}
 
     def preview(self, path: str) -> dict[str, Any]:
-        header, records = self._read(path)
+        resolved = self._resolve_source_path(path)
+        header, records = self._read(str(resolved))
         counts = Counter(str(item.get("record_type") or "unknown") for item in records)
         return {
-            "path": str(Path(path).expanduser().resolve()),
+            "path": str(resolved),
             "format": header.get("format"),
             "version": header.get("version"),
             "exported_at": header.get("exported_at"),
@@ -383,18 +450,20 @@ class PortableMemoryArchive:
         }
 
     async def import_data(self, path: str) -> dict[str, Any]:
-        header, records = self._read(path)
+        resolved = self._resolve_source_path(path)
+        header, records = self._read(str(resolved))
         preview_counts = Counter(str(item.get("record_type") or "unknown") for item in records)
-        backup = self.store.backup(".before_portable_import")
+        backup = await self.store.backup_async(".before_portable_import")
         batch_id = await self.store.add_import_batch(
             source_plugin=clean_text(header.get("plugin"), 120) or "portable_jsonl",
-            source_path=str(Path(path).expanduser().resolve()),
+            source_path=str(resolved),
             mode=f"portable_v{PORTABLE_VERSION}",
             stats={"preview_counts": dict(preview_counts)},
         )
         imported: Counter[str] = Counter()
         skipped: Counter[str] = Counter()
         errors: list[str] = []
+        ops: list[dict[str, Any]] = []
         for index, item in enumerate(records, start=2):
             kind = clean_text(item.get("record_type"), 40)
             data = item.get("data")
@@ -402,101 +471,135 @@ class PortableMemoryArchive:
                 skipped[kind or "unknown"] += 1
                 continue
             try:
-                if kind == "memory":
-                    record = self._memory_record(data, batch_id)
-                    if not record.content:
-                        skipped[kind] += 1
-                        continue
-                    await self.store.insert_memory(record)
-                elif kind == "identity":
-                    await self.store.upsert_identity(
-                        platform=clean_text(data.get("platform"), 80),
-                        entity=EntityRef(
-                            kind=clean_text(data.get("entity_kind"), 40) or "user",
-                            id=clean_text(data.get("entity_id"), 120),
-                            name=clean_text(data.get("display_name"), 80),
-                            role=clean_text(data.get("role"), 80) or "unknown",
-                        ),
-                        aliases=self._list(data.get("aliases")),
-                        profile=self._dict(data.get("profile")),
-                        confidence=self._float(data.get("confidence"), 0.6),
-                    )
-                elif kind == "relationship":
-                    await self.store.upsert_relationship(
-                        subject=EntityRef(
-                            kind=clean_text(data.get("subject_kind"), 40),
-                            id=clean_text(data.get("subject_id"), 120),
-                            name=clean_text(data.get("subject_name"), 80),
-                        ),
-                        object=EntityRef(
-                            kind=clean_text(data.get("object_kind"), 40),
-                            id=clean_text(data.get("object_id"), 120),
-                            name=clean_text(data.get("object_name"), 80),
-                        ),
-                        relation_type=clean_text(data.get("relation_type"), 80),
-                        scope=clean_text(data.get("scope"), 40),
-                        session_id=clean_text(data.get("session_id"), 200),
-                        group_id=clean_text(data.get("group_id"), 120),
-                        visibility=clean_text(data.get("visibility"), 40) or "internal",
-                        evidence=clean_text(data.get("evidence"), 1000),
-                        confidence=self._float(data.get("confidence"), 0.6),
-                        review_status=clean_text(data.get("review_status"), 40) or "auto",
-                        source_memory_id=clean_text(data.get("source_memory_id"), 120),
-                        metadata=self._dict(data.get("metadata")),
-                    )
-                elif kind == "timeline":
-                    metadata = self._dict(data.get("metadata"))
-                    metadata.setdefault("message_id", clean_text(data.get("message_id") or data.get("id"), 120))
-                    metadata["portable_import_batch_id"] = batch_id
-                    timeline_id = await self.store.add_timeline_event(
-                        event_type=clean_text(data.get("event_type"), 80),
-                        session_id=clean_text(data.get("session_id"), 200),
-                        scope=clean_text(data.get("scope"), 40),
-                        subject_id=clean_text(data.get("subject_id"), 120),
-                        object_id=clean_text(data.get("object_id"), 120),
-                        content=clean_text(data.get("content"), 4000),
-                        metadata=metadata,
-                        occurred_at=clean_text(data.get("occurred_at"), 80),
-                    )
-                    if clean_text(data.get("summarized_at"), 80):
-                        await self.store.mark_timeline_summarized([timeline_id])
-                elif kind == "acl_rule":
-                    await self.store.upsert_acl_rule(
-                        owner_scope=clean_text(data.get("owner_scope"), 40),
-                        owner_id=clean_text(data.get("owner_id"), 160),
-                        reader_scope=clean_text(data.get("reader_scope"), 40),
-                        reader_id=clean_text(data.get("reader_id"), 160),
-                        effect=clean_text(data.get("effect"), 20) or "allow",
-                        enabled=bool(data.get("enabled", True)),
-                        note=clean_text(data.get("note"), 300),
-                    )
-                elif kind == "acl_policy":
-                    policy_values = {
-                        "window_scope": clean_text(data.get("window_scope"), 40),
-                        "window_id": clean_text(data.get("window_id"), 160),
-                        "read_mode": clean_text(data.get("read_mode"), 20),
-                        "share_mode": clean_text(data.get("share_mode"), 20),
-                    }
-                    for feature in ("capture_enabled", "recall_enabled"):
-                        if feature in data:
-                            policy_values[feature] = data.get(feature)
-                    await self.store.upsert_acl_policy(**policy_values)
-                else:
-                    skipped[kind or "unknown"] += 1
-                    continue
-                imported[kind] += 1
+                op = self._import_operation(kind, data, batch_id)
             except Exception as exc:
                 skipped[kind or "unknown"] += 1
                 if len(errors) < 20:
                     errors.append(f"line {index}: {type(exc).__name__}: {clean_text(exc, 180)}")
+                continue
+            if op is None:
+                skipped[kind or "unknown"] += 1
+                continue
+            op["line"] = index
+            ops.append(op)
+        # 批量写入：分批单事务一次 commit，避免每条记录一个独立事务 + fsync。
+        for start in range(0, len(ops), PORTABLE_IMPORT_BATCH_SIZE):
+            chunk = ops[start : start + PORTABLE_IMPORT_BATCH_SIZE]
+            results = await self.store.import_batch_ops(chunk)
+            for op, result in zip(chunk, results):
+                op_kind = op["kind"]
+                if result.get("ok"):
+                    imported[op_kind] += 1
+                    continue
+                skipped[op_kind] += 1
+                if len(errors) < 20:
+                    code = result.get("code") or "import_op_error"
+                    message = clean_text(result.get("error"), 180)
+                    detail = f": {message}" if message else ""
+                    errors.append(f"line {op.get('line')}: {code}{detail}")
         return {
-            "path": str(Path(path).expanduser().resolve()),
+            "path": str(resolved),
             "backup": str(backup),
             "batch_id": batch_id,
             "imported": dict(imported),
             "skipped": dict(skipped),
             "errors": errors,
         }
+
+    def _import_operation(
+        self, kind: str, data: dict[str, Any], batch_id: str
+    ) -> dict[str, Any] | None:
+        """把一条导入记录转换为批量写入 op；无法导入的记录返回 None。"""
+        if kind == "memory":
+            record = self._memory_record(data, batch_id)
+            if not record.content:
+                return None
+            return {"kind": "memory", "record": record}
+        if kind == "identity":
+            return {
+                "kind": "identity",
+                "params": {
+                    "platform": clean_text(data.get("platform"), 80),
+                    "entity": EntityRef(
+                        kind=clean_text(data.get("entity_kind"), 40) or "user",
+                        id=clean_text(data.get("entity_id"), 120),
+                        name=clean_text(data.get("display_name"), 80),
+                        role=clean_text(data.get("role"), 80) or "unknown",
+                    ),
+                    "aliases": self._list(data.get("aliases")),
+                    "profile": self._dict(data.get("profile")),
+                    "confidence": self._float(data.get("confidence"), 0.6),
+                },
+            }
+        if kind == "relationship":
+            return {
+                "kind": "relationship",
+                "params": {
+                    "subject": EntityRef(
+                        kind=clean_text(data.get("subject_kind"), 40),
+                        id=clean_text(data.get("subject_id"), 120),
+                        name=clean_text(data.get("subject_name"), 80),
+                    ),
+                    "object": EntityRef(
+                        kind=clean_text(data.get("object_kind"), 40),
+                        id=clean_text(data.get("object_id"), 120),
+                        name=clean_text(data.get("object_name"), 80),
+                    ),
+                    "relation_type": clean_text(data.get("relation_type"), 80),
+                    "scope": clean_text(data.get("scope"), 40),
+                    "session_id": clean_text(data.get("session_id"), 200),
+                    "group_id": clean_text(data.get("group_id"), 120),
+                    "visibility": clean_text(data.get("visibility"), 40) or "internal",
+                    "evidence": clean_text(data.get("evidence"), 1000),
+                    "confidence": self._float(data.get("confidence"), 0.6),
+                    "review_status": clean_text(data.get("review_status"), 40) or "auto",
+                    "source_memory_id": clean_text(data.get("source_memory_id"), 120),
+                    "metadata": self._dict(data.get("metadata")),
+                },
+            }
+        if kind == "timeline":
+            metadata = self._dict(data.get("metadata"))
+            metadata.setdefault("message_id", clean_text(data.get("message_id") or data.get("id"), 120))
+            metadata["portable_import_batch_id"] = batch_id
+            return {
+                "kind": "timeline",
+                "params": {
+                    "event_type": clean_text(data.get("event_type"), 80),
+                    "session_id": clean_text(data.get("session_id"), 200),
+                    "scope": clean_text(data.get("scope"), 40),
+                    "subject_id": clean_text(data.get("subject_id"), 120),
+                    "object_id": clean_text(data.get("object_id"), 120),
+                    "content": clean_text(data.get("content"), 4000),
+                    "metadata": metadata,
+                    "occurred_at": clean_text(data.get("occurred_at"), 80),
+                },
+                "summarize": bool(clean_text(data.get("summarized_at"), 80)),
+            }
+        if kind == "acl_rule":
+            return {
+                "kind": "acl_rule",
+                "params": {
+                    "owner_scope": clean_text(data.get("owner_scope"), 40),
+                    "owner_id": clean_text(data.get("owner_id"), 160),
+                    "reader_scope": clean_text(data.get("reader_scope"), 40),
+                    "reader_id": clean_text(data.get("reader_id"), 160),
+                    "effect": clean_text(data.get("effect"), 20) or "allow",
+                    "enabled": bool(data.get("enabled", True)),
+                    "note": clean_text(data.get("note"), 300),
+                },
+            }
+        if kind == "acl_policy":
+            policy_values = {
+                "window_scope": clean_text(data.get("window_scope"), 40),
+                "window_id": clean_text(data.get("window_id"), 160),
+                "read_mode": clean_text(data.get("read_mode"), 20),
+                "share_mode": clean_text(data.get("share_mode"), 20),
+            }
+            for feature in ("capture_enabled", "recall_enabled"):
+                if feature in data:
+                    policy_values[feature] = data.get(feature)
+            return {"kind": "acl_policy", "params": policy_values}
+        return None
 
     @staticmethod
     def _write_line(handle: Any, payload: dict[str, Any]) -> None:
@@ -657,6 +760,10 @@ class PortableMemoryArchive:
                         raise ValueError("unsupported portable archive version")
                     continue
                 records.append(item)
+                if len(records) > MAX_PORTABLE_RECORDS:
+                    raise ValueError(
+                        f"portable archive has more than {MAX_PORTABLE_RECORDS} records"
+                    )
         if not header:
             raise ValueError("portable archive header is missing")
         declared_counts = header.get("counts")

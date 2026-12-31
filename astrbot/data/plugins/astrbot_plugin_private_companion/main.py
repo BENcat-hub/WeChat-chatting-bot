@@ -128,7 +128,6 @@ from .helpers import (
     _group_link_message_context,
     _missing_optional_model_dependency,
     _normalize_outbound_punctuation_flow,
-    _apply_wechat_chat_style,
     _now_ts,
     _normalize_timezone_name,
     _normalize_timezone_setting,
@@ -385,15 +384,12 @@ from .segmented_message import (
     component_order_from_owner,
     component_strategies_from_owner,
     flatten_component_chunks,
-    fit_segments_to_budget,
     has_fenced_llm_segment_marker,
-    limit_planned_segments,
     LLM_SEGMENT_MARKER,
     normalize_component_strategy,
     parse_llm_segment_control,
     plan_component_chunks,
     sanitize_llm_segment_control_tokens,
-    segment_exceeds_granularity,
     split_llm_controlled_text,
     strip_llm_segment_marker_lines,
 )
@@ -469,7 +465,6 @@ except ModuleNotFoundError as exc:
 from .event_dispatch import EventDispatchMixin, _ON_WAITING_LLM_REQUEST
 from .reading_archive import ReadingArchiveMixin
 from .news_exploration import NewsExplorationMixin
-from .meme_lookup import MemeLookupMixin
 try:
     from .self_timeline import SelfTimelineMixin
 except ModuleNotFoundError as exc:
@@ -1793,7 +1788,6 @@ class PrivateCompanionPlugin(
     EventDispatchMixin,
     ReadingArchiveMixin,
     NewsExplorationMixin,
-    MemeLookupMixin,
     SelfTimelineMixin,
     AtRelayMixin,
     Star,
@@ -2868,7 +2862,10 @@ class PrivateCompanionPlugin(
                 "ok": True, "state": "not_required", "code": "scoped_persona_erase_not_required",
             }
             synchronizer = getattr(self, "req041_scoped_projection_sync", None)
-            if synchronizer is None and self._req041_persona_remote_cleanup_required():
+            migration_status = getattr(self, "req041_migration_status", None)
+            if synchronizer is None and isinstance(migration_status, dict) and (
+                migration_status.get("required") or migration_status.get("scoped_required")
+            ):
                 return {"ok": False, "message": "人格分域清理暂不可用", "code": "scoped_persona_erase_unavailable"}
             if synchronizer is not None:
                 persona_ref = scoped_persona_ref(pid)
@@ -4681,6 +4678,8 @@ class PrivateCompanionPlugin(
         self._private_companion_instance_guard_enabled = True
         self._private_companion_duplicate_instance = False
         super().__init__(context)
+        from .log_buffer import install_log_buffer
+        install_log_buffer()
         initialize_plugin_entrypoint_state(
             self,
             context,
@@ -4963,6 +4962,12 @@ class PrivateCompanionPlugin(
                 self_id = ids[0]
         if not sender_id or not self_id:
             return {}
+        # Fold alias identities onto their canonical subject before the person
+        # key is built.  Otherwise two aliases still create two people and the
+        # last speaker overwrites the shared row's person pointer.
+        canonical_sender = self._canonical_private_user_id(sender_id)
+        if canonical_sender and canonical_sender != sender_id:
+            sender_id = canonical_sender
         namespace = _single_line(subject_namespace, 160).lower()
         if not namespace:
             namespace = f"{platform}:bot" if sender_id == self_id else f"{platform}:user"
@@ -6401,7 +6406,7 @@ class PrivateCompanionPlugin(
             return {"ok": False, "code": "scoped_projection_not_initialized", "scopes": []}
         synchronizer.mark_dirty()
         async with self._data_lock:
-            snapshots = await asyncio.to_thread(self._req041_legacy_snapshots_locked)
+            snapshots = self._req041_legacy_snapshots_locked()
         results: list[dict[str, Any]] = []
         for source_scope, snapshot in snapshots:
             results.append(await asyncio.to_thread(
@@ -6881,40 +6886,6 @@ class PrivateCompanionPlugin(
                 return False
         return True
 
-    def _req041_persona_remote_cleanup_required(self) -> bool:
-        """Require remote cleanup only when this persona may have published scopes."""
-        status = getattr(self, "req041_migration_status", None)
-        if not isinstance(status, dict):
-            return False
-        was_bound = self._req041_memory_scope_was_bound()
-        if status.get("required"):
-            if status.get("memory_bound") or was_bound:
-                return True
-            coordinator = getattr(self, "req041_migration_coordinator", None)
-            status_getter = getattr(coordinator, "status", None)
-            if callable(status_getter):
-                try:
-                    control = status_getter()
-                except Exception:
-                    control = {}
-                if isinstance(control, dict) and control.get("memory_version") == "not-detected":
-                    return False
-            return True
-        if not status.get("scoped_required"):
-            return False
-        if status.get("memory_bound") or was_bound:
-            return True
-        coordinator = getattr(self, "req041_migration_coordinator", None)
-        status_getter = getattr(coordinator, "status", None)
-        if callable(status_getter):
-            try:
-                control = status_getter()
-            except Exception:
-                control = {}
-            if isinstance(control, dict) and control.get("source_schema_version") == "req041-fresh-v1":
-                return False
-        return True
-
     def _req041_erase_scoped_persona_data(
         self,
         persona_id: str,
@@ -6923,7 +6894,8 @@ class PrivateCompanionPlugin(
     ) -> dict[str, Any]:
         synchronizer = getattr(self, "req041_scoped_projection_sync", None)
         if synchronizer is None:
-            if self._req041_persona_remote_cleanup_required():
+            status = getattr(self, "req041_migration_status", None)
+            if isinstance(status, dict) and (status.get("required") or status.get("scoped_required")):
                 return {"ok": False, "state": "degraded", "code": "scoped_persona_erase_unavailable"}
             return {"ok": True, "state": "not_required", "code": "scoped_persona_erase_not_required"}
         persona_ref = scoped_persona_ref(persona_id)
@@ -8129,7 +8101,7 @@ class PrivateCompanionPlugin(
             if status.get("phase") in {"S3", "S4"}:
                 try:
                     async with self._data_lock:
-                        legacy_snapshots = await asyncio.to_thread(self._req041_legacy_snapshots_locked)
+                        legacy_snapshots = self._req041_legacy_snapshots_locked()
                     backfiller = await asyncio.to_thread(
                         MigrationBackfill,
                         coordinator=coordinator,
@@ -10491,7 +10463,7 @@ class PrivateCompanionPlugin(
                 allowed_private_tts_tokens=set(protected_tts_tokens.keys()) if isinstance(protected_tts_tokens, dict) else None,
             )
             if not bool(runtime_persona_setting(self, 'enable_tts_enhancement', False)):
-                cleaned = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
+                cleaned = re.sub(r"</?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
             cleaned = sanitize_llm_segment_control_tokens(cleaned)
             if cleaned != original:
                 changed = True
@@ -10543,7 +10515,7 @@ class PrivateCompanionPlugin(
                 ),
             )
             if not bool(runtime_persona_setting(self, 'enable_tts_enhancement', False)):
-                cleaned = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
+                cleaned = re.sub(r"</?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
             cleaned = sanitize_llm_segment_control_tokens(cleaned)
             if cleaned:
                 cleaned_chain.append(Plain(cleaned) if cleaned != original else component)
@@ -11631,7 +11603,7 @@ class PrivateCompanionPlugin(
             if isinstance(protected_tts_tokens, dict) else None,
         )
         if not bool(runtime_persona_setting(self, 'enable_tts_enhancement', False)):
-            cleaned = re.sub(r"</?(?:pc_)?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
+            cleaned = re.sub(r"</?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
         cleaned = sanitize_llm_segment_control_tokens(cleaned)
         return cleaned
 
@@ -11665,137 +11637,7 @@ class PrivateCompanionPlugin(
                 "分段前已移除内部控制标记: session=%s",
                 _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
             )
-        cleaned_chunks = self._humanize_split_chunks(cleaned_chunks, event)
         return cleaned_chunks
-
-    def _soft_break_after_particle(self, text: str, min_len: int = 14, tail_min: int = 6) -> str:
-        """语气词后面接新小句时补一个逗号（只在长句里动手，避免把短句切碎）。"""
-        if not text or len(text) < min_len:
-            return text
-        particles = "了吧啊呢嘛呀哦"
-        stops = "，。！？、；：…~～\n 「」《》『』"
-        out: list[str] = []
-        n = len(text)
-        for idx, ch in enumerate(text):
-            out.append(ch)
-            if ch not in particles:
-                continue
-            nxt = text[idx + 1] if idx + 1 < n else ""
-            if not nxt or nxt in stops or nxt in "吗呢吧啊呀哦嘛了的":
-                continue
-            if n - (idx + 1) < tail_min:
-                continue
-            out.append("，")
-        return "".join(out)
-
-    def _humanize_split_chunks(
-        self,
-        chunks: list[list[Any]],
-        event: AstrMessageEvent | None = None,
-    ) -> list[list[Any]]:
-        """按本轮字数上限把过长的气泡拆成几条（只切分，不改写）。"""
-        if not bool(runtime_persona_setting(self, "humanize_short_bubbles", True)):
-            return chunks
-        cap = int(getattr(self, "_last_budget_cap", 0) or 0)
-        if cap < 4:
-            return chunks
-        # 技术回答（命令行、包名、路径）不切条：切开会让命令断在半截
-        _flat = " ".join(
-            str(getattr(comp, "text", "") or "")
-            for chunk in chunks
-            for comp in (chunk or [])
-        )
-        if re.search(r"(?:pip |python |npm |sudo |cd |git |\.py|/|\.exe|--?\w{2,})", _flat):
-            return chunks
-        try:
-            max_segments = int(
-                runtime_persona_setting(self, "segmented_proactive_max_segments", 4) or 4
-            )
-        except Exception:
-            max_segments = 4
-        max_segments = max(1, min(6, max_segments))
-
-        def _split(text: str) -> list[str]:
-            # 没有标点的长句，退一步在「就/也/才/都/又/还」这类连接词前断，读起来仍像人话
-            text = self._soft_break_after_particle(text)
-            text = re.sub(r"(?<=[一-鿿])(?=[就也才又还而且但可])", "，", text)
-            raw = re.split(r"([，,、；;：:\s。！？!?…~～]+)", text)
-            pieces: list[str] = []
-            buf = ""
-            for part in raw:
-                if not part:
-                    continue
-                if re.fullmatch(r"[，,、；;：:\s。！？!?…~～]+", part):
-                    if buf:
-                        pieces.append(buf)
-                        buf = ""
-                    continue
-                buf += part
-            if buf:
-                pieces.append(buf)
-            if not pieces:
-                return [text]
-            packed: list[str] = []
-            cur = ""
-            for piece in pieces:
-                # 太碎的片段（<4 字）不单独成条，粘回上一条，避免出现「我这边」这种半截话
-                if len(piece) < 4 and packed:
-                    packed[-1] = (packed[-1] + " " + piece).strip()
-                    continue
-                candidate = piece if not cur else (cur + " " + piece)
-                if len(candidate) <= cap:
-                    cur = candidate
-                else:
-                    if cur:
-                        packed.append(cur)
-                    cur = piece
-                while len(cur) > cap:
-                    # 宁可整块留长，也不半路砍断词句
-                    packed.append(cur)
-                    cur = ""
-                    break
-            if cur:
-                packed.append(cur)
-            return packed or [text]
-
-        out: list[list[Any]] = []
-        for chunk in chunks:
-            plains = [comp for comp in chunk if isinstance(comp, Plain)]
-            others = [comp for comp in chunk if not isinstance(comp, Plain)]
-            if len(plains) != 1:
-                out.append(chunk)
-                continue
-            text = str(getattr(plains[0], "text", "") or "").strip()
-            if len(text) <= cap:
-                out.append(chunk)
-                continue
-            pieces = _split(text)
-            if len(pieces) <= 1:
-                out.append(chunk)
-                continue
-            out.append([Plain(pieces[0])] + others)
-            for piece in pieces[1:]:
-                out.append([Plain(piece)])
-        if len(out) > max_segments:
-            merged: list[list[Any]] = out[: max_segments - 1]
-            tail_texts = []
-            for chunk in out[max_segments - 1:]:
-                chunk_text = " ".join(
-                    str(getattr(comp, "text", "") or "").strip()
-                    for comp in chunk
-                    if isinstance(comp, Plain)
-                ).strip()
-                if chunk_text:
-                    tail_texts.append(chunk_text)
-            if tail_texts:
-                merged.append([Plain(" ".join(tail_texts))])
-            out = merged
-
-        try:
-            setattr(event, "_private_companion_humanize_split", True)
-        except Exception:
-            pass
-        return out
 
     def _llm_controlled_segmenting_allowed(self, event: AstrMessageEvent | None = None) -> bool:
         """Return whether the current conversation may use LLM boundaries."""
@@ -11834,8 +11676,7 @@ class PrivateCompanionPlugin(
             "长文、教程、代码 等连续性较高的表述尽量少用分段。"
             "\n使用方法：每个消息边界都必须使用下面的完整标记： {{split_marker}}，并让它单独占一行，不能添加引号，也不能把它放进代码块。"
             "\n示例：第一段内容\n{{split_marker}}\n第二段内容。"
-            "\n分段粒度：像真人发微信一样，一条消息只说一句，尽量在 20 个字以内；想接着说下一句就再发一条消息，不要用逗号把好几句话串成一条长消息。"
-            "\n只有上述方法可以实现发送多条消息，换行和连续换行都不会作为多条消息发送。"
+            "\n只有上述方法可以实现发送多条消息，换行和连续换行都不会作为多条消息发送。（仅在确有必要时使用）。"
         )
 
     def _llm_controlled_segmenting_prompt(self) -> str:
@@ -12020,31 +11861,14 @@ class PrivateCompanionPlugin(
         if not plugin_rules_enabled or any(
             item.suppress_plugin_rule_split for item in parse_results
         ):
-            planned = []
-            for segments in parsed_buffers:
-                buffer_parts: list[str] = []
-                for segment in segments:
-                    cleaned = apply_common_transforms(segment)
-                    if not cleaned:
-                        continue
-                    # 模型自己用标记切了段，但每段里还挤着好几句（逗号串成长句）：
-                    # 这种情况仍然按规则再切一次，否则「一条消息只说一句」形同虚设。
-                    if plugin_rules_enabled and self._segment_exceeds_granularity(
-                        cleaned, event=event, umo=umo
-                    ):
-                        parts = [
-                            str(part).strip()
-                            for part in self._split_proactive_text(
-                                cleaned, event=event, umo=umo
-                            )
-                            if str(part).strip()
-                        ]
-                        if len(parts) >= 2:
-                            buffer_parts.extend(parts)
-                            continue
-                    buffer_parts.append(cleaned)
-                planned.append(buffer_parts)
-            planned = self._limit_planned_segments(planned, event=event, umo=umo)
+            planned = [
+                [
+                    cleaned
+                    for segment in segments
+                    if (cleaned := apply_common_transforms(segment))
+                ]
+                for segments in parsed_buffers
+            ]
             if event is not None and len(planned) == 1 and len(planned[0]) >= 2:
                 setattr(
                     event,
@@ -12105,11 +11929,6 @@ class PrivateCompanionPlugin(
                 max_segments_override=remaining + 1,
             )
             additions = max(0, len(candidate) - 1)
-            if additions > remaining > 0:
-                # 段里有好几句，但剩余名额不够整段切完：按名额切，尾巴并回最后一段，
-                # 不要整段放弃（否则模型自己切出来的长段会原样发出去）。
-                candidate = fit_segments_to_budget(candidate, remaining)
-                additions = max(0, len(candidate) - 1)
             if additions <= 0 or additions > remaining:
                 continue
             result[buffer_index][segment_index] = candidate
@@ -12150,48 +11969,6 @@ class PrivateCompanionPlugin(
                 tuple(flattened_ids_by_buffer[0]),
             )
         return flattened_buffers
-
-    _SEGMENT_GRANULARITY_CHARS = 20
-
-    def _segment_granularity_chars(self) -> int:
-        """一条微信消息「一句话」的字数上限，与分段提示词里的 20 字对齐。"""
-
-        return max(
-            8,
-            _safe_int(
-                runtime_persona_setting(
-                    self, "segmented_proactive_granularity_chars", self._SEGMENT_GRANULARITY_CHARS
-                ),
-                self._SEGMENT_GRANULARITY_CHARS,
-                8,
-                60,
-            ),
-        )
-
-    def _segment_exceeds_granularity(self, text: str, *, event: Any = None, umo: str = "") -> bool:
-        """这段是不是「一句塞了好几句」的长段（值得再用规则切一次）。"""
-
-        return segment_exceeds_granularity(text, self._segment_granularity_chars())
-
-    def _limit_planned_segments(
-        self,
-        planned: list[list[str]],
-        *,
-        event: Any = None,
-        umo: str = "",
-    ) -> list[list[str]]:
-        """把再切之后的分段压回 max_segments，超出部分并进最后一段。"""
-
-        max_segments = max(
-            1,
-            _safe_int(
-                self._segmented_setting("max_segments", event=event, umo=umo, default=3),
-                3,
-                1,
-                8,
-            ),
-        )
-        return limit_planned_segments(planned, max_segments)
 
     def _segment_llm_reply_chain(self, event: AstrMessageEvent, chain: list[Any]) -> tuple[list[list[Any]], bool, str]:
         working_chain = list(chain or [])
@@ -12448,7 +12225,7 @@ class PrivateCompanionPlugin(
                                 pass
                         if (
                             bool(runtime_persona_setting(self, 'enable_tts_enhancement', False))
-                            and re.search(r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>", normalized_segment, flags=re.IGNORECASE | re.DOTALL)
+                            and re.search(r"<tts\b[^>]*>.*?</tts>", normalized_segment, flags=re.IGNORECASE | re.DOTALL)
                         ):
                             processor = getattr(self, "_process_tts_tags", None)
                             if callable(processor):
@@ -12661,7 +12438,7 @@ class PrivateCompanionPlugin(
                         pass
                 if (
                     bool(runtime_persona_setting(self, 'enable_tts_enhancement', False))
-                    and re.search(r"<(?:pc_)?tts\b[^>]*>.*?</(?:pc_)?tts>", normalized_segment, flags=re.IGNORECASE | re.DOTALL)
+                    and re.search(r"<tts\b[^>]*>.*?</tts>", normalized_segment, flags=re.IGNORECASE | re.DOTALL)
                 ):
                         processor = getattr(self, "_process_tts_tags", None)
                         if callable(processor):
@@ -13013,7 +12790,7 @@ class PrivateCompanionPlugin(
             prompt(string): 画面描述、自拍要求或改图要求。若用户在前几轮文字剧情中已经明确换装，而本轮只说继续/再拍一张，必须把仍生效的具体服装展开写进 prompt（例如“角色当前仍穿 JK 校服，继续拍摄”），不能只写“继续”让下游猜测。
             kind(string): text2img/selfie/sticker/edit。角色本人以自拍、背影、侧脸或环境人像等任何形式出镜时用 selfie；角色表情包/贴纸用 sticker；不含角色本人的普通场景、物件、风景用 text2img；改图用 edit。
             reference_image_path(string): 可选，本地图片路径或图片 URL；edit 必填，selfie 可留空自动使用人设参考图/当天基础穿搭图。本轮引用图片会由工具自动解析，无需猜测路径；没有引用图片时不会自动复用上一张成图。合影需要本轮用户消息/引用消息中的其他人物参考图，或在 prompt 中明确点名已绑定可用参考图的关系网角色；后者由工具自动选图，单独填写或猜测此参数不能授权合影。当天基础穿搭只是默认基线，近期对话已发生的换装优先。
-            image_size(string): 可选，在线图片 API 尺寸，默认留空即用配置（当前为 4693x3520 竖幅 4K）；只有在用户明确要求别的比例/尺寸时才填写，例如 2304x1728。
+            image_size(string): 可选，在线图片 API 尺寸，如 1024x1024。
             send(boolean): 是否生成后直接发送到当前会话，默认 true。
             caption(string): 发送图片时附带的短文字。
             scene_preset(string): 可选场景预设建议，如 角色自拍/COS自拍/日常穿搭/镜前穿搭/头像特写/房间日常/可拍画面/表情包场景；不会覆盖用户原话或参考图强约束。
@@ -13791,35 +13568,10 @@ class PrivateCompanionPlugin(
             mode=PromptRenderMode.LABELED_BLOCK,
         )
 
-    _PROACTIVE_BUDGET_TIERS: tuple[tuple[float, int, str], ...] = (
-        (0.25, 12, "≤12 字：一句短话，像顺口丢过来的一句"),
-        (0.55, 22, "≤22 字：一句到两句，说完就停"),
-        (0.20, 35, "≤35 字：最多两句，中间用空格断"),
-    )
-
-    def _proactive_length_budget_hint(self) -> str:
-        """主动消息的字数预算：比被动接话宽松一档，避免碎片化。"""
-        if not bool(runtime_persona_setting(self, "humanize_length_budget", True)):
-            self._last_budget_cap = 0
-            return ""
-        roll = random.random()
-        picked_cap, picked_text = self._PROACTIVE_BUDGET_TIERS[-1][1], self._PROACTIVE_BUDGET_TIERS[-1][2]
-        acc = 0.0
-        for weight, cap, text in self._PROACTIVE_BUDGET_TIERS:
-            acc += weight
-            if roll <= acc:
-                picked_cap, picked_text = cap, text
-                break
-        self._last_budget_cap = picked_cap
-        return "【本轮字数预算】" + picked_text + "。主动开口不必凑字，意思到了就停。"
-
     def _format_proactive_voice_prompt_sections(self) -> list[PromptSection]:
         sections: list[PromptSection] = []
         base = self._normalize_persona_voice_text(runtime_persona_setting(self, 'reply_style_prompt', ""), max_chars=900)
         if base:
-            _budget = self._proactive_length_budget_hint()
-            if _budget:
-                base = f"{base}\n{_budget}"
             sections.append(
                 prompt_section(
                     key="proactive.base_voice",
@@ -13856,51 +13608,8 @@ class PrivateCompanionPlugin(
             mode=PromptRenderMode.LABELED_BLOCK,
         )
 
-    _REPLY_BUDGET_TIERS: tuple[tuple[float, int, str], ...] = (
-        (0.25, 2, "只回一个字或两个字：好 / 嗯 / 哦 / 行 / 嗯嗯 / 好嘞 / 没有 / 知道"),
-        (0.40, 6, "只说一两个词也行，像\"那早点睡\"\"这么累\"\"真好啊\""),
-        (0.25, 12, "一句短话，说完就停"),
-        (0.10, 25, "最多两句，中间用空格断，不要写成一段"),
-    )
-
-    def _reply_length_budget_hint(self) -> str:
-        """本轮字数预算（随机抽档，制造真人那种长短交错）。
-
-        措辞是「硬性上限 + 超了算错」，比「请简洁」这类软提示更容易被遵守。
-        环境变量 HUMANIZE_FORCE_CAP 可强制一个上限（测试服从率时用）。
-        """
-        if not bool(runtime_persona_setting(self, "humanize_length_budget", True)):
-            return ""
-        forced = os.environ.get("HUMANIZE_FORCE_CAP", "").strip()
-        self._last_budget_cap = 0
-        cap = 0
-        note = ""
-        if forced.isdigit():
-            cap = int(forced)
-            note = "只说一两个词也行"
-        else:
-            roll = random.random()
-            acc = 0.0
-            for weight, tier_cap, tier_note in self._REPLY_BUDGET_TIERS:
-                acc += weight
-                if roll <= acc:
-                    cap, note = tier_cap, tier_note
-                    break
-            else:
-                cap, note = self._REPLY_BUDGET_TIERS[-1][1], self._REPLY_BUDGET_TIERS[-1][2]
-        self._last_budget_cap = int(cap)
-        return (
-            f"【硬性上限】这一条回复不得超过 {cap} 个字（{note}）。"
-            "超过就是不合格，宁可用\"嗯\"这种一个字把话收住。"
-            "例外只有一种：对方明确在问怎么做、要步骤或要解释 —— 这时必须直接给能照做的命令或步骤"
-            "（例如 pip install requests），不受上限限制；只说\"装一下就行\"不算回答。"
-        )
-
     def _format_reply_style_prompt_section(self) -> PromptSection:
         text = str(runtime_persona_setting(self, 'reply_style_prompt', "") or "").strip()
-        _budget_hint = self._reply_length_budget_hint()
-        if _budget_hint:
-            text = (text + "\n" + _budget_hint).strip() if text else _budget_hint
         persona_voice_section = self._format_persona_voice_channel_prompt_section("conversation")
         persona_voice = ""
         if persona_voice_section is not None:
@@ -16338,14 +16047,7 @@ class PrivateCompanionPlugin(
             "不得另编素材未提供的动作、地点、饮食或娱乐活动。"
             "如果素材本身较笼统，就按原有粒度自然转述，例如只说正在专心处理手头的事；不要为了显得具体而补造细节。"
             if direct
-            else (
-                "只用于语气、长短、节奏和轻微接话；不要把它改写成用户做过的事或现实已经发生的事件。"
-                "更重要的是：这些日程/氛围素材只是背景，不是本轮要说的话——用户没问时不要主动复述、不要逐句描述行程，"
-                "顶多用一个短句顺带一提，绝不允许把日程内容单独写成一条消息发出去；"
-                "素材里的具体动作、地点、物品（买了什么、路上看到了什么）也不得当成刚发生的事写进回复正文，"
-                "这类内容只能用来调节语气和情绪，不能成为回复里陈述的事实；"
-                "用户问的若是别的话题，就只回答那个话题。"
-            )
+            else "只用于语气、长短、节奏和轻微接话；不要把它改写成用户做过的事或现实已经发生的事件。"
         )
         blocks = [
             "以下只描述 Bot 的拟人化内部状态/场景素材，不是用户事实、不是现实证据，也不要写入长期记忆。",
@@ -17598,88 +17300,6 @@ class PrivateCompanionPlugin(
                 if key in content:
                     return self._plain_context_content_for_fast_reply(content.get(key))
         return str(content or "").strip()
-
-    def _trim_passive_request_context_if_needed(self, event: AstrMessageEvent, req: ProviderRequest, *, is_private_chat: bool) -> None:
-        if not is_private_chat:
-            return
-        contexts = getattr(req, "contexts", None)
-        if not isinstance(contexts, list) or len(contexts) <= 24:
-            return
-        approx_tokens = max(0, self._request_context_text_size(contexts) // 4)
-        if approx_tokens < 50000 and len(contexts) < 120:
-            return
-        trimmed: list[Any] = []
-        for item in contexts[-36:]:
-            if not isinstance(item, dict):
-                text = self._plain_context_content_for_fast_reply(item)
-                if text:
-                    trimmed.append({"role": "user", "content": _single_line(text, 1200)})
-                continue
-            role = str(item.get("role") or "").strip().lower()
-            if role not in {"system", "user", "assistant"}:
-                continue
-            text = self._plain_context_content_for_fast_reply(item.get("content"))
-            if not text:
-                continue
-            trimmed.append({"role": role, "content": _single_line(text, 1200)})
-        trimmed = trimmed[-24:]
-        if not trimmed:
-            return
-        try:
-            req.contexts = trimmed
-        except Exception:
-            return
-        logger.info(
-            "私聊超长上下文已启用轻量护栏: session=%s contexts=%s->%s approx_tokens=%s",
-            _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
-            len(contexts),
-            len(trimmed),
-            approx_tokens,
-        )
-
-    def _context_text_is_new_conversation_boundary(self, text: Any) -> bool:
-        raw = str(text or "").strip()
-        if not raw:
-            return False
-        compact = re.sub(r"\s+", "", raw).lower()
-        if compact in {"/new", "／new"}:
-            return True
-        if "switchedtonewconversation" in compact:
-            return True
-        if re.search(r"(已|成功)?(切换|开启|创建|新建).{0,8}(新)?会话", raw, flags=re.IGNORECASE):
-            return True
-        return False
-
-    def _sanitize_request_context_new_conversation_boundary(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
-        contexts = getattr(req, "contexts", None)
-        if not isinstance(contexts, list) or not contexts:
-            return
-        boundary_index = -1
-        for index, item in enumerate(contexts):
-            text = self._plain_context_content_for_fast_reply(item.get("content") if isinstance(item, dict) else item)
-            if self._context_text_is_new_conversation_boundary(text):
-                boundary_index = index
-        if boundary_index < 0:
-            return
-        trimmed: list[Any] = []
-        for item in contexts[boundary_index + 1:]:
-            text = self._plain_context_content_for_fast_reply(item.get("content") if isinstance(item, dict) else item)
-            if self._context_text_is_new_conversation_boundary(text):
-                continue
-            trimmed.append(item)
-        if len(trimmed) == len(contexts):
-            return
-        try:
-            req.contexts = trimmed
-        except Exception:
-            return
-        logger.info(
-            "已按新会话边界裁剪 AstrBot 上下文: session=%s contexts=%s->%s boundary_index=%s",
-            _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
-            len(contexts),
-            len(trimmed),
-            boundary_index,
-        )
 
     def _rest_reply_window_active(self) -> bool:
         raw = str(runtime_persona_setting(self, 'rest_reply_active_windows', "") or "").strip()
@@ -19506,6 +19126,12 @@ class PrivateCompanionPlugin(
         marker = "<!-- private_companion_group_context_v1 -->"
         if not self._request_has_managed_prompt_marker(req, marker):
             return
+        # A mid-install or fresh group has no plugin timeline yet.  In that
+        # case the marker exists but carries zero history; dropping AstrBot's
+        # native history would make the Bot appear to forget everything that
+        # happened before the plugin was installed.
+        if not bool(getattr(event, "_private_companion_group_history_injected", False)):
+            return
         result = intercept_astrbot_group_context(event, req)
         logger.info(
             "已拦截 AstrBot 群聊对话注入: session=%s history=%s icl=%s",
@@ -19683,19 +19309,6 @@ class PrivateCompanionPlugin(
             except Exception:
                 pass
 
-    @filter.on_llm_response(priority=110000)
-    @_multi_persona_event_context
-    async def repair_unknown_meme_response(
-        self,
-        event: AstrMessageEvent,
-        resp: LLMResponse,
-        *args,
-        **kwargs,
-    ):
-        """回复里出现「不知道 XX 是什么意思」时：截断 → 联网速查 → 带着释义重写。"""
-
-        await self._repair_unknown_meme_response(event, resp)
-
     @filter.on_llm_response()
     @_multi_persona_event_context
     async def normalize_tts_enhancement_response(self, event: AstrMessageEvent, resp: LLMResponse, *args, **kwargs):
@@ -19756,16 +19369,6 @@ class PrivateCompanionPlugin(
             resp.completion_text = recovered_text
         if bool(getattr(event, "_private_companion_photo_tool_sent", False)):
             # pc_generate_photo 已经把 caption 与图片作为唯一可见回复发出。
-            _record_media_delivery = getattr(self, "_record_framework_media_delivery", None)
-            if callable(_record_media_delivery):
-                try:
-                    _record_media_delivery(
-                        _single_line(getattr(event, "unified_msg_origin", ""), 120),
-                        recovered_text,
-                        source="passive_main_chain",
-                    )
-                except Exception:
-                    pass
             # 不论模型是否输出静默标记，都丢弃同一轮尾随正文，避免再次分段、TTS 或触发表情附件。
             try:
                 resp.result_chain = None
@@ -20012,16 +19615,9 @@ class PrivateCompanionPlugin(
         if self._proactive_only_blocks_passive_event(event, "enable_tts_enhancement"):
             return
         normalized_text = _normalize_outbound_punctuation_flow(original_text)
-        normalized_text = self._apply_outbound_wechat_style(normalized_text)
         if normalized_text and normalized_text != original_text:
             resp.completion_text = normalized_text
         await self.protect_tts_enhancement_response_blocks(event, resp)
-
-    def _apply_outbound_wechat_style(self, text: str) -> str:
-        """微信口语排版：句号换空格、逗号换空格（可用 enable_wechat_punctuation_style 关闭）。"""
-        if not bool(runtime_persona_setting(self, "enable_wechat_punctuation_style", True)):
-            return str(text or "")
-        return _apply_wechat_chat_style(text)
 
     @filter.on_llm_response()
     @_multi_persona_event_context
@@ -20196,12 +19792,12 @@ class PrivateCompanionPlugin(
                     )
                     working_text = corrected
                     resp.completion_text = corrected
-            if self.enable_llm_timer_scheduling and "<timer" in original_text.lower():
+            if "<timer" in original_text.lower():
                 cleaned_text, payloads = self._extract_timer_directives(original_text)
                 if cleaned_text != original_text:
                     working_text = cleaned_text
                     resp.completion_text = working_text
-                if payloads:
+                if payloads and self.enable_llm_timer_scheduling:
                     timer_source_text = _single_line(current_user.get("last_user_message"), 260) or working_text
                     await self._schedule_llm_timer_after_response_dedup(
                         event,

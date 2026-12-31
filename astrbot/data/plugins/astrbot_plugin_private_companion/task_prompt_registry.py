@@ -417,7 +417,8 @@ _BUILTIN_TASK_PROMPT_RULES: dict[str, str] = {
     "proactive_send_review": "对主动候选执行事实、收件人、语气和发送资格复核，输出 send、rewrite 或 drop 的结构化决定。",
     "proactive_reference_rewrite": "把主动参考意图改写成当前人格会自然说出的正文；只保留事实和语义，不照抄内部措辞。",
     "persona_reference_rewrite": "把参考内容改写为当前人格的自然聊天正文；不新增事实、承诺或内部过程。",
-    "proactive_message_fallback": "在主动主链不可用时保守转写候选；保持低压力和事实边界，不编造动作结果。",
+    "proactive_message_fallback": "在主动主链不可用时保守转写候选；保持低压力和事实边界，不编造动作结果。"
+        "不收问句：整条不要出现问号，不许用「什么都不想干？」「要不要一起？」这类反问或提问收尾；想表达关心就用陈述句（「吃饱了就想赖着不动吧」）。",
     "proactive_persona_judge": "判断候选主动内容是否符合当前人格、关系和场景；只返回约定的简短判断结果。",
     "smart_silence": "在聊天回复发送前判断用户是否要结束、暂停或更换当前话题，以及上下文是否适合安静收住；必要回答、新请求、工具结果和安全提醒应继续发送。",
     "smart_message_debounce": "判断用户当前这句话是否明显还没说完、需要 Bot 等一小会儿；只有确实像还会补一句时才等待，完整问题、请求、情绪表达和短回复应立即完成。",
@@ -617,6 +618,7 @@ _BUILTIN_AUTHORED_TASK_RULES: dict[str, str] = {
     "proactive_message": (
         "从 {{task_input}} 的主动线索中只选一个真实切口，生成一两句低压力自然开场。只使用允许分享的当前状态、关系和素材，"
         "不要写成汇报、提醒清单、任务说明或功能演示；不编造动作结果，不在没有依据时追问隐私。"
+        "不收问句：整条不要出现问号，不许用「什么都不想干？」「要不要一起？」这类反问或提问收尾；想表达关心就用陈述句（「吃饱了就想赖着不动吧」）。"
     ),
     "proactive_send_review": (
         "按事实、收件人、关系、场景、频控和发送资格逐项复核主动候选。先决定 send、rewrite、drop（调用方支持时可 defer），"
@@ -1028,7 +1030,7 @@ _BUILTIN_TASK_OUTPUT_CONTRACTS: dict[str, str] = {
     ),
     "reaction_library_analysis": "只输出可检索的素材结构；包含 subject、text、emotion、scenes/tags 和 confidence，不描述不可见细节。",
     "response_review": "只输出修订后的可发送正文或契约规定的空文本；保留原意和关系强度，不输出复核理由。",
-    "proactive_message": "只输出一两句低压力开场或调用方约定结构；只选一个真实切口，不写汇报、提醒清单或任务说明。",
+    "proactive_message": "只输出一两句低压力开场或调用方约定结构；只选一个真实切口，不写汇报、提醒清单或任务说明；整条不要出现问号，不许反问收尾。",
     "proactive_send_review": "只输出 JSON：decision=send|rewrite|drop（必要时按契约支持 defer），并含 reason、text/changes；不直接发送。",
     "proactive_reference_rewrite": "只输出当前人格可自然说出的正文；保留事实和语义，不照抄内部参考字段。",
     "persona_reference_rewrite": "只输出自然聊天正文；不新增事实、承诺、角色设定或内部过程。",

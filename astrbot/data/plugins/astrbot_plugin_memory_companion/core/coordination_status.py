@@ -23,13 +23,32 @@ from .p6_readonly_projection import P6_READONLY_STATUS_FINGERPRINT, P6_READONLY_
 
 
 COORDINATION_STATUS_SCHEMA = "ops.memory.coordination_status.v1"
+# Closed field contract for the coordination projection.  ``build_coordination_status``
+# returns exactly these keys, so page consumers can rely on the declaration instead of
+# guessing (``contract`` / ``compatibility_level`` were never part of it).
+COORDINATION_STATUS_FIELDS = (
+    "schema_version",
+    "contract_fingerprint",
+    "health",
+    "reason_code",
+    "page_api",
+    "runtime",
+    "bridge",
+    "p5",
+    "p6",
+    "four_package",
+)
 _HEALTH = frozenset({"ready", "degraded", "unverifiable"})
+# 必须写全限定名。schema 里的真实键是 private_companion_bridge.enable_p5_b1_*，
+# 原来这里只写裸名，getter() 读的一直是不存在的键，五个闸门永远读到 False，
+# 面板的「attestation_read」恒显 default_off，哪怕用户真把闸门打开了。
+#
+# 只留 schema 里真实存在的两个。另外三个（tool_recall / b2_archive_read /
+# b2_cross_user_read）从来没进过配置，属于没实现的占位，报上去只会让用户以为
+# 有开关可调却找不到。
 _P5_B_FLAGS = (
-    "enable_p5_b1_recall_gate",
-    "enable_p5_b1_bridge_gate",
-    "enable_p5_b1_tool_recall_gate",
-    "enable_p5_b2_archive_read_gate",
-    "enable_p5_b2_cross_user_read_gate",
+    "private_companion_bridge.enable_p5_b1_recall_gate",
+    "private_companion_bridge.enable_p5_b1_bridge_gate",
 )
 _P6_FIELDS = ("profiles", "identity_links", "audit_events", "operations")
 _P6_REASON_CODES = frozenset({"", "registry_status_unavailable", "invalid_reason_code"})
@@ -198,7 +217,7 @@ def build_coordination_status(*, config: Any, runtime: Any, bridge: dict[str, st
         health, reason_code = "degraded", "coordination_degraded"
     else:
         health, reason_code = "ready", "coordination_ready"
-    return {
+    result = {
         "schema_version": COORDINATION_STATUS_SCHEMA,
         "contract_fingerprint": COORDINATION_STATUS_FINGERPRINT,
         "health": health,
@@ -216,6 +235,7 @@ def build_coordination_status(*, config: Any, runtime: Any, bridge: dict[str, st
             "expected_package_count": len(FOUR_PACKAGE_IDS),
         },
     }
+    return {key: result[key] for key in COORDINATION_STATUS_FIELDS}
 
 
-__all__ = ["COORDINATION_STATUS_FINGERPRINT", "COORDINATION_STATUS_SCHEMA", "build_coordination_status", "build_p5_status", "project_p6_status", "project_runtime_health"]
+__all__ = ["COORDINATION_STATUS_FIELDS", "COORDINATION_STATUS_FINGERPRINT", "COORDINATION_STATUS_SCHEMA", "build_coordination_status", "build_p5_status", "project_p6_status", "project_runtime_health"]

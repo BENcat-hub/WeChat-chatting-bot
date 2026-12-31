@@ -12,11 +12,14 @@
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
+from ctypes import wintypes
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,6 +45,9 @@ OCR_SERVER = ROOT / "scripts" / "ocr_server.py"
 OCR_PIPE = r"\\.\pipe\wxui-ocr"
 
 INTERVAL = int(os.environ.get("WATCHDOG_INTERVAL", "45"))
+# 任何不得不 spawn 的控制台程序都必须带这个标志，否则默认终端会给它配一个
+# OpenConsole 宿主（见下方 _netstat_rows 的注释）。0 表示非 Windows。
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SPAWN_GRACE = int(os.environ.get("WATCHDOG_SPAWN_GRACE", "150"))  # 冷启动宽限（秒）
 MAX_RESTART_PER_HOUR = 3
 # bridge 允许「端口在听但还没连上 AstrBot」的宽限（秒）；超过就当作半死重启。
@@ -73,19 +79,98 @@ def port_open(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+# ── 2026-11-20 事件：不要再用 subprocess 调 netstat ───────────────────────────
+# 老版每 45 秒 spawn 一次 `netstat -ano`。netstat 是**控制台**程序，而本机默认终端
+# 是 Windows Terminal 1.24：每次 console 进程启动都会经 DcomLaunch(COM) 拉起一个
+# `OpenConsole.exe -Embedding` 宿主。netstat 秒退，那个宿主却不跟着退 ⇒ 孤儿。
+# 实测 30 小时堆了 12578 个孤儿（每个 ≈1.9MB + 172 句柄）＝ 24GB 内存、216 万句柄，
+# 整机可用内存被压到 1GB。改成 ctypes 直读内核 TCP 表：零子进程、零窗口、更快。
+_AF_INET = 2
+_AF_INET6 = 23
+_TCP_TABLE_OWNER_PID_ALL = 5
+_ERROR_INSUFFICIENT_BUFFER = 122
+
+
+class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("dwState", wintypes.DWORD),
+        ("dwLocalAddr", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("dwRemoteAddr", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("ucLocalAddr", ctypes.c_ubyte * 16),
+        ("dwLocalScopeId", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("ucRemoteAddr", ctypes.c_ubyte * 16),
+        ("dwRemoteScopeId", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwState", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+_TCP_STATE = {
+    1: "CLOSED", 2: "LISTENING", 3: "SYN_SENT", 4: "SYN_RECEIVED",
+    5: "ESTABLISHED", 6: "FIN_WAIT_1", 7: "FIN_WAIT_2", 8: "CLOSE_WAIT",
+    9: "CLOSING", 10: "LAST_ACK", 11: "TIME_WAIT", 12: "DELETE_TCB",
+}
+
+
+def _read_tcp_table(family: int, row_struct):
+    iphlp = ctypes.WinDLL("iphlpapi.dll")
+    size = wintypes.DWORD(0)
+    ret = iphlp.GetExtendedTcpTable(
+        None, ctypes.byref(size), False, family, _TCP_TABLE_OWNER_PID_ALL, 0)
+    if ret not in (0, _ERROR_INSUFFICIENT_BUFFER):
+        raise OSError(f"GetExtendedTcpTable size query failed: {ret}")
+    buf = ctypes.create_string_buffer(size.value)
+    ret = iphlp.GetExtendedTcpTable(
+        buf, ctypes.byref(size), False, family, _TCP_TABLE_OWNER_PID_ALL, 0)
+    if ret != 0:
+        raise OSError(f"GetExtendedTcpTable failed: {ret}")
+    count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
+    arr = (row_struct * count).from_buffer(buf, ctypes.sizeof(wintypes.DWORD))
+    return list(arr)
+
+
 def _netstat_rows() -> list[list[str]]:
-    """netstat -ano 的行；拿不到就返回空（等于「不知道」，不触发重启）。"""
-    try:
-        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
-                             text=True, encoding="utf-8", errors="replace",
-                             timeout=15).stdout
-    except Exception:  # noqa: BLE001
+    """TCP 连接行 [TCP, local, remote, state, pid] —— 与 netstat -ano 同构。
+
+    用 ctypes 直读内核表，**全程不创建子进程**（子进程会被默认终端截走并泄漏
+    OpenConsole 宿主）。读不到就返回空（等于「不知道」，不触发重启）。
+    """
+    if os.name != "nt":
         return []
-    rows = []
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 5 and parts[0].upper() == "TCP":
-            rows.append(parts)  # [TCP, local, remote, state, pid]
+    rows: list[list[str]] = []
+    try:
+        for r in _read_tcp_table(_AF_INET, _MIB_TCPROW_OWNER_PID):
+            lport = socket.ntohs(r.dwLocalPort & 0xFFFF)
+            rport = socket.ntohs(r.dwRemotePort & 0xFFFF)
+            lip = socket.inet_ntoa(struct.pack("<L", r.dwLocalAddr))
+            rip = socket.inet_ntoa(struct.pack("<L", r.dwRemoteAddr))
+            state = _TCP_STATE.get(r.dwState, str(r.dwState))
+            rows.append(["TCP", f"{lip}:{lport}", f"{rip}:{rport}", state,
+                         str(r.dwOwningPid)])
+    except Exception as exc:  # noqa: BLE001
+        log(f"读 TCP 表失败(IPv4): {exc}")
+        return []
+    try:  # IPv6 只补 LISTENING/ESTABLISHED，端口判定与 v4 同构
+        for r in _read_tcp_table(_AF_INET6, _MIB_TCP6ROW_OWNER_PID):
+            lport = socket.ntohs(r.dwLocalPort & 0xFFFF)
+            rport = socket.ntohs(r.dwRemotePort & 0xFFFF)
+            state = _TCP_STATE.get(r.dwState, str(r.dwState))
+            lip = socket.inet_ntop(socket.AF_INET6, bytes(r.ucLocalAddr))
+            rip = socket.inet_ntop(socket.AF_INET6, bytes(r.ucRemoteAddr))
+            rows.append(["TCP", f"[{lip}]:{lport}", f"[{rip}]:{rport}", state,
+                         str(r.dwOwningPid)])
+    except Exception:  # noqa: BLE001   IPv6 不可用不影响 v4 判定
+        pass
     return rows
 
 
@@ -123,7 +208,10 @@ def _spawn(name: str, cmd: list[str], cwd: Path, env: dict) -> None:
     err = LOGS / f"{name}.err.log"
     flags = 0
     if os.name == "nt":
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        # 2026-11-26：DETACHED_PROCESS 会让 console 程序（python.exe）**自带一个可见控制台窗口**
+        # （用户看到 astrbot\.venv\Scripts\python.exe 的黑色窗口就是这么来的）。
+        # CREATE_NO_WINDOW 不建可见窗口，且同样脱离父控制台；两者互斥，MSDN 规定 NO_WINDOW 优先。
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     with out.open("ab") as fo, err.open("ab") as fe:
         subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=fo, stderr=fe,
                          stdin=subprocess.DEVNULL, creationflags=flags,
@@ -204,11 +292,27 @@ SERVICES = [
 
 
 def alive(pid: int) -> bool:
+    """进程是否还活着。Windows 走 OpenProcess（零子进程），别再用 tasklist。"""
     try:
         if os.name == "nt":
-            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                                 capture_output=True, text=True, timeout=10).stdout
-            return str(pid) in out
+            kernel32 = ctypes.WinDLL("kernel32.dll")
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE,
+                                                    ctypes.POINTER(wintypes.DWORD)]
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return False
+                return code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(h)
         os.kill(pid, 0)
         return True
     except Exception:
@@ -274,7 +378,8 @@ def main() -> int:
                     for pid in pids_on_port(port):
                         try:
                             subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"],
-                                           capture_output=True, timeout=15)
+                                           capture_output=True, timeout=15,
+                                           creationflags=_NO_WINDOW)
                         except Exception:  # noqa: BLE001
                             pass
                     time.sleep(2)
