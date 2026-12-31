@@ -28,3 +28,4 @@
 - [2026-11-20] 从 bash 用 PowerShell `Start-Process` 起后端会卡住不返回（重定向 stdio 时）；可靠做法是 python `subprocess.Popen(..., creationflags=DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP, stdin=DEVNULL)`。
 
 - 2026-11-21 翻唱「主唱/和声来回跳」→ 在 fast-harvest 里对 f0 做 5 帧中值滤波（`BACKEND_F0_MEDIAN`，默认 5）就治住了：跳变 3.94%→2.47%，音准 ±50c 84.7%→83.8%（几乎不掉）。**量音准必须量纯人声轨 `cache/svc-*.wav`，直接量混音 mp3 全是伴奏干扰的假数**；新增开关一定要进 `_fingerprint(...)`，否则两次不同配置命中同一缓存、文件 md5 完全一样。
+- 2026-12-31 「改动上传 github」走 `_restore-20261103/gh_api_push2.py`：`python` 不在 PATH → 用 `rvc-backend\.venv\Scripts\python.exe -X utf8`；`--apply` 一次 POST 738 个 tree entries 会 422「input too large / timed out」→ 脚本改成 `--tree-batch 50` 基于 `base_tree` 链式建树；blob 传完后可 `--skip-upload` 只建树+commit+改 ref。
