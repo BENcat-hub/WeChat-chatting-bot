@@ -677,7 +677,76 @@ class WeFlowBridge:
             log.error(f"获取微信语音异常: {e}")
             return None
 
-    def _transcribe_voice(self, wav_path: str) -> str | None:
+    def _transcribe_voice_weflow(self, wav_path: str) -> str | None:
+        """用 WeFlow 自带的 SenseVoice(Sherpa-ONNX) 本地模型转写语音。"""
+        if not getattr(config, "WEFLOW_ASR_ENABLED", False):
+            return None
+        try:
+            import shutil
+            import tempfile
+            node = (getattr(config, "WEFLOW_ASR_NODE", "") or shutil.which("node")
+                    or r"C:\Program Files\nodejs\node.exe")
+            if not os.path.exists(node):
+                log.warning(f"WeFlow 转写不可用：找不到 node ({node})")
+                return None
+            worker = getattr(config, "WEFLOW_ASR_WORKER", "")
+            model = getattr(config, "WEFLOW_ASR_MODEL", "")
+            tokens = getattr(config, "WEFLOW_ASR_TOKENS", "")
+            cli = getattr(config, "WEFLOW_ASR_CLI", "")
+            if not all(p and os.path.exists(p) for p in (worker, model, tokens, cli)):
+                log.warning(f"WeFlow 转写不可用：缺少文件 worker={os.path.exists(worker)} model={os.path.exists(model)} tokens={os.path.exists(tokens)} cli={os.path.exists(cli)}")
+                return None
+            ffmpeg = getattr(self, "_FFMPEG", "")
+            with tempfile.TemporaryDirectory(prefix="wf_asr_") as td:
+                wav16 = os.path.join(td, "in16k.wav")
+                subprocess.run(
+                    [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                     "-i", wav_path, "-ar", "16000", "-ac", "1",
+                     "-c:a", "pcm_s16le", wav16],
+                    capture_output=True, timeout=60,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if not os.path.exists(wav16):
+                    log.warning("WeFlow 转写：ffmpeg 重采样失败")
+                    return None
+                env = dict(os.environ)
+                env["WEFLOW_ASR_WORKER"] = worker
+                env["WEFLOW_ASR_MODEL"] = model
+                env["WEFLOW_ASR_TOKENS"] = tokens
+                env["WEFLOW_ASR_LANGUAGES"] = "zh,yue"
+                t0 = time.time()
+                proc = subprocess.run(
+                    [node, cli, wav16], capture_output=True,
+                    timeout=getattr(config, "WEFLOW_ASR_TIMEOUT", 60),
+                    encoding="utf-8", errors="replace", env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                out = (proc.stdout or "").strip()
+                if proc.returncode != 0:
+                    log.warning(f"WeFlow 转写失败 rc={proc.returncode} err={(proc.stderr or '')[-300:]}")
+                    return None
+                text = ""
+                for line in out.splitlines():
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict) and obj.get("type") == "final":
+                        text = str(obj.get("text") or "")
+                text = text.strip()
+                if text:
+                    log.info(f"📝 语音转写(WeFlow {time.time() - t0:.1f}s): {text!r}")
+                    return text
+                log.warning(f"WeFlow 转写结果为空 (out={out[-200:]!r} err={(proc.stderr or '')[-200:]!r})")
+                return None
+        except Exception as e:
+            log.error(f"WeFlow 语音转写异常: {e}")
+            return None
+
+    def _transcribe_voice_mimo(self, wav_path: str) -> str | None:
         """调用 MiMo ASR 把语音 wav 转成文字。
 
         该网关的 ASR 接口只接受纯 audio：带任何 text part 都会返回
@@ -731,6 +800,13 @@ class WeFlowBridge:
         except Exception as e:
             log.error(f"ASR 转写异常: {e}")
             return None
+
+    def _transcribe_voice(self, wav_path: str) -> str | None:
+        """语音转写：优先 WeFlow 本地 SenseVoice，失败回退 MiMo ASR。"""
+        text = self._transcribe_voice_weflow(wav_path)
+        if text:
+            return text
+        return self._transcribe_voice_mimo(wav_path)
 
     def _notify_asr_failure(self, source_name: str, group_name: str = "") -> None:
         """语音没听清时给用户一句提示，避免「发了语音但完全没反应」。"""

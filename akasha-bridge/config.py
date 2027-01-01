@@ -62,6 +62,30 @@ ASR_TIMEOUT = config.get("asr_timeout", 60)
 ASR_TEXT_PREFIX = config.get("asr_text_prefix", "")
 # 语音识别为空（静音/纯音乐/失败）时给用户的提示；留空则不提示
 ASR_FAIL_REPLY = config.get("asr_fail_reply", "（语音没听清，再说一遍吧）")
+# WeFlow 自带的本地 SenseVoice 转写（优先于 MiMo ASR；模型随 WeFlow 装好）
+WEFLOW_ASR_ENABLED = bool(config.get("weflow_asr_enabled", True))
+WEFLOW_ASR_WORKER = config.get(
+    "weflow_asr_worker",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 "weflow", "dist-electron", "transcribeWorker.js"),
+)
+WEFLOW_ASR_CLI = config.get(
+    "weflow_asr_cli",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 "scripts", "wf_transcribe_cli.cjs"),
+)
+WEFLOW_ASR_NODE = config.get("weflow_asr_node", "")
+WEFLOW_ASR_MODEL = config.get(
+    "weflow_asr_model",
+    os.path.join(os.path.expanduser("~"), "Documents", "WeFlow", "models",
+                 "sensevoice", "model.int8.onnx"),
+)
+WEFLOW_ASR_TOKENS = config.get(
+    "weflow_asr_tokens",
+    os.path.join(os.path.expanduser("~"), "Documents", "WeFlow", "models",
+                 "sensevoice", "tokens.txt"),
+)
+WEFLOW_ASR_TIMEOUT = float(config.get("weflow_asr_timeout", 60))
 
 # ============ 发送后端与出站护栏 ============
 # "weemessenger" = 文本走 WeeMessenger 指令通道（推荐）；"uia" = 全部由 bridge 自己操作微信
@@ -136,4 +160,3 @@ logging.basicConfig(
     ],
 )
 log = logging.getLogger("ob11-bridge")
-
